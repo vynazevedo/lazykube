@@ -855,3 +855,22 @@ func TestNoEarlyReturnDropsEvidence(t *testing.T) {
 		}
 	})
 }
+
+func TestJobRuleRequiresPositiveActiveEvenWithoutNormalization(t *testing.T) {
+	for _, active := range []Count{N(-1), N(0), {}} {
+		var l Link
+		job(&Controller{Kind: KindJob, Active: active}, &l)
+		if l.State != StateUnknown {
+			t.Fatalf("Active %v: %+v", active, l)
+		}
+	}
+}
+
+func TestDuplicatedHPACountsOnce(t *testing.T) {
+	in := healthy()
+	h := HPA{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(3), Desired: N(3)}
+	in.HPAs = []HPA{h, h}
+	if l := link(t, analyze(t, in), LinkHPA); l.Rule == rule("hpa-multiplo") || l.State != StateReady {
+		t.Fatalf("%+v", l)
+	}
+}
