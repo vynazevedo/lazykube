@@ -3,6 +3,7 @@ package data
 import (
 	"cmp"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"time"
@@ -90,6 +91,8 @@ type CapacityView struct {
 	OrphanPods            int
 	RejectedSamples       int
 	DuplicateEntities     int
+	ConflictingEntities   int
+	AmbiguousPods         int
 	PodsComplete          bool
 }
 
@@ -247,6 +250,53 @@ type reserveSum struct {
 	noRequest, resizing int
 }
 
+func (r *reserveSum) unknown() {
+	r.requests.add(Reading{State: ReadingUnknown})
+	r.limits.add(Reading{State: ReadingUnknown})
+}
+
+func reconcile[T any](items []T, uid func(T) string) (kept []T, conflicts [][]T, duplicates int) {
+	groups := map[string][]T{}
+	var order []string
+	var anonymous [][]T
+	for _, item := range items {
+		id := uid(item)
+		if id == "" {
+			anonymous = append(anonymous, []T{item})
+			continue
+		}
+		if _, ok := groups[id]; !ok {
+			order = append(order, id)
+		}
+		groups[id] = append(groups[id], item)
+	}
+	slices.Sort(order)
+	for _, id := range order {
+		copies := groups[id]
+		same := true
+		for _, c := range copies[1:] {
+			same = same && reflect.DeepEqual(c, copies[0])
+		}
+		if !same {
+			conflicts = append(conflicts, copies)
+			continue
+		}
+		duplicates += len(copies) - 1
+		kept = append(kept, copies[0])
+	}
+	return kept, append(conflicts, anonymous...), duplicates
+}
+
+func shared[T any](copies []T, key func(T) string) (string, bool) {
+	first := key(copies[0])
+	for _, c := range copies[1:] {
+		if key(c) != first {
+			return "", false
+		}
+	}
+	return first, true
+}
+
 func (r *reserveSum) add(res CapacityResource, p PodReservation) {
 	req, lim := p.Request[res], p.Limit[res]
 	switch {
@@ -337,17 +387,12 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	}
 	podsComplete := s.PodInventory.State == CoverageComplete
 	v.PodsComplete = podsComplete
-	nodes := make([]NodeCapacity, 0, len(s.Nodes))
+	nodes, nodeConflicts, nodeDuplicates := reconcile(s.Nodes, func(n NodeCapacity) string { return n.UID })
+	pods, podConflicts, podDuplicates := reconcile(s.Pods, func(p PodCapacity) string { return p.UID })
+	v.DuplicateEntities = nodeDuplicates + podDuplicates
+	v.ConflictingEntities = len(nodeConflicts) + len(podConflicts)
 	byName := map[string]int{}
-	seenNodes := map[string]bool{}
-	for _, n := range s.Nodes {
-		if n.UID == "" || seenNodes[n.UID] {
-			v.DuplicateEntities++
-			continue
-		}
-		seenNodes[n.UID] = true
-		nodes = append(nodes, n)
-	}
+	ambiguous := map[string]bool{}
 	slices.SortFunc(nodes, func(a, b NodeCapacity) int {
 		if c := cmp.Compare(a.Name, b.Name); c != 0 {
 			return c
@@ -355,6 +400,9 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		return cmp.Compare(a.UID, b.UID)
 	})
 	for i, n := range nodes {
+		if _, ok := byName[n.Name]; ok {
+			ambiguous[n.Name] = true
+		}
 		byName[n.Name] = i
 	}
 	nodeReserve := make([][2]reserveSum, len(nodes))
@@ -363,13 +411,28 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	nsReserve := map[string]*[2]reserveSum{}
 	nsUsage := map[string]*[2]readingSum{}
 	nsPods, nsPending := map[string]int{}, map[string]int{}
-	seenPods := map[string]bool{}
-	for _, p := range s.Pods {
-		if p.UID == "" || seenPods[p.UID] {
-			v.DuplicateEntities++
-			continue
+	for _, copies := range podConflicts {
+		for _, res := range CapacityResources {
+			clusterReserve[res].unknown()
 		}
-		seenPods[p.UID] = true
+		if ns, same := shared(copies, func(p PodCapacity) string { return p.Namespace }); same && inFilter(filter, ns) {
+			if nsReserve[ns] == nil {
+				nsReserve[ns], nsUsage[ns] = &[2]reserveSum{}, &[2]readingSum{}
+			}
+			for _, res := range CapacityResources {
+				nsReserve[ns][res].unknown()
+				nsUsage[ns][res].add(Reading{State: ReadingUnknown})
+			}
+		}
+		if node, same := shared(copies, func(p PodCapacity) string { return p.NodeName }); same {
+			if i, ok := byName[node]; ok {
+				for _, res := range CapacityResources {
+					nodeReserve[i][res].unknown()
+				}
+			}
+		}
+	}
+	for _, p := range pods {
 		if p.Terminal() || !inFilter(filter, p.Namespace) {
 			continue
 		}
@@ -396,9 +459,13 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		}
 		nsPods[p.Namespace]++
 		i, ok := byName[p.NodeName]
-		if !ok {
+		switch {
+		case ambiguous[p.NodeName]:
+			ok = false
+			v.AmbiguousPods++
+		case !ok:
 			v.OrphanPods++
-		} else {
+		default:
 			nodePods[i]++
 		}
 		for _, res := range CapacityResources {
@@ -410,6 +477,13 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		}
 	}
 	var clusterUsage, clusterAlloc, additional [2]readingSum
+	for range nodeConflicts {
+		for _, res := range CapacityResources {
+			clusterUsage[res].add(Reading{State: ReadingUnknown})
+			clusterAlloc[res].add(Reading{State: ReadingUnknown})
+			additional[res].add(Reading{State: ReadingUnknown})
+		}
+	}
 	nodeRejected := map[string]bool{}
 	for i, n := range nodes {
 		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
@@ -419,6 +493,11 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			}
 		}
 		slices.Sort(nv.Pressure)
+		if ambiguous[n.Name] {
+			for _, res := range CapacityResources {
+				nodeReserve[i][res].unknown()
+			}
+		}
 		for _, res := range CapacityResources {
 			t := &nv.Totals[res]
 			u, valid := nodeUsage(n, s.NodeMetrics, now, res)

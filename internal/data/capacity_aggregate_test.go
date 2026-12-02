@@ -205,8 +205,8 @@ func TestCapacityRejectsInvalidSamples(t *testing.T) {
 	s.Nodes = append(s.Nodes, s.Nodes[0])
 	s.Pods = append(s.Pods, s.Pods[0], PodCapacity{Namespace: "apps"})
 	v := AggregateCapacity(s, nil, capacityNow)
-	if v.DuplicateEntities != 3 || len(v.Nodes) != 2 || v.Cluster[CapacityCPU].Requests.Value != cores(6) {
-		t.Fatalf("duplicate and anonymous entities count once: %+v", v.DuplicateEntities)
+	if r := v.Cluster[CapacityCPU].Requests; v.DuplicateEntities != 2 || v.ConflictingEntities != 1 || len(v.Nodes) != 2 || r.State != ReadingPartial || r.Value != cores(6) || r.Observed != 4 || r.Total != 5 {
+		t.Fatalf("identical copies count once, an entity without UID leaves the total partial: %+v %+v", v, r)
 	}
 }
 
@@ -415,5 +415,57 @@ func TestCapacityInventoryCoverageReachesEveryTotal(t *testing.T) {
 	v = AggregateCapacity(s, nil, capacityNow)
 	if v.Cluster[CapacityCPU].Allocatable.State != ReadingDenied || v.Cluster[CapacityCPU].Usage.State != ReadingDenied || v.AdditionalAllocatable[CapacityCPU].State != ReadingDenied {
 		t.Fatal("denied node inventory stays denied")
+	}
+}
+
+func TestCapacityConflictingDuplicatesNeverDependOnOrder(t *testing.T) {
+	conflicting := func(reverse bool) CapacityView {
+		s := specFixture()
+		other := s.Pods[1]
+		other.Containers = []ContainerResources{app("app", cpu(2000), cpu(3000))}
+		s.Pods = append(s.Pods, other)
+		node := s.Nodes[0]
+		node.Allocatable = res(64, 128)
+		s.Nodes = append(s.Nodes, node)
+		if reverse {
+			slices.Reverse(s.Pods)
+			slices.Reverse(s.Nodes)
+		}
+		return AggregateCapacity(s, nil, capacityNow)
+	}
+	a, b := conflicting(false), conflicting(true)
+	if a.Cluster != b.Cluster || a.AdditionalAllocatable != b.AdditionalAllocatable || len(a.Namespaces) != len(b.Namespaces) || a.Namespaces[0].Totals != b.Namespaces[0].Totals || len(a.Nodes) != len(b.Nodes) {
+		t.Fatal("the same conflict gives the same view in any order")
+	}
+	if a.ConflictingEntities != 2 || a.DuplicateEntities != 0 {
+		t.Fatalf("conflicts are counted: %+v", a)
+	}
+	r := a.Cluster[CapacityCPU].Requests
+	if r.State != ReadingPartial || r.Observed != 3 || r.Total != 4 || r.Value != cores(5) {
+		t.Fatalf("a conflicting pod is left out and keeps the total partial: %+v", r)
+	}
+	if al := a.Cluster[CapacityCPU].Allocatable; al.State != ReadingPartial || al.Value != cores(4) || a.Cluster[CapacityCPU].RequestsOfA.State != RatioUnavailable {
+		t.Fatalf("a conflicting node is left out of the denominator: %+v", al)
+	}
+	if ns := a.Namespaces[0].Totals[CapacityCPU]; ns.Requests.State != ReadingPartial || ns.Usage.State != ReadingPartial {
+		t.Fatalf("the shared namespace knows it lost a pod: %+v", ns)
+	}
+	if node := a.Nodes[0]; node.Name != "node-a" || node.Totals[CapacityCPU].Requests.State != ReadingPartial {
+		t.Fatalf("the shared node knows it lost a pod: %+v", node.Totals[CapacityCPU].Requests)
+	}
+	s := specFixture()
+	twin := s.Nodes[1]
+	twin.UID = "node-a-recreated"
+	s.Nodes = append(s.Nodes, twin)
+	v := AggregateCapacity(s, nil, capacityNow)
+	slices.Reverse(s.Nodes)
+	w := AggregateCapacity(s, nil, capacityNow)
+	if v.AmbiguousPods != 2 || v.Cluster != w.Cluster || v.Nodes[0].Totals != w.Nodes[0].Totals {
+		t.Fatalf("pods on a node name shared by two UIDs are not attributed: %d", v.AmbiguousPods)
+	}
+	for _, n := range v.Nodes {
+		if n.Name == "node-a" && (n.Pods != 0 || n.Totals[CapacityCPU].Requests.State == ReadingMeasured) {
+			t.Fatalf("an ambiguous node never claims complete reservations: %+v", n)
+		}
 	}
 }
