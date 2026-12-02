@@ -958,15 +958,30 @@ func hpaLink(f facts) Link {
 		l.set(StateUnknown, "hpa", "HPA: indeterminado, cobertura "+l.Coverage.String()+".")
 		return l
 	}
+	uids := map[string]bool{}
 	for _, h := range matches {
+		uids[h.UID+"/"+h.Name] = true
 		l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: "hpa", At: h.LastScale, Rule: rule("hpa"), Text: safe(fmt.Sprintf("alvo por nome %s/%s, sem UID; min %s, max %s, atual %s, desejado %s", h.TargetKind, h.TargetName, h.Min, h.Max, h.Current, h.Desired))})
+		citeHPAConditions(h, &l)
 	}
-	if len(matches) > 1 {
-		l.set(StateAttention, "hpa-multiplo", fmt.Sprintf("HPA: %d HPAs referenciam o alvo por nome.", len(matches)))
+	if len(uids) > 1 {
+		l.set(StateAttention, "hpa-multiplo", fmt.Sprintf("HPA: %d HPAs referenciam o alvo por nome.", len(uids)))
 		return l
 	}
 	hpaVerdict(matches[0], &l)
 	return settle(l, "HPA")
+}
+
+func citeHPAConditions(h HPA, l *Link) {
+	source := "condição do hpa"
+	if generationBehind(h.Generation, h.ObservedGeneration) {
+		source = "condição do hpa, geração atual ainda não observada"
+	}
+	for _, c := range h.Conditions {
+		if c.Status == condFalse && (c.Type == "ScalingActive" || c.Type == "AbleToScale") || c.Status == condTrue && c.Type == "ScalingLimited" {
+			l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: source, At: c.At, Rule: rule("hpa-condicao"), Text: safe(c.Type + "=" + c.Status + " " + c.Reason + ": " + c.Message)})
+		}
+	}
 }
 
 func hpaVerdict(h HPA, l *Link) {
@@ -982,11 +997,6 @@ func hpaVerdict(h HPA, l *Link) {
 	active := condition(h.Conditions, "ScalingActive", condFalse)
 	able := condition(h.Conditions, "AbleToScale", condFalse)
 	limited := condition(h.Conditions, "ScalingLimited", condTrue)
-	for _, c := range h.Conditions {
-		if c.Status == condFalse && (c.Type == "ScalingActive" || c.Type == "AbleToScale") || c.Status == condTrue && c.Type == "ScalingLimited" {
-			l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: "condição do hpa", At: c.At, Rule: rule("hpa-condicao"), Text: safe(c.Type + "=" + c.Status + " " + c.Reason + ": " + c.Message)})
-		}
-	}
 	switch {
 	case metric != nil:
 		l.setTail(StateAttention, "hpa-metrica", "HPA sem métrica utilizável segundo o controlador: "+metric.Reason, ".")

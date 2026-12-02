@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -685,6 +686,35 @@ func TestDuplicatedPodCountsOnce(t *testing.T) {
 	in.Pods[0].Phase, in.Pods[1].Phase = podPending, podPending
 	if l := link(t, analyze(t, in), LinkScheduling); l.Affected != N(1) || l.Observed != N(1) || !strings.Contains(l.Text, "1/1 pods") {
 		t.Fatalf("%+v", l)
+	}
+}
+
+func TestLynxR3MultipleHPAsKeepConditions(t *testing.T) {
+	in := healthy()
+	in.HPAs = []HPA{
+		{Name: "one", UID: "h-one", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(3), Generation: 1, ObservedGeneration: 1, Conditions: []Condition{{Type: "ScalingActive", Status: condFalse, Reason: "FailedGetResourceMetric", Message: "metrics API unavailable", At: at(9, 0)}}},
+		{Name: "two", UID: "h-two", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(3), Generation: 2, ObservedGeneration: 1, Conditions: []Condition{{Type: "AbleToScale", Status: condFalse, Reason: "FailedGetScale"}}},
+	}
+	r := analyze(t, in)
+	l := link(t, r, LinkHPA)
+	if l.Text != "HPA: 2 HPAs referenciam o alvo por nome." || !hasEvidence(l, "ScalingActive=False FailedGetResourceMetric: metrics API unavailable") || !hasEvidence(l, "AbleToScale=False FailedGetScale") {
+		t.Fatalf("%+v", l)
+	}
+	stale := false
+	for _, e := range l.Evidence {
+		stale = stale || e.UID == "h-two" && strings.Contains(e.Source, "geração atual ainda não observada")
+	}
+	if !stale {
+		t.Fatalf("condição de geração antiga sem ressalva: %+v", l.Evidence)
+	}
+	slices.Reverse(in.HPAs)
+	if !reflect.DeepEqual(r, analyze(t, in)) {
+		t.Fatal("ordem dos HPAs mudou o relatório")
+	}
+	one := healthy()
+	one.HPAs = in.HPAs[:1]
+	if l := link(t, analyze(t, one), LinkHPA); l.Rule != rule("hpa-geracao") || !hasEvidence(l, "FailedGetScale") {
+		t.Fatalf("HPA com geração antiga perdeu a condição: %+v", l)
 	}
 }
 
