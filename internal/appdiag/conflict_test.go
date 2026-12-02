@@ -1,6 +1,7 @@
 package appdiag
 
 import (
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
@@ -272,6 +273,57 @@ func TestLynxR4ConflictingPodCannotCountFullyReady(t *testing.T) {
 			if pl := link(t, r, LinkPods); pl.State != StateUnknown || pl.Text != "Pods: condição Ready conflitante entre cópias em 1 pods." {
 				t.Fatalf("%+v", pl)
 			}
+		}
+	}
+}
+
+func TestConflictingCopiesPropertyInBothOrders(t *testing.T) {
+	bases := map[uintptr][]copyCase{}
+	var keys []uintptr
+	for _, c := range copyCases {
+		k := reflect.ValueOf(c.base).Pointer()
+		if _, ok := bases[k]; !ok {
+			keys = append(keys, k)
+		}
+		bases[k] = append(bases[k], c)
+	}
+	rng := rand.New(rand.NewPCG(5, 8))
+	for range 2000 {
+		cases := bases[keys[rng.IntN(len(keys))]]
+		in := cases[0].base()
+		var conflicting []copyCase
+		for _, c := range cases {
+			switch rng.IntN(3) {
+			case 0:
+				c.add(&in, true)
+				conflicting = append(conflicting, c)
+			case 1:
+				c.add(&in, false)
+			}
+		}
+		r := analyze(t, in)
+		rev := in
+		reverseAll(&rev)
+		if !reflect.DeepEqual(r, analyze(t, rev)) {
+			t.Fatalf("ordem mudou o relatório com %d cópias conflitantes", len(conflicting))
+		}
+		for _, c := range conflicting {
+			l := link(t, r, c.link)
+			if l.State == StateReady || l.Coverage == CoverageComplete || strings.HasPrefix(r.Verdict, "Pronto") {
+				t.Fatalf("%s: conflito ficou pronto: %+v", c.name, l)
+			}
+			versions := 0
+			for _, e := range l.Evidence {
+				if e.Source == "cópias conflitantes da mesma identidade" && e.Kind == c.kind {
+					versions++
+				}
+			}
+			if versions < 2 && !r.Truncated {
+				t.Fatalf("%s: versões ausentes: %+v", c.name, l.Evidence)
+			}
+		}
+		if len(conflicting) == 0 && strings.Contains(dumpOf(r), "cópias conflitantes") {
+			t.Fatalf("cópias idênticas viraram conflito: %q", r.Verdict)
 		}
 	}
 }
