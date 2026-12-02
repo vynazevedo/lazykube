@@ -49,8 +49,13 @@ type Executor struct {
 	failed  atomic.Bool
 	refusal atomic.Pointer[AuditRefusal]
 
-	sendMu sync.Mutex
-	sends  map[string]Dispatch
+	sendMu     sync.Mutex
+	sends      map[string]Dispatch
+	unfinished []string
+
+	dispatchMu sync.Mutex
+
+	active activeSet
 }
 
 func NewExecutor(ctx context.Context, s Session, p Policy, a Authorizer, b Backend, audit Auditor, clock Clock) (*Executor, error) {
@@ -65,6 +70,7 @@ const closeWait = 2 * time.Second
 
 func (e *Executor) Close() {
 	e.cancel()
+	e.active.close()
 	idle := make(chan struct{})
 	go func() {
 		defer close(idle)
@@ -74,10 +80,47 @@ func (e *Executor) Close() {
 	}()
 	timer := time.NewTimer(closeWait)
 	defer timer.Stop()
+	e.awaitIdle(idle, timer.C)
+	e.markUnfinished(e.active.all())
+}
+
+func (e *Executor) awaitIdle(idle <-chan struct{}, expired <-chan time.Time) {
 	select {
 	case <-idle:
-	case <-timer.C:
+	case <-expired:
+		return
 	}
+	for _, h := range e.active.all() {
+		select {
+		case <-h.Done():
+		case <-expired:
+			return
+		}
+	}
+}
+
+func (e *Executor) markUnfinished(handles []*ActiveHandle) {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	for _, h := range handles {
+		if h.finished || slices.Contains(e.unfinished, h.id) {
+			continue
+		}
+		e.unfinished = append(e.unfinished, h.id)
+		e.sends[h.id] = Dispatch{Sent: true, Outcome: Unknown}
+	}
+}
+
+func (e *Executor) Unfinished() []string {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	return slices.Clone(e.unfinished)
+}
+
+func (e *Executor) dispatch(send func() error) error {
+	e.dispatchMu.Lock()
+	defer e.dispatchMu.Unlock()
+	return send()
 }
 
 func (e *Executor) Dispatch(id string) Dispatch {
@@ -162,6 +205,12 @@ func (e *Executor) access(ctx context.Context, r Request) error {
 	return nil
 }
 func (e *Executor) event(id string, r Request, d Decision, phase string, outcome Reason) error {
+	e.dispatchMu.Lock()
+	defer e.dispatchMu.Unlock()
+	return e.record(id, r, d, phase, outcome)
+}
+
+func (e *Executor) record(id string, r Request, d Decision, phase string, outcome Reason) error {
 	if e.failed.Load() {
 		return AuditFailed
 	}
@@ -182,6 +231,8 @@ func (e *Executor) failAudit(err error) error {
 }
 
 func (e *Executor) CheckAudit(create bool) error {
+	e.dispatchMu.Lock()
+	defer e.dispatchMu.Unlock()
 	if e.failed.Load() {
 		return AuditFailed
 	}
@@ -308,6 +359,9 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 	if err != nil {
 		return refuse(d, safeReason(err, Invalid))
 	}
+	if Active(p.request.Action) {
+		return refuse(d, Unsupported)
+	}
 	if !c.Approved || d.HighRisk && c.Resource != p.request.Target.Name || d.Mode.Protected && c.Context != e.session.Context {
 		return refuse(d, ConfirmationRequired)
 	}
@@ -331,16 +385,18 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 	if err != nil {
 		return refuse(d, safeReason(err, Stale))
 	}
-	if err = e.event(id, p.request, d, "intent", ""); err != nil {
-		return result, err
-	}
 	var state Dispatch
-	if e.planExpired(ctx, p) {
-		result.Outcome = Canceled
-	} else {
+	err = e.dispatch(func() error {
+		if err := e.record(id, p.request, d, "intent", ""); err != nil {
+			return err
+		}
+		if e.planExpired(ctx, p) {
+			result.Outcome = Canceled
+			return nil
+		}
 		state.Sent = true
 		e.dispatched(id, state)
-		err = e.backend.Send(ctx, p.request, false)
+		err := e.backend.Send(ctx, p.request, false)
 		var unsent NotSent
 		switch {
 		case err == nil:
@@ -355,6 +411,10 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 		default:
 			result.Outcome = Unknown
 		}
+		return nil
+	})
+	if err != nil {
+		return result, err
 	}
 	auditErr := e.event(id, p.request, d, "result", result.Outcome)
 	state.Outcome, state.Recorded = result.Outcome, auditErr == nil

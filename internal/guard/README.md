@@ -140,6 +140,55 @@ sem enviar nada e registra o cancelamento. `AuditBlocked` informa a falha de aud
 para a tela. `Close` cancela as operacoes e espera ate dois segundos pelo registro
 do resultado em andamento.
 
+Exec e port-forward nao passam por `Execute`, que os recusa como `unsupported`.
+`StartActive` consome o preview e repete politica, confirmacao, audit, SSAR e
+identidade sob o mutex; grava o intent e faz um unico handshake pelo `ActiveBackend`
+do transporte. O prazo de dois minutos do preview limita so a autorizacao e o
+handshake: `Open` recebe um contexto de inicio com esse prazo e outro de vida, filho
+da sessao e nunca do chamador. Depois do handshake o executor grava `started`, solta
+o mutex e devolve um `ActiveHandle` com ID, `Cancel` e `Done`; o stream continua fora
+do mutex. No maximo cinco acessos ativos por executor; o sexto e recusado antes do
+handshake. Nao ha segunda admissao do mesmo preview nem repeticao automatica.
+
+O fim do acesso grava uma fase so com evidencia remota explicita. Exec termina em
+`finished` apenas quando o transporte entrega o codigo de saida (`ExitKnown`):
+`succeeded` para zero e `remote_failed` para os demais. Port-forward termina em
+`finished` apenas quando o transporte confirma listener e conexoes fechados (`Closed`).
+Fim limpo sem essa evidencia, erro do stream ou cancelamento local sem confirmacao
+gravam `unknown`, sem codigo de saida. `failed` fica para handshake recusado ou que
+provadamente nao aconteceu (`NotSent`); outro erro de handshake vira `unknown`.
+`ActiveResult.Recorded` diz se a fase final foi gravada, separado do resultado remoto.
+O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload.
+
+Audit e despacho sao serializados por um mutex proprio: toda gravacao e toda checagem
+do audit esperam a secao que vai do intent ao retorno do `Send` ou do `Open`, com o
+`started` gravado dentro dela. O ponto de linearizacao e a entrada nessa secao: falha de
+audit vinda de outro stream, de `Observe` ou de `Execute` acontece antes, e a acao e
+recusada sem handshake, ou depois do envio decidido. O stream nao segura esse mutex.
+O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started` falhar,
+o stream e cancelado e novas acoes ficam bloqueadas.
+
+`Close` cancela os handles pelo contexto da sessao e espera por eles dentro do mesmo
+prazo de dois segundos. O handle existe desde antes do `Open`, entao um handshake em
+voo conta no limite e e visto pelo `Close` sem depender de o transporte respeitar o
+cancelamento. A entrada no conjunto de handles e uma admissao atomica que o `Close`
+fecha antes de esperar: depois disso nenhum handle novo entra e nenhum `Open` comeca;
+o inicio recusado grava `failed` com `canceled`. Handle que ainda nao terminou no prazo aparece em `Unfinished` e em
+`Dispatch` como enviado, `unknown` e nao registrado. Fim e marcacao passam pelo mesmo
+lock: a marcacao nunca sobrescreve um fim ja gravado, e um fim gravado depois da
+marcacao substitui o `unknown` no `Dispatch`, mantendo o ID em `Unfinished`. Se o
+`Open` voltar com stream depois do `Close`, o executor grava `started`, acompanha o
+stream ja cancelado ate o fim (normalmente `unknown`) e devolve o handle com erro
+`canceled`; sem alegar fechamento. Falha tardia do `Open` grava `failed` ou `unknown`
+como antes. Essas gravacoes podem acontecer depois do `Close`, como um `Execute`
+preso; o escritor de arquivo trava o diretorio a cada linha, entao nunca intercalam com
+as de um executor novo, mas falha no executor antigo nao bloqueia o novo. Quem fecha o
+executor deve ler `Unfinished` e o `Dispatch` desses IDs e repassar a falha antes de
+descarta-lo: isso e dependencia da integracao antes de habilitar exec e port-forward. O limite
+de cinco acessos e por executor, nao por processo. O transporte WebSocket, o terminal e
+o port-forward ainda nao existem: sem `ActiveBackend` o executor recusa exec e
+port-forward.
+
 A tecla `o` da TUI usa apenas scale, restart, delete, cordon e uncordon. Edit,
 exec e port-forward continuam sem handler. No Radar e na Security so age em pod exato
 por UID e resourceVersion. O header mostra o modo, a protecao, a
