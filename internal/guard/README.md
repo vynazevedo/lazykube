@@ -140,6 +140,26 @@ sem enviar nada e registra o cancelamento. `AuditBlocked` informa a falha de aud
 para a tela. `Close` cancela as operacoes e espera ate dois segundos pelo registro
 do resultado em andamento.
 
+Exec e port-forward nao passam por `Execute`, que os recusa como `unsupported`.
+`StartActive` consome o preview e repete politica, confirmacao, audit, SSAR e
+identidade sob o mutex; grava o intent e faz um unico handshake pelo `ActiveBackend`
+do transporte. O prazo de dois minutos do preview limita so a autorizacao e o
+handshake: `Open` recebe um contexto de inicio com esse prazo e outro de vida, filho
+da sessao e nunca do chamador. Depois do handshake o executor grava `started`, solta
+o mutex e devolve um `ActiveHandle` com ID, `Cancel` e `Done`; o stream continua fora
+do mutex. No maximo cinco acessos ativos por executor; o sexto e recusado antes do
+handshake. Nao ha segunda admissao do mesmo preview nem repeticao automatica.
+
+O fim do acesso grava uma fase: `finished` com `succeeded`, ou `remote_failed` quando
+o processo remoto terminou com codigo diferente de zero; `unknown` quando o stream
+caiu ou foi cancelado sem confirmacao remota; `failed` quando o handshake foi recusado
+ou provadamente nao aconteceu (`NotSent`). Erro de handshake sem prova vira `unknown`.
+O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload. Se gravar
+`started` falhar, o stream e cancelado e novas acoes ficam bloqueadas. `Close` cancela
+os handles pelo contexto da sessao e espera por eles dentro do mesmo prazo de dois
+segundos. O transporte WebSocket, o terminal e o port-forward ainda nao existem: sem
+`ActiveBackend` o executor recusa exec e port-forward.
+
 A tecla `o` da TUI usa apenas scale, restart, delete, cordon e uncordon. Edit,
 exec e port-forward continuam sem handler. No Radar e na Security so age em pod exato
 por UID e resourceVersion. O header mostra o modo, a protecao, a
