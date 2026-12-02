@@ -1,0 +1,452 @@
+package data
+
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+)
+
+const capacityStaleFloor = 30 * time.Second
+
+type RatioState string
+
+const (
+	RatioComplete    RatioState = "completo"
+	RatioLowerBound  RatioState = "limite inferior"
+	RatioUnavailable RatioState = "indisponivel"
+)
+
+type Ratio struct {
+	State   RatioState
+	Percent float64
+	Global  bool
+}
+
+func (r Ratio) Text() string {
+	switch r.State {
+	case RatioComplete:
+		return strconv.FormatFloat(r.Percent, 'f', 0, 64) + "%"
+	case RatioLowerBound:
+		return ">=" + strconv.FormatFloat(r.Percent, 'f', 0, 64) + "%"
+	}
+	return "--"
+}
+
+type LimitTotal struct {
+	Reading
+	Complete bool
+	NoLimit  int
+}
+
+func (l LimitTotal) Text(res CapacityResource) string {
+	if l.State != ReadingMeasured || l.Complete {
+		return l.Reading.Text(res)
+	}
+	return fmt.Sprintf("limits conhecidos >=%s; %d sem limite", FormatAmount(res, l.Value), l.NoLimit)
+}
+
+type ResourceTotals struct {
+	Usage       Reading
+	Requests    Reading
+	Limits      LimitTotal
+	Allocatable Reading
+	NoRequest   int
+	UsageOfA    Ratio
+	RequestsOfA Ratio
+	LimitsOfA   Ratio
+}
+
+type NodeView struct {
+	UID            string
+	Name           string
+	Ready          NodeCondition
+	Pressure       []string
+	Cordoned       bool
+	Taints         []NodeTaint
+	Pods           int
+	PodsCapacity   Amount
+	Totals         [2]ResourceTotals
+	FreshnessKnown bool
+}
+
+type NamespaceView struct {
+	Name        string
+	Pods        int
+	Unscheduled int
+	Totals      [2]ResourceTotals
+}
+
+type CapacityView struct {
+	Global                bool
+	Filter                []string
+	Nodes                 []NodeView
+	Namespaces            []NamespaceView
+	Cluster               [2]ResourceTotals
+	AdditionalAllocatable [2]Reading
+	UnscheduledPods       int
+	UnscheduledRequests   [2]Reading
+	OrphanPods            int
+	RejectedSamples       int
+	DuplicateEntities     int
+}
+
+type readingSum struct {
+	value             int64
+	observed, total   int
+	overflow          bool
+	stale, collecting int
+	denied, notServed int
+	freshnessUnknown  bool
+}
+
+func (s *readingSum) add(r Reading) {
+	s.total++
+	switch r.State {
+	case ReadingMeasured:
+		v, ok := addChecked(s.value, r.Value)
+		s.value, s.overflow = v, s.overflow || !ok
+		s.observed++
+		s.freshnessUnknown = s.freshnessUnknown || !r.FreshnessKnown
+	case ReadingStale:
+		s.stale++
+	case ReadingCollecting:
+		s.collecting++
+	case ReadingDenied:
+		s.denied++
+	case ReadingNotServed:
+		s.notServed++
+	}
+}
+
+func (s readingSum) reading() Reading {
+	switch {
+	case s.overflow || s.total == 0:
+		return Reading{State: ReadingUnknown}
+	case s.observed == s.total:
+		return Reading{State: ReadingMeasured, Value: s.value, Observed: s.observed, Total: s.total, FreshnessKnown: !s.freshnessUnknown}
+	case s.denied == s.total:
+		return Reading{State: ReadingDenied, Total: s.total}
+	case s.notServed == s.total:
+		return Reading{State: ReadingNotServed, Total: s.total}
+	case s.collecting > 0:
+		return Reading{State: ReadingCollecting, Value: s.value, Observed: s.observed, Total: s.total}
+	case s.observed > 0 || s.stale > 0:
+		return Reading{State: ReadingPartial, Value: s.value, Observed: s.observed, Total: s.total}
+	}
+	return Reading{State: ReadingUnknown, Total: s.total}
+}
+
+func staleAfter(window time.Duration) time.Duration {
+	return max(capacityStaleFloor, 2*window)
+}
+
+func channelReading(ch MetricsChannel) (Reading, bool) {
+	switch ch.State {
+	case ChannelDenied:
+		return Reading{State: ReadingDenied}, true
+	case ChannelNotServed:
+		return Reading{State: ReadingNotServed}, true
+	case ChannelUnknown, "":
+		return Reading{State: ReadingUnknown}, true
+	}
+	return Reading{}, false
+}
+
+func sampleReading(value int64, ts, created time.Time, window time.Duration, now time.Time) (Reading, bool) {
+	if !ts.IsZero() && !created.IsZero() && ts.Before(created) {
+		return Reading{State: ReadingUnknown}, false
+	}
+	if value < 0 {
+		return Reading{State: ReadingUnknown}, false
+	}
+	if ts.IsZero() {
+		return Reading{State: ReadingMeasured, Value: value}, true
+	}
+	age := max(0, now.Sub(ts))
+	if age > staleAfter(window) {
+		return Reading{State: ReadingStale, Value: value, Age: age, FreshnessKnown: true}, true
+	}
+	return Reading{State: ReadingMeasured, Value: value, Age: age, FreshnessKnown: true}, true
+}
+
+func nodeUsage(n NodeCapacity, ch MetricsChannel, now time.Time, res CapacityResource) (Reading, bool) {
+	if r, done := channelReading(ch); done {
+		return r, true
+	}
+	if n.Usage == nil {
+		if ch.State == ChannelCollecting {
+			return Reading{State: ReadingCollecting, Total: 1}, true
+		}
+		return Reading{State: ReadingUnknown}, true
+	}
+	a := n.Usage.Usage.Get(res)
+	if !a.Known {
+		return Reading{State: ReadingUnknown}, true
+	}
+	return sampleReading(a.Value, n.Usage.Timestamp, n.CreatedAt, n.Usage.Window, now)
+}
+
+func podUsage(p PodCapacity, ch MetricsChannel, now time.Time, res CapacityResource) (Reading, bool) {
+	if r, done := channelReading(ch); done {
+		return r, true
+	}
+	if p.Usage == nil {
+		if ch.State == ChannelCollecting {
+			return Reading{State: ReadingCollecting, Total: 1}, true
+		}
+		return Reading{State: ReadingUnknown}, true
+	}
+	seen := make(map[string]bool, len(p.Usage.Containers))
+	var sum int64
+	for _, c := range p.Usage.Containers {
+		a := c.Usage.Get(res)
+		if seen[c.Name] || (a.Known && a.Value < 0) {
+			return Reading{State: ReadingUnknown}, false
+		}
+		if !a.Known {
+			return Reading{State: ReadingUnknown}, true
+		}
+		seen[c.Name] = true
+		var ok bool
+		if sum, ok = addChecked(sum, a.Value); !ok {
+			return Reading{State: ReadingUnknown}, true
+		}
+	}
+	if len(seen) == 0 {
+		return Reading{State: ReadingUnknown}, true
+	}
+	return sampleReading(sum, p.Usage.Timestamp, p.CreatedAt, p.Usage.Window, now)
+}
+
+type reserveSum struct {
+	requests, limits    readingSum
+	limitsIncomplete    int
+	noRequest, resizing int
+}
+
+func (r *reserveSum) add(res CapacityResource, p PodReservation) {
+	req, lim := p.Request[res], p.Limit[res]
+	switch {
+	case !req.Known:
+		r.requests.add(Reading{State: ReadingUnknown})
+	case req.ResizePending:
+		r.resizing++
+		r.requests.add(Reading{State: ReadingStale})
+	default:
+		r.requests.add(Reading{State: ReadingMeasured, Value: req.Value, FreshnessKnown: true})
+	}
+	if req.Known && !req.Declared {
+		r.noRequest++
+	}
+	if !lim.Known || lim.ResizePending {
+		r.limits.add(Reading{State: ReadingUnknown})
+		return
+	}
+	r.limits.add(Reading{State: ReadingMeasured, Value: lim.Value, FreshnessKnown: true})
+	if !lim.Complete {
+		r.limitsIncomplete++
+	}
+}
+
+func (r reserveSum) totals(inventory bool) (Reading, LimitTotal, int) {
+	req := r.requests.reading()
+	if r.requests.total == 0 {
+		req = Reading{State: ReadingMeasured, FreshnessKnown: true}
+	}
+	lim := LimitTotal{Reading: r.limits.reading(), Complete: r.limitsIncomplete == 0, NoLimit: r.limitsIncomplete}
+	if r.limits.total == 0 {
+		lim = LimitTotal{Reading: Reading{State: ReadingMeasured, FreshnessKnown: true}, Complete: true}
+	}
+	if !inventory {
+		req = partialInventory(req)
+		lim.Reading = partialInventory(lim.Reading)
+	}
+	return req, lim, r.noRequest
+}
+
+func partialInventory(r Reading) Reading {
+	if r.State == ReadingMeasured {
+		r.State = ReadingPartial
+	}
+	return r
+}
+
+func ratio(num Reading, complete bool, den Reading, global bool) Ratio {
+	if num.State != ReadingMeasured || den.State != ReadingMeasured || den.Value <= 0 {
+		return Ratio{State: RatioUnavailable, Global: global}
+	}
+	p := 100 * float64(num.Value) / float64(den.Value)
+	if !complete {
+		return Ratio{State: RatioLowerBound, Percent: p, Global: global}
+	}
+	return Ratio{State: RatioComplete, Percent: p, Global: global}
+}
+
+func (t *ResourceTotals) finish(global bool) {
+	t.UsageOfA = ratio(t.Usage, true, t.Allocatable, true)
+	t.RequestsOfA = ratio(t.Requests, true, t.Allocatable, global)
+	t.LimitsOfA = ratio(t.Limits.Reading, t.Limits.Complete, t.Allocatable, global)
+}
+
+func inFilter(filter []string, namespace string) bool {
+	return len(filter) == 0 || slices.Contains(filter, namespace)
+}
+
+func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) CapacityView {
+	v := CapacityView{
+		Filter: slices.Clone(filter),
+		Global: s.Scope.AllNamespaces && s.PodInventory.State == CoverageComplete && len(filter) == 0,
+	}
+	podsComplete := s.PodInventory.State == CoverageComplete
+	nodes := make([]NodeCapacity, 0, len(s.Nodes))
+	byName := map[string]int{}
+	seenNodes := map[string]bool{}
+	for _, n := range s.Nodes {
+		if n.UID == "" || seenNodes[n.UID] {
+			v.DuplicateEntities++
+			continue
+		}
+		seenNodes[n.UID] = true
+		nodes = append(nodes, n)
+	}
+	slices.SortFunc(nodes, func(a, b NodeCapacity) int {
+		if c := cmp.Compare(a.Name, b.Name); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.UID, b.UID)
+	})
+	for i, n := range nodes {
+		byName[n.Name] = i
+	}
+	nodeReserve := make([][2]reserveSum, len(nodes))
+	nodePods := make([]int, len(nodes))
+	var clusterReserve, unscheduled [2]reserveSum
+	nsReserve := map[string]*[2]reserveSum{}
+	nsUsage := map[string]*[2]readingSum{}
+	nsPods, nsPending := map[string]int{}, map[string]int{}
+	seenPods := map[string]bool{}
+	for _, p := range s.Pods {
+		if p.UID == "" || seenPods[p.UID] {
+			v.DuplicateEntities++
+			continue
+		}
+		seenPods[p.UID] = true
+		if p.Terminal() || !inFilter(filter, p.Namespace) {
+			continue
+		}
+		r := p.Reservation()
+		if nsReserve[p.Namespace] == nil {
+			nsReserve[p.Namespace], nsUsage[p.Namespace] = &[2]reserveSum{}, &[2]readingSum{}
+		}
+		rejected := false
+		for _, res := range CapacityResources {
+			u, valid := podUsage(p, s.PodMetrics, now, res)
+			rejected = rejected || !valid
+			nsUsage[p.Namespace][res].add(u)
+		}
+		if rejected {
+			v.RejectedSamples++
+		}
+		if p.NodeName == "" {
+			v.UnscheduledPods++
+			nsPending[p.Namespace]++
+			for _, res := range CapacityResources {
+				unscheduled[res].add(res, r)
+			}
+			continue
+		}
+		nsPods[p.Namespace]++
+		i, ok := byName[p.NodeName]
+		if !ok {
+			v.OrphanPods++
+		} else {
+			nodePods[i]++
+		}
+		for _, res := range CapacityResources {
+			nsReserve[p.Namespace][res].add(res, r)
+			clusterReserve[res].add(res, r)
+			if ok {
+				nodeReserve[i][res].add(res, r)
+			}
+		}
+	}
+	var clusterUsage, clusterAlloc, additional [2]readingSum
+	nodeRejected := map[string]bool{}
+	for i, n := range nodes {
+		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
+		for name, c := range map[string]NodeCondition{"Memory": n.MemoryPressure, "Disk": n.DiskPressure, "PID": n.PIDPressure} {
+			if c == NodeConditionTrue {
+				nv.Pressure = append(nv.Pressure, name)
+			}
+		}
+		slices.Sort(nv.Pressure)
+		for _, res := range CapacityResources {
+			t := &nv.Totals[res]
+			u, valid := nodeUsage(n, s.NodeMetrics, now, res)
+			if !valid {
+				nodeRejected[n.UID] = true
+			}
+			t.Usage = u
+			nv.FreshnessKnown = nv.FreshnessKnown && (u.State != ReadingMeasured || u.FreshnessKnown)
+			if a := n.Allocatable.Get(res); a.Known && a.Value >= 0 {
+				t.Allocatable = Reading{State: ReadingMeasured, Value: a.Value, Observed: 1, Total: 1, FreshnessKnown: true}
+			} else {
+				t.Allocatable = Reading{State: ReadingUnknown, Total: 1}
+			}
+			t.Requests, t.Limits, t.NoRequest = nodeReserve[i][res].totals(podsComplete)
+			t.finish(v.Global)
+			clusterUsage[res].add(t.Usage)
+			clusterAlloc[res].add(t.Allocatable)
+			if n.Ready == NodeConditionTrue && !n.Unschedulable {
+				if t.Allocatable.State == ReadingMeasured && t.Requests.State == ReadingMeasured && v.Global {
+					additional[res].add(Reading{State: ReadingMeasured, Value: max(0, t.Allocatable.Value-t.Requests.Value), FreshnessKnown: true})
+				} else {
+					additional[res].add(Reading{State: ReadingUnknown})
+				}
+			}
+		}
+		v.Nodes = append(v.Nodes, nv)
+	}
+	v.RejectedSamples += len(nodeRejected)
+	nodesComplete := s.NodeInventory.State == CoverageComplete
+	for _, res := range CapacityResources {
+		t := &v.Cluster[res]
+		t.Usage = clusterUsage[res].reading()
+		t.Allocatable = clusterAlloc[res].reading()
+		if !nodesComplete && t.Allocatable.State == ReadingMeasured {
+			t.Allocatable.State = ReadingPartial
+		}
+		if !nodesComplete && t.Usage.State == ReadingMeasured {
+			t.Usage.State = ReadingPartial
+		}
+		t.Requests, t.Limits, t.NoRequest = clusterReserve[res].totals(podsComplete)
+		t.finish(v.Global)
+		v.AdditionalAllocatable[res] = additional[res].reading()
+		if additional[res].total == 0 && nodesComplete {
+			v.AdditionalAllocatable[res] = Reading{State: ReadingMeasured, FreshnessKnown: true}
+		}
+		if !v.Global {
+			v.AdditionalAllocatable[res] = Reading{State: ReadingUnknown}
+		}
+		v.UnscheduledRequests[res], _, _ = unscheduled[res].totals(podsComplete)
+	}
+	names := make([]string, 0, len(nsReserve))
+	for name := range nsReserve {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		nv := NamespaceView{Name: name, Pods: nsPods[name], Unscheduled: nsPending[name]}
+		for _, res := range CapacityResources {
+			t := &nv.Totals[res]
+			t.Usage = nsUsage[name][res].reading()
+			t.Requests, t.Limits, t.NoRequest = nsReserve[name][res].totals(podsComplete)
+			t.Allocatable = Reading{State: ReadingUnknown}
+			t.finish(false)
+		}
+		v.Namespaces = append(v.Namespaces, nv)
+	}
+	return v
+}
