@@ -258,36 +258,68 @@ func scheduling(f facts) Link {
 	return l
 }
 
-func podReason(p Pod) string {
+type motive struct {
+	reason    string
+	container string
+}
+
+func (m motive) text() string {
+	if m.container == "" {
+		return m.reason
+	}
+	return m.reason + " (container " + m.container + ")"
+}
+
+func podMotives(p Pod) []motive {
+	var out []motive
 	if p.Phase == "Failed" && p.Reason == podEvicted {
-		return podEvicted
+		out = append(out, motive{reason: podEvicted})
 	}
 	for _, c := range p.Containers {
 		if slices.Contains(brokenPodReasons, c.WaitingReason) {
-			return c.WaitingReason
+			out = append(out, motive{reason: c.WaitingReason, container: c.Name})
 		}
 	}
-	if p.Phase == podPending {
-		return podPending
+	if len(out) == 0 && p.Phase == podPending {
+		out = append(out, motive{reason: podPending})
 	}
-	return ""
+	return out
 }
 
-func termination(p Pod) (string, bool) {
-	var other string
+type exit struct {
+	summary  string
+	evidence string
+	oom      bool
+}
+
+func terminations(p Pod) []exit {
+	var out []exit
 	for _, c := range p.Containers {
 		t := c.LastTerminated
 		if t == nil {
 			continue
 		}
 		if t.Reason == "OOMKilled" && !t.FinishedAt.IsZero() {
-			return fmt.Sprintf("Container %s: OOMKilled às %s; exit code %d.", safe(c.Name), clock(t.FinishedAt), t.ExitCode), true
+			text := fmt.Sprintf("Container %s: OOMKilled às %s; exit code %d.", c.Name, clock(t.FinishedAt), t.ExitCode)
+			out = append(out, exit{summary: text, evidence: text, oom: true})
+			continue
 		}
-		if other == "" && t.ExitCode != 0 {
-			other = fmt.Sprintf("Encerramento %d; causa não confirmada.", t.ExitCode)
+		if t.ExitCode != 0 {
+			text := fmt.Sprintf("Encerramento %d; causa não confirmada.", t.ExitCode)
+			out = append(out, exit{summary: text, evidence: "Container " + c.Name + ": " + text})
 		}
 	}
-	return other, other != ""
+	return out
+}
+
+func citeMotives(l *Link, pods []Pod, motives [][]motive, keep func(motive) bool) {
+	for i, p := range pods {
+		for _, m := range motives[i] {
+			if keep(m) {
+				l.cite(podEvidence(p, "pods-motivo", m.text()))
+			}
+		}
+	}
 }
 
 func (f facts) desired() Count {
@@ -303,54 +335,52 @@ func podsLink(f facts) Link {
 		return emptyPods(f, l)
 	}
 	counts := map[string][]Pod{}
-	for _, p := range f.pods {
-		if r := podReason(p); r != "" {
-			counts[r] = append(counts[r], p)
+	motives := make([][]motive, len(f.pods))
+	for i, p := range f.pods {
+		seen := map[string]bool{}
+		for _, m := range podMotives(p) {
+			motives[i] = append(motives[i], m)
+			if !seen[m.reason] {
+				seen[m.reason] = true
+				counts[m.reason] = append(counts[m.reason], p)
+			}
 		}
 	}
-	motive := ""
+	chosen := ""
 	for _, r := range brokenPodReasons {
-		if len(counts[r]) > len(counts[motive]) {
-			motive = r
+		if len(counts[r]) > len(counts[chosen]) {
+			chosen = r
 		}
 	}
-	if motive == "" && len(counts[podPending]) > 0 {
-		motive = podPending
+	if chosen == "" && len(counts[podPending]) > 0 {
+		chosen = podPending
 	}
 	var since time.Time
-	if motive != "" {
-		for _, p := range counts[motive] {
-			if !p.ObservedSince.IsZero() && (since.IsZero() || p.ObservedSince.Before(since)) {
-				since = p.ObservedSince
-			}
-			l.cite(podEvidence(p, "pods-motivo", motive))
-		}
-		for _, r := range append(slices.Clone(brokenPodReasons), podPending) {
-			if r == motive {
-				continue
-			}
-			for _, p := range counts[r] {
-				l.cite(podEvidence(p, "pods-motivo", r))
-			}
+	for _, p := range counts[chosen] {
+		if !p.ObservedSince.IsZero() && (since.IsZero() || p.ObservedSince.Before(since)) {
+			since = p.ObservedSince
 		}
 	}
+	citeMotives(&l, f.pods, motives, func(m motive) bool { return m.reason == chosen })
+	citeMotives(&l, f.pods, motives, func(m motive) bool { return m.reason != chosen })
 	var lastExit string
+	oom := false
 	for _, p := range f.pods {
-		if text, ok := termination(p); ok {
-			l.cite(podEvidence(p, "encerramento", text))
-			if lastExit == "" || strings.Contains(text, "OOMKilled") && !strings.Contains(lastExit, "OOMKilled") {
-				lastExit = text
+		for _, e := range terminations(p) {
+			l.cite(podEvidence(p, "encerramento", e.evidence))
+			if lastExit == "" || e.oom && !oom {
+				lastExit, oom = e.summary, oom || e.oom
 			}
 		}
 	}
-	if motive != "" {
-		affected := counts[motive]
+	if chosen != "" {
+		affected := counts[chosen]
 		l.Affected = N(int64(len(affected)))
 		st := StateBroken
-		if motive == podPending {
+		if chosen == podPending {
 			st = StateAttention
 		}
-		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", len(affected), len(f.pods), motive, clock(since)))
+		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", len(affected), len(f.pods), chosen, clock(since)))
 		return l
 	}
 	if lastExit != "" {
@@ -449,10 +479,11 @@ func probes(f facts) Link {
 		for _, e := range warnings(f, p.UID, "Unhealthy") {
 			ct := findContainer(p, containerOf(e.FieldPath))
 			kind := probeKind(e.Message, ct)
-			if seen[kind] {
+			key := kind + "/" + containerOf(e.FieldPath)
+			if seen[key] {
 				continue
 			}
-			seen[kind] = true
+			seen[key] = true
 			hits[kind] = append(hits[kind], probeHit{pod: p, event: e, ct: ct})
 		}
 	}

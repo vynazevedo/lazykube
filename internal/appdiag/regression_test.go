@@ -142,7 +142,7 @@ func TestLynxPendingDoesNotHideCrash(t *testing.T) {
 	if l.State != StateBroken || l.Text != "Pods: 1/3 com CrashLoopBackOff; observado desde 12:00:00." {
 		t.Fatalf("confirmed crash disappears: %+v", l)
 	}
-	if !hasEvidence(l, "CrashLoopBackOff") || !hasEvidence(l, "Pending") || l.Evidence[0].Text != "CrashLoopBackOff" {
+	if !hasEvidence(l, "CrashLoopBackOff") || !hasEvidence(l, "Pending") || l.Evidence[0].Text != "CrashLoopBackOff (container api)" {
 		t.Fatalf("motivos preservados na ordem de gravidade: %+v", l.Evidence)
 	}
 }
@@ -302,5 +302,55 @@ func TestForeignJobEventsStayOutOfTheCronJob(t *testing.T) {
 	in.Events = []Event{{UID: "ev", Type: typeWarning, Reason: "FailedCreate", Message: `pods "x" is forbidden: exceeded quota: intrusa`, InvolvedUID: "foreign-job", Last: at(6, 0)}}
 	if l := link(t, analyze(t, in), LinkAdmission); l.State == StateBroken || len(l.Evidence) != 0 {
 		t.Fatalf("evento de Job de outro namespace: %+v", l)
+	}
+}
+
+func TestLynxR2MultipleContainerFailures(t *testing.T) {
+	for _, names := range [][2]string{{"a-image", "z-crash"}, {"z-image", "a-crash"}} {
+		in := healthy()
+		in.Pods[0].Containers = []Container{{Name: names[0], WaitingReason: "ImagePullBackOff"}, {Name: names[1], WaitingReason: "CrashLoopBackOff"}}
+		in.Pods[0].Ready = condFalse
+		r := analyze(t, in)
+		l := link(t, r, LinkPods)
+		if l.State != StateBroken || !hasEvidence(l, "CrashLoopBackOff (container "+names[1]+")") || !hasEvidence(l, "ImagePullBackOff (container "+names[0]+")") {
+			t.Fatalf("%v: segunda falha apagada: %+v", names, l)
+		}
+		var ids []string
+		for _, e := range r.Timeline {
+			ids = append(ids, e.ID)
+		}
+		if !strings.Contains(fmt.Sprint(ids), "pod/CrashLoopBackOff/"+names[1]) || !strings.Contains(fmt.Sprint(ids), "pod/ImagePullBackOff/"+names[0]) {
+			t.Fatalf("%v: timeline sem os dois motivos: %v", names, ids)
+		}
+	}
+}
+
+func TestEveryContainerTerminationAndProbeStays(t *testing.T) {
+	in := healthy()
+	in.Pods[0].Containers = []Container{
+		{Name: "api", Readiness: true, LastTerminated: &Termination{Reason: "Error", ExitCode: 1, FinishedAt: at(2, 0)}},
+		{Name: "side", Readiness: true, LastTerminated: &Termination{Reason: "OOMKilled", ExitCode: 137, FinishedAt: at(3, 0)}},
+	}
+	in.Pods[0].Ready = condFalse
+	ev := func(uid, c string) Event {
+		e := warning(uid, "uid-api-a", "Unhealthy", "Readiness probe failed: 503", at(4, 0))
+		e.FieldPath = "spec.containers{" + c + "}"
+		return e
+	}
+	in.Events = []Event{ev("ev-api", "api"), ev("ev-side", "side")}
+	r := analyze(t, in)
+	pods := link(t, r, LinkPods)
+	if !hasEvidence(pods, "Container api: Encerramento 1; causa não confirmada.") || !hasEvidence(pods, "Container side: OOMKilled às 12:03:00; exit code 137.") {
+		t.Fatalf("encerramento de algum container sumiu: %+v", pods.Evidence)
+	}
+	probe := link(t, r, LinkProbes)
+	n := 0
+	for _, e := range probe.Evidence {
+		if e.UID == "ev-api" || e.UID == "ev-side" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("readiness de um dos containers sumiu: %+v", probe.Evidence)
 	}
 }

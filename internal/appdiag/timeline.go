@@ -67,8 +67,10 @@ func timeline(f facts, now time.Time) ([]Entry, bool) {
 		}
 	}
 	for _, p := range f.pods {
-		if r := podReason(p); r != "" && r != podPending {
-			out = append(out, entry(EntryPod, p.UID, "pod/"+r, time.Time{}, p.ObservedSince, fmt.Sprintf("pod %s com %s observado", p.Name, r)))
+		for _, m := range podMotives(p) {
+			if m.reason != podPending {
+				out = append(out, entry(EntryPod, p.UID, "pod/"+m.reason+"/"+m.container, time.Time{}, p.ObservedSince, fmt.Sprintf("pod %s com %s observado", p.Name, m.text())))
+			}
 		}
 		for _, c := range p.Containers {
 			if t := c.LastTerminated; t != nil {

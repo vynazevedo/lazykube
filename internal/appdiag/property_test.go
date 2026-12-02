@@ -217,7 +217,7 @@ func TestConfirmedProblemsSurviveAnyNoise(t *testing.T) {
 		}
 		found := false
 		for _, e := range l.Evidence {
-			found = found || e.UID == "uid-api-a" && e.Text == "CrashLoopBackOff"
+			found = found || e.UID == "uid-api-a" && e.Text == "CrashLoopBackOff (container api)"
 		}
 		if !found {
 			t.Fatalf("%v: evidência do CrashLoop sumiu: %+v", applied, l.Evidence)
