@@ -150,15 +150,34 @@ o mutex e devolve um `ActiveHandle` com ID, `Cancel` e `Done`; o stream continua
 do mutex. No maximo cinco acessos ativos por executor; o sexto e recusado antes do
 handshake. Nao ha segunda admissao do mesmo preview nem repeticao automatica.
 
-O fim do acesso grava uma fase: `finished` com `succeeded`, ou `remote_failed` quando
-o processo remoto terminou com codigo diferente de zero; `unknown` quando o stream
-caiu ou foi cancelado sem confirmacao remota; `failed` quando o handshake foi recusado
-ou provadamente nao aconteceu (`NotSent`). Erro de handshake sem prova vira `unknown`.
-O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload. Se gravar
-`started` falhar, o stream e cancelado e novas acoes ficam bloqueadas. `Close` cancela
-os handles pelo contexto da sessao e espera por eles dentro do mesmo prazo de dois
-segundos. O transporte WebSocket, o terminal e o port-forward ainda nao existem: sem
-`ActiveBackend` o executor recusa exec e port-forward.
+O fim do acesso grava uma fase so com evidencia remota explicita. Exec termina em
+`finished` apenas quando o transporte entrega o codigo de saida (`ExitKnown`):
+`succeeded` para zero e `remote_failed` para os demais. Port-forward termina em
+`finished` apenas quando o transporte confirma listener e conexoes fechados (`Closed`).
+Fim limpo sem essa evidencia, erro do stream ou cancelamento local sem confirmacao
+gravam `unknown`, sem codigo de saida. `failed` fica para handshake recusado ou que
+provadamente nao aconteceu (`NotSent`); outro erro de handshake vira `unknown`.
+`ActiveResult.Recorded` diz se a fase final foi gravada, separado do resultado remoto.
+O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload.
+
+Audit e despacho sao serializados por um mutex proprio: toda gravacao e toda checagem
+do audit esperam a secao que vai do intent ao retorno do `Send` ou do `Open`, com o
+`started` gravado dentro dela. O ponto de linearizacao e a entrada nessa secao: falha de
+audit vinda de outro stream, de `Observe` ou de `Execute` acontece antes, e a acao e
+recusada sem handshake, ou depois do envio decidido. O stream nao segura esse mutex.
+O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started` falhar,
+o stream e cancelado e novas acoes ficam bloqueadas.
+
+`Close` cancela os handles pelo contexto da sessao e espera por eles dentro do mesmo
+prazo de dois segundos. Handle que ainda nao terminou nesse prazo aparece em
+`Unfinished` e em `Dispatch` como enviado, `unknown` e nao registrado. Ele ainda pode
+gravar a fase final depois do `Close`, como um `Execute` preso; o escritor de arquivo
+trava o diretorio a cada linha, entao essa gravacao tardia nunca intercala com a de um
+executor novo: na disputa, uma das duas falha e bloqueia o seu executor. Quem fecha o
+executor deve ler `Unfinished` e o `Dispatch` desses IDs antes de descarta-lo. O limite
+de cinco acessos e por executor, nao por processo. O transporte WebSocket, o terminal e
+o port-forward ainda nao existem: sem `ActiveBackend` o executor recusa exec e
+port-forward.
 
 A tecla `o` da TUI usa apenas scale, restart, delete, cordon e uncordon. Edit,
 exec e port-forward continuam sem handler. No Radar e na Security so age em pod exato
