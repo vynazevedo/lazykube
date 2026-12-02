@@ -3,7 +3,9 @@ package appdiag
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -52,41 +54,117 @@ func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	return r, nil
 }
 
-func byName[T any](name func(T) string, uid func(T) string) func(a, b T) int {
-	return func(a, b T) int { return cmp.Or(cmp.Compare(name(a), name(b)), cmp.Compare(uid(a), uid(b))) }
+func byName[T any](name func(T) string, uid func(T) string, key func(T) string) func(a, b T) int {
+	return func(a, b T) int {
+		if c := cmp.Or(cmp.Compare(name(a), name(b)), cmp.Compare(uid(a), uid(b))); c != 0 {
+			return c
+		}
+		return cmp.Compare(key(a), key(b))
+	}
+}
+
+func plain[T any](v T) string {
+	return fmt.Sprintf("%#v", v)
+}
+
+func sortConditions(cs []Condition) []Condition {
+	cs = slices.Clone(cs)
+	slices.SortFunc(cs, func(a, b Condition) int {
+		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Status, b.Status), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), a.At.Compare(b.At))
+	})
+	return cs
+}
+
+func sortImages(is []Image) []Image {
+	is = slices.Clone(is)
+	slices.SortFunc(is, func(a, b Image) int {
+		return cmp.Or(cmp.Compare(a.Container, b.Container), cmp.Compare(a.Image, b.Image))
+	})
+	return is
+}
+
+func normalController(c *Controller) *Controller {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.Images, out.Conditions = sortImages(c.Images), sortConditions(c.Conditions)
+	return &out
+}
+
+func containerKey(c Container) string {
+	key := plain(Container{Name: c.Name, WaitingReason: c.WaitingReason, Restarts: c.Restarts, RestartsAtStart: c.RestartsAtStart, Readiness: c.Readiness, Liveness: c.Liveness, Startup: c.Startup})
+	if c.LastTerminated != nil {
+		key += plain(*c.LastTerminated)
+	}
+	return key
+}
+
+func podKey(p Pod) string {
+	var b strings.Builder
+	q := p
+	q.Containers = nil
+	fmt.Fprintf(&b, "%v", q)
+	for _, c := range p.Containers {
+		b.WriteString(containerKey(c))
+	}
+	return b.String()
+}
+
+func pdbKey(p PDB) string {
+	q := p
+	q.Selector = nil
+	key := plain(q)
+	if p.Selector != nil {
+		key += fmt.Sprintf("%v", *p.Selector)
+	}
+	return key
 }
 
 func normalize(in Input) Input {
-	if in.Controller != nil {
-		c := *in.Controller
-		c.Images = slices.Clone(c.Images)
-		slices.SortFunc(c.Images, func(a, b Image) int { return cmp.Compare(a.Container, b.Container) })
-		in.Controller = &c
-	}
+	in.Controller = normalController(in.Controller)
+	in.Previous = normalController(in.Previous)
 	in.Pods = slices.Clone(in.Pods)
-	slices.SortFunc(in.Pods, func(a, b Pod) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID))
-	})
 	for i := range in.Pods {
 		in.Pods[i].Containers = slices.Clone(in.Pods[i].Containers)
-		slices.SortFunc(in.Pods[i].Containers, func(a, b Container) int { return cmp.Compare(a.Name, b.Name) })
+		slices.SortFunc(in.Pods[i].Containers, func(a, b Container) int {
+			if c := cmp.Compare(a.Name, b.Name); c != 0 {
+				return c
+			}
+			return cmp.Compare(containerKey(a), containerKey(b))
+		})
 	}
+	slices.SortFunc(in.Pods, func(a, b Pod) int {
+		if c := cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID)); c != 0 {
+			return c
+		}
+		return cmp.Compare(podKey(a), podKey(b))
+	})
 	in.Events = slices.Clone(in.Events)
 	slices.SortFunc(in.Events, func(a, b Event) int {
-		return cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.UID, b.UID), cmp.Compare(a.InvolvedUID, b.InvolvedUID), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), cmp.Compare(a.FieldPath, b.FieldPath))
+		if c := cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.UID, b.UID), cmp.Compare(a.InvolvedUID, b.InvolvedUID), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), cmp.Compare(a.FieldPath, b.FieldPath)); c != 0 {
+			return c
+		}
+		return cmp.Compare(plain(a), plain(b))
 	})
 	in.ReplicaSets = slices.Clone(in.ReplicaSets)
-	slices.SortFunc(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }))
+	slices.SortFunc(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }, plain[ReplicaSet]))
 	in.Jobs = slices.Clone(in.Jobs)
-	slices.SortFunc(in.Jobs, byName(func(x Controller) string { return x.Name }, func(x Controller) string { return x.UID }))
+	for i := range in.Jobs {
+		in.Jobs[i] = *normalController(&in.Jobs[i])
+	}
+	slices.SortFunc(in.Jobs, byName(func(x Controller) string { return x.Name }, func(x Controller) string { return x.UID }, plain[Controller]))
 	in.HPAs = slices.Clone(in.HPAs)
-	slices.SortFunc(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }))
+	for i := range in.HPAs {
+		in.HPAs[i].Conditions = sortConditions(in.HPAs[i].Conditions)
+	}
+	slices.SortFunc(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }, plain[HPA]))
 	in.PDBs = slices.Clone(in.PDBs)
-	slices.SortFunc(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }))
+	slices.SortFunc(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }, pdbKey))
 	in.Quotas = slices.Clone(in.Quotas)
-	slices.SortFunc(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }))
+	slices.SortFunc(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }, func(x Quota) string { return fmt.Sprintf("%v", x) }))
 	in.Limits = slices.Clone(in.Limits)
-	slices.SortFunc(in.Limits, byName(func(x LimitRange) string { return x.Name }, func(x LimitRange) string { return x.UID }))
+	slices.SortFunc(in.Limits, byName(func(x LimitRange) string { return x.Name }, func(x LimitRange) string { return x.UID }, plain[LimitRange]))
 	return in
 }
 

@@ -2,6 +2,7 @@ package appdiag
 
 import (
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -533,4 +534,65 @@ func TestEveryCauseStaysInTheEvidence(t *testing.T) {
 			}
 		}
 	})
+}
+
+func duplicated() Input {
+	in := busy()
+	dupPod := in.Pods[0]
+	dupPod.Containers = []Container{{Name: "api", WaitingReason: "CrashLoopBackOff"}, {Name: "api", WaitingReason: "ImagePullBackOff", Readiness: true}}
+	dupPod.Ready = condFalse
+	in.Pods = append(in.Pods, dupPod)
+	e := in.Events[0]
+	e.Count, e.Type = 9, "Normal"
+	in.Events = append(in.Events, e)
+	rs := in.ReplicaSets[0]
+	rs.Ready = N(1)
+	in.ReplicaSets = append(in.ReplicaSets, rs)
+	in.Controller.Conditions = append(in.Controller.Conditions, Condition{Type: "Progressing", Status: condTrue, Reason: "NewReplicaSetAvailable"})
+	in.Controller.Images = append(in.Controller.Images, Image{Container: "api", Image: "api:v3"})
+	in.Previous.Images = append(in.Previous.Images, Image{Container: "api", Image: "api:v0"})
+	h := in.HPAs[1]
+	h.Current = N(2)
+	h.Conditions = []Condition{{Type: "AbleToScale", Status: condFalse, Reason: "A"}, {Type: "AbleToScale", Status: condFalse, Reason: "B"}}
+	in.HPAs = append(in.HPAs, h)
+	p := in.PDBs[1]
+	p.DisruptionsAllowed = N(3)
+	in.PDBs = append(in.PDBs, p)
+	in.Quotas = append(in.Quotas, Quota{Name: "a", UID: "q-1", Hard: map[string]string{"pods": "1"}, Used: map[string]string{"pods": "1"}})
+	in.Limits = append(in.Limits, LimitRange{Name: "a", UID: "lr-1"})
+	in.Jobs = []Controller{
+		{Kind: KindJob, Namespace: "apps", Name: "j", UID: "j-1", OwnerUID: "x", Conditions: []Condition{{Type: "Complete", Status: condTrue}}},
+		{Kind: KindJob, Namespace: "apps", Name: "j", UID: "j-1", OwnerUID: "x", Conditions: []Condition{{Type: "Failed", Status: condTrue}}},
+	}
+	in.Network.Routes = append(in.Network.Routes, route("Ingress apps/api a.example.com /", netpath.StatusBroken, netpath.StepService, "duplicada"))
+	return in
+}
+
+func TestDuplicatesNeverLetInputOrderDecide(t *testing.T) {
+	want := analyze(t, duplicated())
+	rng := rand.New(rand.NewPCG(21, 34))
+	mix := func(n int, swap func(i, j int)) { rng.Shuffle(n, swap) }
+	for i := range 300 {
+		in := shuffled(rng, duplicated())
+		for k := range in.Pods {
+			cs := in.Pods[k].Containers
+			mix(len(cs), func(a, b int) { cs[a], cs[b] = cs[b], cs[a] })
+		}
+		cs := append([]Condition(nil), in.Controller.Conditions...)
+		mix(len(cs), func(a, b int) { cs[a], cs[b] = cs[b], cs[a] })
+		in.Controller.Conditions = cs
+		prev := *in.Previous
+		prev.Images = append([]Image(nil), prev.Images...)
+		mix(len(prev.Images), func(a, b int) { prev.Images[a], prev.Images[b] = prev.Images[b], prev.Images[a] })
+		in.Previous = &prev
+		for k := range in.HPAs {
+			hc := append([]Condition(nil), in.HPAs[k].Conditions...)
+			mix(len(hc), func(a, b int) { hc[a], hc[b] = hc[b], hc[a] })
+			in.HPAs[k].Conditions = hc
+		}
+		mix(len(in.Jobs), func(a, b int) { in.Jobs[a], in.Jobs[b] = in.Jobs[b], in.Jobs[a] })
+		if got := analyze(t, in); !reflect.DeepEqual(got, want) {
+			t.Fatalf("permutação %d com duplicatas mudou o relatório", i)
+		}
+	}
 }
