@@ -787,3 +787,71 @@ func TestNegativeCountersAreUnknown(t *testing.T) {
 		}
 	}
 }
+
+func TestNoEarlyReturnDropsEvidence(t *testing.T) {
+	t.Run("geracao antiga mantem falha do controlador", func(t *testing.T) {
+		in := healthy()
+		in.Controller.Generation, in.Controller.ObservedGeneration = 3, 2
+		in.Controller.Conditions = []Condition{{Type: "Progressing", Status: condFalse, Reason: "ProgressDeadlineExceeded", Message: "prazo"}}
+		l := link(t, analyze(t, in), LinkRollout)
+		if l.State != StateUnknown || !hasEvidence(l, "Progressing=False ProgressDeadlineExceeded: prazo; geração atual ainda não observada") {
+			t.Fatalf("%+v", l)
+		}
+		in = healthy()
+		jobTarget(&in)
+		in.Controller.Generation, in.Controller.ObservedGeneration = 3, 2
+		in.Controller.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded"}}
+		if l := link(t, analyze(t, in), LinkRollout); !hasEvidence(l, "Failed=True BackoffLimitExceeded") {
+			t.Fatalf("%+v", l)
+		}
+	})
+	t.Run("todas as Failed do Job e dos Jobs do CronJob", func(t *testing.T) {
+		cs := []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}, {Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(9, 0)}}
+		in := healthy()
+		jobTarget(&in)
+		in.Controller.Conditions = cs
+		l := link(t, analyze(t, in), LinkRollout)
+		if !hasEvidence(l, "BackoffLimitExceeded") || !hasEvidence(l, "DeadlineExceeded") {
+			t.Fatalf("job: %+v", l.Evidence)
+		}
+		in = healthy()
+		cronTarget(&in)
+		in.Jobs = []Controller{
+			{Kind: KindJob, Namespace: "apps", Name: "old", UID: "j-old", OwnerUID: in.Target.UID, Conditions: cs},
+			{Kind: KindJob, Namespace: "apps", Name: "new", UID: "j-new", OwnerUID: in.Target.UID, Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(10, 0)}, {Type: "Failed", Status: condTrue, Reason: "A", At: at(10, 0)}, {Type: "Failed", Status: condTrue, Reason: "B", At: at(10, 0)}}},
+		}
+		l = link(t, analyze(t, in), LinkRollout)
+		for _, want := range []string{"anterior à execução mais recente: Failed=True BackoffLimitExceeded", "anterior à execução mais recente: Failed=True DeadlineExceeded", "Failed=True A", "Failed=True B"} {
+			if !hasEvidence(l, want) {
+				t.Fatalf("cronjob %q: %+v", want, l.Evidence)
+			}
+		}
+	})
+	t.Run("pods nao Ready ficam com motivo escolhido", func(t *testing.T) {
+		in := healthy()
+		in.Pods[0].Containers = []Container{{Name: "api", WaitingReason: "CrashLoopBackOff"}}
+		in.Pods[1].Ready = condFalse
+		l := link(t, analyze(t, in), LinkPods)
+		seen := false
+		for _, e := range l.Evidence {
+			seen = seen || e.UID == in.Pods[1].UID && strings.Contains(e.Text, "Ready=False")
+		}
+		if !strings.Contains(l.Text, "CrashLoopBackOff") || !seen {
+			t.Fatalf("%+v", l)
+		}
+	})
+	t.Run("pod pendente sem evento continua citado", func(t *testing.T) {
+		in := healthy()
+		in.Pods[0].Scheduled, in.Pods[0].Phase = condFalse, podPending
+		in.Pods[1].Scheduled, in.Pods[1].Phase = condFalse, podPending
+		in.Events = []Event{warning("ev-s", in.Pods[1].UID, "FailedScheduling", "0/3 nodes: taint", at(9, 0))}
+		l := link(t, analyze(t, in), LinkScheduling)
+		got := map[string]bool{}
+		for _, e := range l.Evidence {
+			got[e.UID] = true
+		}
+		if !got[in.Pods[0].UID] || !got[in.Pods[1].UID] || !got["ev-s"] {
+			t.Fatalf("%+v", l.Evidence)
+		}
+	})
+}

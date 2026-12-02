@@ -265,6 +265,7 @@ func scheduling(f facts) Link {
 	l.Affected = N(int64(distinct(pending)))
 	var resources, other []Event
 	for _, p := range pending {
+		l.cite(podEvidence(p, "agendamento", "PodScheduled=False"))
 		evs := warnings(f, p.UID, "FailedScheduling")
 		if len(evs) == 0 {
 			continue
@@ -275,7 +276,6 @@ func scheduling(f facts) Link {
 		} else {
 			other = append(other, e)
 		}
-		l.cite(podEvidence(p, "agendamento", "PodScheduled=False"))
 		for _, ev := range evs {
 			l.cite(eventEvidence(ev, "agendamento"))
 		}
@@ -403,20 +403,6 @@ func podsLink(f facts) Link {
 			}
 		}
 	}
-	if chosen != "" {
-		affected := distinct(counts[chosen])
-		l.Affected = N(int64(affected))
-		st := StateBroken
-		if chosen == podPending {
-			st = StateAttention
-		}
-		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", affected, distinct(f.pods), chosen, clock(since)))
-		return l
-	}
-	if lastExit != "" {
-		l.set(StateAttention, "encerramento", lastExit)
-		return l
-	}
 	notReady, unread, running := podSet{}, podSet{}, podSet{}
 	for _, p := range f.pods {
 		if done(p) {
@@ -431,6 +417,20 @@ func podsLink(f facts) Link {
 		default:
 			unread.add(p)
 		}
+	}
+	if chosen != "" {
+		affected := distinct(counts[chosen])
+		l.Affected = N(int64(affected))
+		st := StateBroken
+		if chosen == podPending {
+			st = StateAttention
+		}
+		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", affected, distinct(f.pods), chosen, clock(since)))
+		return l
+	}
+	if lastExit != "" {
+		l.set(StateAttention, "encerramento", lastExit)
+		return l
 	}
 	switch {
 	case len(notReady) > 0:
@@ -602,6 +602,11 @@ func rollout(f facts) Link {
 	c := f.ctl
 	l.Expected = c.Desired
 	if c.Generation < 0 || c.ObservedGeneration < 0 || c.ObservedGeneration < c.Generation {
+		for _, cond := range c.Conditions {
+			if cond.Type == "Failed" && cond.Status == condTrue || cond.Type == "Progressing" && cond.Status == condFalse {
+				l.cite(controllerEvidence(c, "rollout-geracao", cond.Type+"="+cond.Status+" "+cond.Reason+": "+cond.Message+"; geração atual ainda não observada"))
+			}
+		}
 		l.set(StateUnknown, "rollout-geracao", fmt.Sprintf("Rollout: controlador ainda não observou a geração %d (observada %d).", c.Generation, c.ObservedGeneration))
 		return l
 	}
@@ -724,9 +729,17 @@ func ordered(c *Controller, l *Link) {
 	l.set(StateReady, "atualizacao", fmt.Sprintf("Rollout: %s/%s prontas; estratégia %s.", c.Ready, c.Desired, strategy))
 }
 
+func citeFailures(j *Controller, l *Link, rule, prefix string) {
+	for _, c := range j.Conditions {
+		if c.Type == "Failed" && c.Status == condTrue {
+			l.cite(controllerEvidence(j, rule, prefix+"Failed=True "+c.Reason+": "+c.Message))
+		}
+	}
+}
+
 func job(c *Controller, l *Link) {
 	if fc := condition(c.Conditions, "Failed", condTrue); fc != nil {
-		l.cite(controllerEvidence(c, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
+		citeFailures(c, l, "job-falhou", "")
 		l.setTail(StateBroken, "job-falhou", "Job falhou: "+fc.Reason, "observado.")
 		return
 	}
@@ -782,14 +795,13 @@ func cronJob(f facts, l *Link) {
 				broken = append(broken, j)
 			}
 		case failed(j) != nil:
-			fc := failed(j)
-			l.cite(controllerEvidence(j, "job-falha-anterior", "falha anterior à execução mais recente: Failed=True "+fc.Reason+": "+fc.Message))
+			citeFailures(j, l, "job-falha-anterior", "falha anterior à execução mais recente: ")
 		}
 	}
 	if len(broken) > 0 {
 		for _, j := range tied {
-			if fc := failed(j); fc != nil {
-				l.cite(controllerEvidence(j, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
+			if failed(j) != nil {
+				citeFailures(j, l, "job-falhou", "")
 			} else {
 				l.cite(controllerEvidence(j, "job-empate", "sem falha, mesmo horário de condição "+clock(latest)))
 			}
