@@ -1,7 +1,9 @@
 package appdiag
 
 import (
+	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,4 +94,210 @@ func TestEveryCopyContributesItsFailure(t *testing.T) {
 			t.Fatalf("%+v", l)
 		}
 	})
+}
+
+type family struct {
+	name string
+	gen  func(rng *rand.Rand) (base func() Input, put func(in *Input, which []int), n int)
+}
+
+func pick[T any](rng *rand.Rand, template T, mutators []func(*T)) T {
+	c := template
+	for range 1 + rng.IntN(2) {
+		mutators[rng.IntN(len(mutators))](&c)
+	}
+	return c
+}
+
+func copiesOf[T any](rng *rand.Rand, template T, mutators []func(*T)) []T {
+	out := []T{template}
+	for range 1 + rng.IntN(3) {
+		out = append(out, pick(rng, template, mutators))
+	}
+	return out
+}
+
+func chosen[T any](all []T, which []int) []T {
+	out := make([]T, 0, len(which))
+	for _, i := range which {
+		out = append(out, all[i])
+	}
+	return out
+}
+
+var families = []family{
+	{"pod", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, healthy().Pods[0], []func(*Pod){
+			func(p *Pod) { p.OwnerUID = "other-owner" },
+			func(p *Pod) { p.Namespace = "other" },
+			func(p *Pod) { p.Ready = condFalse },
+			func(p *Pod) { p.Containers = []Container{{Name: "api", WaitingReason: "CrashLoopBackOff"}} },
+			func(p *Pod) { p.Scheduled, p.Phase = condFalse, podPending },
+			func(p *Pod) { p.ResourceVersion = "77" },
+			func(p *Pod) {
+				ct := p.Containers[0]
+				ct.Readiness = !ct.Readiness
+				p.Containers = append(slices.Clone(p.Containers), ct)
+			},
+		})
+		base := func() Input {
+			in := healthy()
+			in.Events = []Event{warning("ev-r", "uid-api-a", "Unhealthy", "Readiness probe failed: 503", at(9, 0))}
+			in.Pods = in.Pods[1:]
+			return in
+		}
+		return base, func(in *Input, w []int) { in.Pods = append(in.Pods, chosen(cs, w)...) }, len(cs)
+	}},
+	{"evento", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, warning("ev-x", "uid-api-a", "Unhealthy", "Liveness probe failed: x", at(9, 0)), []func(*Event){
+			func(e *Event) { e.InvolvedUID = "uid-other" },
+			func(e *Event) { e.Message = "Readiness probe failed: 503" },
+			func(e *Event) { e.Type = "Normal" },
+			func(e *Event) { e.Count = 9 },
+			func(e *Event) { e.Reason, e.Message = "FailedScheduling", "0/3 nodes: taint" },
+		})
+		return healthy, func(in *Input, w []int) { in.Events = append(in.Events, chosen(cs, w)...) }, len(cs)
+	}},
+	{"replicaset", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, healthy().ReplicaSets[0], []func(*ReplicaSet){
+			func(r *ReplicaSet) { r.OwnerUID = "other-controller" },
+			func(r *ReplicaSet) { r.Ready = N(0) },
+			func(r *ReplicaSet) { r.Revision = "4" },
+			func(r *ReplicaSet) { r.Namespace = "other" },
+		})
+		base := func() Input {
+			in := healthy()
+			in.ReplicaSets = nil
+			return in
+		}
+		return base, func(in *Input, w []int) { in.ReplicaSets = append(in.ReplicaSets, chosen(cs, w)...) }, len(cs)
+	}},
+	{"job do cronjob", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, cronWithJob().Jobs[0], []func(*Controller){
+			func(j *Controller) { j.OwnerUID = "other-cron" },
+			func(j *Controller) {
+				j.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}
+			},
+			func(j *Controller) { j.Conditions = []Condition{{Type: "Complete", Status: condTrue, At: at(7, 0)}} },
+			func(j *Controller) { j.Namespace = "other" },
+		})
+		base := func() Input {
+			in := cronWithJob()
+			in.Jobs = nil
+			return in
+		}
+		return base, func(in *Input, w []int) { in.Jobs = append(in.Jobs, chosen(cs, w)...) }, len(cs)
+	}},
+	{"controlador", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, *jobWithCopy().Controller, []func(*Controller){
+			func(c *Controller) { c.Active = N(0) },
+			func(c *Controller) { c.Active = Count{} },
+			func(c *Controller) {
+				c.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}
+			},
+			func(c *Controller) { c.Conditions = []Condition{{Type: "Complete", Status: condTrue, At: at(9, 0)}} },
+			func(c *Controller) { c.Generation = 2 },
+		})
+		return jobWithCopy, func(in *Input, w []int) {
+			sel := chosen(cs, w)
+			c := sel[0]
+			in.Controller, in.Jobs = &c, sel[1:]
+		}, len(cs)
+	}},
+	{"hpa", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, withHPA().HPAs[0], []func(*HPA){
+			func(h *HPA) { h.TargetName = "other-app" },
+			func(h *HPA) {
+				h.Conditions = []Condition{{Type: "AbleToScale", Status: condFalse, Reason: "FailedGetScale"}}
+			},
+			func(h *HPA) {
+				h.Conditions = []Condition{{Type: "ScalingActive", Status: condFalse, Reason: "FailedGetResourceMetric"}}
+			},
+			func(h *HPA) { h.Current = N(5) },
+		})
+		return healthy, func(in *Input, w []int) { in.HPAs = append(in.HPAs, chosen(cs, w)...) }, len(cs)
+	}},
+	{"pdb", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, withPDB().PDBs[0], []func(*PDB){
+			func(b *PDB) { b.DisruptionsAllowed = N(0) },
+			func(b *PDB) { b.Selector = &Selector{MatchLabels: map[string]string{"app": "web"}} },
+			func(b *PDB) { b.Generation = 2 },
+		})
+		return healthy, func(in *Input, w []int) { in.PDBs = append(in.PDBs, chosen(cs, w)...) }, len(cs)
+	}},
+	{"quota", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		cs := copiesOf(rng, Quota{Name: "q", UID: "q-1", Hard: map[string]string{"pods": "9"}, Used: map[string]string{"pods": "1"}}, []func(*Quota){
+			func(q *Quota) { q.Used = map[string]string{"pods": "9"} },
+			func(q *Quota) { q.Hard = map[string]string{"pods": "10"} },
+		})
+		return withoutPods, func(in *Input, w []int) { in.Quotas = append(in.Quotas, chosen(cs, w)...) }, len(cs)
+	}},
+	{"rota", func(rng *rand.Rand) (func() Input, func(*Input, []int), int) {
+		title := healthy().Network.Routes[0].Title
+		cs := copiesOf(rng, okRoute(title), []func(*netpath.Route){
+			func(r *netpath.Route) { *r = route(title, netpath.StatusBroken, netpath.StepEndpoints, "no endpoints") },
+			func(r *netpath.Route) { *r = route(title, netpath.StatusDraining, netpath.StepEndpoints, "drenando") },
+			func(r *netpath.Route) { *r = route(title, netpath.StatusUnknown, netpath.StepEndpoints, "?") },
+		})
+		base := func() Input {
+			in := healthy()
+			in.Network = &netpath.Report{}
+			return in
+		}
+		return base, func(in *Input, w []int) {
+			in.Network = &netpath.Report{Routes: append(slices.Clone(in.Network.Routes), chosen(cs, w)...)}
+		}, len(cs)
+	}},
+}
+
+func severities(r Report) []Link {
+	return append(slices.Clone(r.Path), r.Conditions...)
+}
+
+func TestConflictSeverityIsTheWorstCopy(t *testing.T) {
+	rng := rand.New(rand.NewPCG(13, 21))
+	for range 1500 {
+		fam := families[rng.IntN(len(families))]
+		base, put, n := fam.gen(rng)
+		perm := rng.Perm(n)
+		in := base()
+		put(&in, perm)
+		r := analyze(t, in)
+		rev := base()
+		put(&rev, reversedPerm(perm))
+		if !reflect.DeepEqual(r, analyze(t, rev)) {
+			t.Fatalf("%s: ordem ou campo das cópias mudou o relatório", fam.name)
+		}
+		singles := make([][]Link, n)
+		for i := range n {
+			s := base()
+			put(&s, []int{i})
+			singles[i] = severities(analyze(t, s))
+		}
+		for j, l := range severities(r) {
+			want := StateNotApplicable
+			for _, s := range singles {
+				want = max(want, s[j].State)
+			}
+			conflicted := false
+			for _, e := range l.Evidence {
+				conflicted = conflicted || e.Source == "cópias conflitantes da mesma identidade"
+			}
+			if want == StateReady && conflicted {
+				want = StateUnknown
+			}
+			if l.State != want {
+				t.Fatalf("%s: elo %s com %s, quero o pior das cópias %s: %q", fam.name, l.ID, l.State, want, l.Text)
+			}
+			if conflicted && l.Coverage == CoverageComplete {
+				t.Fatalf("%s: elo %s com conflito e cobertura completa", fam.name, l.ID)
+			}
+		}
+	}
+}
+
+func reversedPerm(p []int) []int {
+	out := slices.Clone(p)
+	slices.Reverse(out)
+	return out
 }
