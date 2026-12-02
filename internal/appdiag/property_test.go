@@ -3,8 +3,11 @@ package appdiag
 import (
 	"fmt"
 	"math/rand/v2"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vynazevedo/lazykube/internal/netpath"
 )
@@ -224,6 +227,159 @@ func TestConfirmedProblemsSurviveAnyNoise(t *testing.T) {
 		}
 		if strings.HasPrefix(r.Verdict, "Pronto") || strings.HasPrefix(r.Verdict, "Sem falha") {
 			t.Fatalf("%v: veredito positivo com falha confirmada: %q", applied, r.Verdict)
+		}
+	}
+}
+
+var containerReasons = []string{"", "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "ContainerCreating"}
+
+var mixedNoises = []noise{
+	{"containers multiplos", func(rng *rand.Rand, in *Input) {
+		if len(in.Pods) == 0 {
+			return
+		}
+		p := &in.Pods[rng.IntN(len(in.Pods))]
+		p.Containers = append([]Container(nil), p.Containers...)
+		for range 1 + rng.IntN(3) {
+			p.Containers = append(p.Containers, Container{Name: fmt.Sprintf("c%d", rng.IntN(4)), WaitingReason: containerReasons[rng.IntN(len(containerReasons))]})
+		}
+	}},
+	{"rotas mistas", func(rng *rand.Rand, in *Input) {
+		if in.Network == nil {
+			return
+		}
+		statuses := []netpath.Status{netpath.StatusOK, netpath.StatusUnknown, netpath.StatusAttention, netpath.StatusDraining, netpath.StatusBroken}
+		for range 1 + rng.IntN(3) {
+			r := netpath.Route{Title: fmt.Sprintf("rota-%d", rng.IntN(3))}
+			for k := range 1 + rng.IntN(4) {
+				r.Steps = append(r.Steps, netpath.Step{Kind: netpath.StepKind(fmt.Sprintf("passo%d", k)), Status: statuses[rng.IntN(len(statuses))], Evidence: fmt.Sprintf("e%d", rng.IntN(3))})
+			}
+			in.Network.Routes = append(in.Network.Routes, r)
+		}
+	}},
+}
+
+func tiedJobs(rng *rand.Rand, in *Input) {
+	for i := range 1 + rng.IntN(4) {
+		kind := []string{"Complete", "Failed"}[rng.IntN(2)]
+		in.Jobs = append(in.Jobs, Controller{Kind: KindJob, Namespace: "apps", Name: fmt.Sprintf("rel-%d", rng.IntN(3)), UID: fmt.Sprintf("job-%d", i), OwnerUID: "cron-1", Conditions: []Condition{{Type: kind, Status: condTrue, Reason: "R" + kind, At: at(8+rng.IntN(2), 0)}}})
+	}
+}
+
+func expectedMotives(in Input) map[string]bool {
+	owners := map[string]bool{}
+	for _, rs := range in.ReplicaSets {
+		if rs.OwnerUID == in.Target.UID && rs.Namespace == in.Target.Namespace {
+			owners[rs.UID] = true
+		}
+	}
+	want := map[string]bool{}
+	for _, p := range in.Pods {
+		if p.Namespace != in.Target.Namespace || !owners[p.OwnerUID] {
+			continue
+		}
+		for _, c := range p.Containers {
+			if slices.Contains(brokenPodReasons, c.WaitingReason) {
+				want[p.UID+"|"+c.WaitingReason+" (container "+c.Name+")"] = true
+			}
+		}
+	}
+	return want
+}
+
+func reversed(in Input) Input {
+	in.Pods = slices.Clone(in.Pods)
+	slices.Reverse(in.Pods)
+	for i := range in.Pods {
+		in.Pods[i].Containers = slices.Clone(in.Pods[i].Containers)
+		slices.Reverse(in.Pods[i].Containers)
+	}
+	in.Events = slices.Clone(in.Events)
+	slices.Reverse(in.Events)
+	in.Jobs = slices.Clone(in.Jobs)
+	slices.Reverse(in.Jobs)
+	if in.Network != nil {
+		net := *in.Network
+		net.Routes = slices.Clone(net.Routes)
+		slices.Reverse(net.Routes)
+		in.Network = &net
+	}
+	return in
+}
+
+func TestMixedNoiseKeepsEveryConfirmedFailureAndOrder(t *testing.T) {
+	rng := rand.New(rand.NewPCG(77, 99))
+	all := append(slices.Clone(noises), mixedNoises...)
+	for range 3000 {
+		in := crashing()
+		in.Network = &netpath.Report{Routes: slices.Clone(in.Network.Routes)}
+		var applied []string
+		for range 1 + rng.IntN(5) {
+			n := all[rng.IntN(len(all))]
+			if in.Network == nil && n.name == "rota com lacuna interna" {
+				continue
+			}
+			n.apply(rng, &in)
+			applied = append(applied, n.name)
+		}
+		r := analyze(t, in)
+		checkInvariants(t, r, applied)
+		if !reflect.DeepEqual(r, analyze(t, reversed(in))) {
+			t.Fatalf("%v: ordem da entrada mudou o relatório", applied)
+		}
+		pods := link(t, r, LinkPods)
+		if pods.State != StateBroken {
+			t.Fatalf("%v: falha confirmada sumiu do elo Pods: %s %q", applied, pods.State, pods.Text)
+		}
+		got := map[string]bool{}
+		for _, e := range pods.Evidence {
+			got[e.UID+"|"+e.Text] = true
+		}
+		for k := range expectedMotives(in) {
+			if !got[k] && !r.Truncated {
+				t.Fatalf("%v: motivo %s sumiu: %+v", applied, k, pods.Evidence)
+			}
+		}
+		for _, rv := range r.Routes {
+			if rv.Coverage == CoverageComplete && len(rv.Gaps) > 0 {
+				t.Fatalf("%v: rota com lacuna e cobertura completa: %+v", applied, rv)
+			}
+		}
+	}
+}
+
+func TestTiedJobsNeverHideAFailure(t *testing.T) {
+	rng := rand.New(rand.NewPCG(4, 4))
+	for range 2000 {
+		in := healthy()
+		cronTarget(&in)
+		tiedJobs(rng, &in)
+		r := analyze(t, in)
+		if !reflect.DeepEqual(r, analyze(t, reversed(in))) {
+			t.Fatal("ordem dos Jobs mudou o relatório")
+		}
+		var latest time.Time
+		for _, j := range in.Jobs {
+			if j.Conditions[0].At.After(latest) {
+				latest = j.Conditions[0].At
+			}
+		}
+		l := link(t, r, LinkRollout)
+		for _, j := range in.Jobs {
+			c := j.Conditions[0]
+			if c.Type != "Failed" {
+				continue
+			}
+			seen := false
+			for _, e := range l.Evidence {
+				seen = seen || e.UID == j.UID && strings.Contains(e.Text, "Failed=True")
+			}
+			if !seen {
+				t.Fatalf("falha do Job %s sumiu: %+v", j.UID, l.Evidence)
+			}
+			if c.At.Equal(latest) && l.State != StateBroken {
+				t.Fatalf("falha empatada no horário mais recente não quebrou o elo: %+v %+v", in.Jobs, l)
+			}
 		}
 	}
 }
