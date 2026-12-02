@@ -116,6 +116,21 @@ func TestCapacityEveryCompletePointRejectsIncompleteData(t *testing.T) {
 		return measured(r)
 	}
 	noop := func(*CapacitySnapshot) {}
+	noFresh := Reading{State: ReadingMeasured, Value: 1}
+	freshSum := func(rs ...Reading) bool {
+		var s readingSum
+		for _, r := range rs {
+			s.add(r)
+		}
+		return s.reading().FreshnessKnown
+	}
+	partialPodFresh := func(ts time.Time) bool {
+		p := pod("api-a", "apps", "node-a", res(1, 0.5), res(1, 0.5), podUsageAt(0.5, 0.25, ts))
+		p.Containers = append(p.Containers, app("b", cpu(1), cpu(1)))
+		r, _ := podUsage(p, MetricsChannel{State: ChannelServed}, capacityNow, CapacityCPU)
+		return r.State == ReadingPartial && r.FreshnessKnown
+	}
+	noTimestamp := func(s *CapacitySnapshot) { s.Nodes[1].Usage.Timestamp = time.Time{} }
 	unknownSpec := func(s *CapacitySnapshot) { s.Pods[1].SpecKnown = false }
 	conflict := func(s *CapacitySnapshot) {
 		c := s.Pods[1]
@@ -280,6 +295,47 @@ func TestCapacityEveryCompletePointRejectsIncompleteData(t *testing.T) {
 			"denied inventory": func() bool {
 				return view(func(s *CapacitySnapshot) { s.PodInventory.State = CoverageDenied }).PodsComplete
 			},
+		}},
+		{"capacity_aggregate.go readingSum.reading: FreshnessKnown", func() bool { return freshSum(ok, ok) }, map[string]func() bool{
+			"one without timestamp":  func() bool { return freshSum(ok, Reading{State: ReadingMeasured, Value: 1}) },
+			"only without timestamp": func() bool { return freshSum(Reading{State: ReadingMeasured, Value: 1}) },
+		}},
+		{"capacity_aggregate.go withInventory: FreshnessKnown", func() bool { return withInventory(ok, Coverage{State: CoveragePartial}, capacityNow).FreshnessKnown }, map[string]func() bool{
+			"partial without timestamp": func() bool {
+				return withInventory(noFresh, Coverage{State: CoveragePartial}, capacityNow).FreshnessKnown
+			},
+			"collecting without timestamp": func() bool {
+				return withInventory(noFresh, Coverage{State: CoverageCollecting}, capacityNow).FreshnessKnown
+			},
+			"stale without timestamp": func() bool { return withInventory(noFresh, Coverage{State: CoverageStale}, capacityNow).FreshnessKnown },
+		}},
+		{"capacity_aggregate.go podUsage parcial: FreshnessKnown", func() bool { return partialPodFresh(at) }, map[string]func() bool{
+			"without timestamp": func() bool { return partialPodFresh(time.Time{}) },
+		}},
+		{"capacity_aggregate.go uso do cluster: FreshnessKnown", func() bool { return clusterCPU(noop).Usage.FreshnessKnown }, map[string]func() bool{
+			"node without timestamp": func() bool { return clusterCPU(noTimestamp).Usage.FreshnessKnown },
+			"node without timestamp, partial": func() bool {
+				return clusterCPU(func(s *CapacitySnapshot) { noTimestamp(s); s.NodeInventory.State = CoveragePartial }).Usage.FreshnessKnown
+			},
+			"node without timestamp, all nodes": func() bool {
+				return clusterCPU(func(s *CapacitySnapshot) { noTimestamp(s); s.Nodes[0].Usage.Timestamp = time.Time{} }).Usage.FreshnessKnown
+			},
+		}},
+		{"capacity_aggregate.go uso do namespace: FreshnessKnown", func() bool { return namespaceApps(view(nil)).Usage.FreshnessKnown }, map[string]func() bool{
+			"pod without timestamp": func() bool {
+				return namespaceApps(view(func(s *CapacitySnapshot) { s.Pods[1].Usage.Timestamp = time.Time{} })).Usage.FreshnessKnown
+			},
+			"pod without timestamp, partial": func() bool {
+				return namespaceApps(view(func(s *CapacitySnapshot) {
+					s.Pods[1].Usage.Timestamp = time.Time{}
+					s.PodInventory.State = CoveragePartial
+				})).Usage.FreshnessKnown
+			},
+		}},
+		{"capacity_aggregate.go reserveSum.totals: LimitTotal.Complete isolado", func() bool { return clusterCPU(noop).Limits.Complete }, map[string]func() bool{
+			"missing limit":       func() bool { return clusterCPU(limitless(Resources{})).Limits.Complete },
+			"zero limit":          func() bool { return clusterCPU(limitless(cpu(0))).Limits.Complete },
+			"unknown limit value": func() bool { return clusterCPU(limitless(Resources{CPU: Amount{Value: nanoPerCore}})).Limits.Complete },
 		}},
 		{"capacity_aggregate.go NodeView.FreshnessKnown", func() bool { return view(nil).Nodes[0].FreshnessKnown }, map[string]func() bool{
 			"no timestamp": func() bool {
