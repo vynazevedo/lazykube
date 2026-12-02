@@ -348,3 +348,25 @@ func TestConflictingCopiesPropertyInBothOrders(t *testing.T) {
 		}
 	}
 }
+
+func TestIdenticalConditionsAndImagesCountOnce(t *testing.T) {
+	in := healthy()
+	jobTarget(&in)
+	c := Condition{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}
+	in.Controller.Conditions = []Condition{c, c}
+	l := link(t, analyze(t, in), LinkRollout)
+	n := 0
+	for _, e := range l.Evidence {
+		if strings.Contains(e.Text, "BackoffLimitExceeded") {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("condição idêntica citada %d vezes: %+v", n, l.Evidence)
+	}
+	in = healthy()
+	in.Controller.Images = append(in.Controller.Images, in.Controller.Images[0])
+	if !reflect.DeepEqual(analyze(t, in), analyze(t, healthy())) {
+		t.Fatal("imagem idêntica mudou o relatório")
+	}
+}
