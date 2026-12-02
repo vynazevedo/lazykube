@@ -575,7 +575,7 @@ func deployment(f facts, l *Link) {
 		l.set(StateAttention, "rollout-andamento", fmt.Sprintf("Rollout em andamento: %s/%s atualizadas, %s/%s disponíveis.", c.Updated, c.Desired, c.Available, c.Desired))
 		return
 	}
-	if !c.Available.Known || !c.Desired.Known {
+	if !c.Available.Known || !c.Desired.Known || !c.Updated.Known {
 		l.set(StateUnknown, "rollout", "Rollout: contadores de réplicas não lidos.")
 		return
 	}
@@ -623,7 +623,7 @@ func ordered(c *Controller, l *Link) {
 		l.set(StateAttention, "atualizacao", fmt.Sprintf("Atualização incompleta: %s/%s prontas; estratégia %s.", c.Ready, c.Desired, strategy))
 		return
 	}
-	if !c.Ready.Known || !c.Desired.Known {
+	if !c.Ready.Known || !c.Desired.Known || !c.Updated.Known {
 		l.set(StateUnknown, "atualizacao", "Rollout: contadores de réplicas não lidos.")
 		return
 	}
@@ -638,6 +638,10 @@ func job(c *Controller, l *Link) {
 	}
 	if cc := condition(c.Conditions, "Complete"); cc != nil && cc.Status == condTrue {
 		l.set(StateReady, "job-concluido", "Job concluído segundo o controlador.")
+		return
+	}
+	if !c.Active.Known {
+		l.set(StateUnknown, "job-execucao", "Job sem condição final e sem contador de ativos lido.")
 		return
 	}
 	l.set(StateReady, "job-execucao", fmt.Sprintf("Job em execução: %s ativos, %s concluídos, %s falhas.", c.Active, c.Succeeded, c.Failed))
@@ -848,14 +852,16 @@ func hpaVerdict(h HPA, l *Link) {
 		l.set(StateAttention, "hpa-escala", withTail("HPA: "+able.Reason, "; última escala "+last+"."))
 	case active != nil && active.Status == condFalse:
 		l.set(StateAttention, "hpa-escala", withTail("HPA: "+active.Reason, "; última escala "+last+"."))
+	case limited != nil && limited.Status == condTrue && !h.Desired.Known:
+		l.set(StateAttention, "hpa-limitado", withTail("HPA: escala limitada segundo o controlador ("+limited.Reason, "); réplicas desejadas não lidas."))
 	case limited != nil && limited.Status == condTrue:
 		l.set(StateAttention, "hpa-limitado", withTail(fmt.Sprintf("HPA: escala limitada a %s réplicas (%s", h.Desired, limited.Reason), ")."))
 	case h.Current.Known && h.Max.Known && h.Current.Value >= h.Max.Value:
 		l.set(StateAttention, "hpa-limite", "HPA no máximo; isso não prova saturação.")
-	case h.Current.Known && h.Min.Known && h.Current.Value <= h.Min.Value:
+	case h.Current.Known && h.Min.Known && h.Max.Known && h.Current.Value <= h.Min.Value:
 		l.set(StateReady, "hpa-limite", "HPA no mínimo; isso não prova saturação.")
-	case !h.Current.Known:
-		l.set(StateUnknown, "hpa", "HPA: réplicas atuais não lidas.")
+	case !h.Current.Known || !h.Min.Known || !h.Max.Known:
+		l.set(StateUnknown, "hpa", "HPA: réplicas atuais ou limites não lidos.")
 	default:
 		l.set(StateReady, "hpa", fmt.Sprintf("HPA: %s réplicas entre %s e %s.", h.Current, h.Min, h.Max))
 	}

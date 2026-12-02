@@ -155,3 +155,46 @@ func TestEveryPodMotiveStaysInTheEvidence(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestLynxUnknownCountersNotReady(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(in *Input)
+		id     LinkID
+	}{
+		"rollout sem updated":   {func(in *Input) { in.Controller.Updated = Count{} }, LinkRollout},
+		"rollout sem available": {func(in *Input) { in.Controller.Available = Count{} }, LinkRollout},
+		"statefulset sem updated": {func(in *Input) {
+			statefulSet(in)
+			in.Controller.Strategy, in.Controller.Updated = "RollingUpdate", Count{}
+		}, LinkRollout},
+		"job sem ativos": {func(in *Input) {
+			jobTarget(in)
+			in.Controller.Active = Count{}
+		}, LinkRollout},
+		"hpa sem limites": {func(in *Input) {
+			in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Current: N(3)}}
+		}, LinkHPA},
+		"hpa no minimo sem maximo": {func(in *Input) {
+			in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Current: N(1), Min: N(1)}}
+		}, LinkHPA},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			in := healthy()
+			tc.mutate(&in)
+			r := analyze(t, in)
+			l := link(t, r, tc.id)
+			if l.State == StateReady || strings.Contains(l.Text, "?") {
+				t.Fatalf("contador desconhecido virou pronto: %+v", l)
+			}
+			if strings.HasPrefix(r.Verdict, "Pronto") {
+				t.Fatalf("veredito pronto: %q", r.Verdict)
+			}
+		})
+	}
+	in := healthy()
+	in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(3), Current: N(3), Conditions: []Condition{{Type: "ScalingLimited", Status: condTrue, Reason: "TooManyReplicas"}}}}
+	if l := link(t, analyze(t, in), LinkHPA); l.Text != "HPA: escala limitada segundo o controlador (TooManyReplicas); réplicas desejadas não lidas." {
+		t.Fatalf("%q", l.Text)
+	}
+}
