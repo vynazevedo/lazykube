@@ -39,10 +39,22 @@ type Resources struct {
 }
 
 func (r Resources) Get(res CapacityResource) Amount {
+	a := r.Memory
 	if res == CapacityCPU {
-		return r.CPU
+		a = r.CPU
 	}
-	return r.Memory
+	return a.known()
+}
+
+func (a Amount) known() Amount {
+	if !a.Known {
+		return Amount{}
+	}
+	return a
+}
+
+func (r Resources) known() Resources {
+	return Resources{CPU: r.CPU.known(), Memory: r.Memory.known()}
 }
 
 func addChecked(a, b int64) (int64, bool) {

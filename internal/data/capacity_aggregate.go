@@ -295,6 +295,46 @@ func reconcile[T any](items []T, uid func(T) string) (kept []T, conflicts [][]T,
 	return kept, append(conflicts, anonymous...), duplicates
 }
 
+func knownNodes(in []NodeCapacity) []NodeCapacity {
+	out := make([]NodeCapacity, len(in))
+	for i, n := range in {
+		n.Allocatable, n.PodsCapacity = n.Allocatable.known(), n.PodsCapacity.known()
+		n.Taints = slices.Clone(n.Taints)
+		if n.Usage != nil {
+			u := *n.Usage
+			u.Usage = u.Usage.known()
+			n.Usage = &u
+		}
+		out[i] = n
+	}
+	return out
+}
+
+func knownPods(in []PodCapacity) []PodCapacity {
+	out := make([]PodCapacity, len(in))
+	for i, p := range in {
+		p.Overhead, p.PodRequests, p.PodLimits = p.Overhead.known(), p.PodRequests.known(), p.PodLimits.known()
+		p.Containers = slices.Clone(p.Containers)
+		for j := range p.Containers {
+			p.Containers[j].Requests, p.Containers[j].Limits = p.Containers[j].Requests.known(), p.Containers[j].Limits.known()
+		}
+		if p.Owner != nil {
+			o := *p.Owner
+			p.Owner = &o
+		}
+		if p.Usage != nil {
+			u := *p.Usage
+			u.Containers = slices.Clone(u.Containers)
+			for j := range u.Containers {
+				u.Containers[j].Usage = u.Containers[j].Usage.known()
+			}
+			p.Usage = &u
+		}
+		out[i] = p
+	}
+	return out
+}
+
 func distinct[T any](items []T, key func(T) string) []string {
 	var out []string
 	for _, item := range items {
@@ -409,8 +449,8 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	}
 	podsComplete := s.PodInventory.State == CoverageComplete
 	v.PodsComplete = podsComplete
-	nodes, nodeConflicts, nodeDuplicates := reconcile(s.Nodes, func(n NodeCapacity) string { return n.UID })
-	pods, podConflicts, podDuplicates := reconcile(s.Pods, func(p PodCapacity) string { return p.UID })
+	nodes, nodeConflicts, nodeDuplicates := reconcile(knownNodes(s.Nodes), func(n NodeCapacity) string { return n.UID })
+	pods, podConflicts, podDuplicates := reconcile(knownPods(s.Pods), func(p PodCapacity) string { return p.UID })
 	v.DuplicateEntities = nodeDuplicates + podDuplicates
 	v.ConflictingEntities = len(nodeConflicts) + len(podConflicts)
 	byName := map[string]int{}
@@ -521,7 +561,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	nodeRejected, nodeFuture := map[string]bool{}, map[string]bool{}
 	for i, n := range nodes {
 		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
-		if nv.PodsCapacity.Known && nv.PodsCapacity.Value < 0 {
+		if !nv.PodsCapacity.Known || nv.PodsCapacity.Value < 0 {
 			nv.PodsCapacity = Amount{}
 		}
 		for name, c := range map[string]NodeCondition{"Memory": n.MemoryPressure, "Disk": n.DiskPressure, "PID": n.PIDPressure} {
