@@ -53,7 +53,7 @@ func (p PodCapacity) effective(res CapacityResource, field func(ContainerResourc
 		if podLevel.Value < 0 {
 			return rejected
 		}
-		v, ok := addChecked(podLevel.Value, overhead.Value)
+		v, ok := withOverhead(podLevel.Value, overhead.Value, limit)
 		if !ok {
 			return rejected
 		}
@@ -96,11 +96,18 @@ func (p PodCapacity) effective(res CapacityResource, field func(ContainerResourc
 			}
 		}
 	}
-	v, ok := addChecked(max(regular, inits), overhead.Value)
+	v, ok := withOverhead(max(regular, inits), overhead.Value, limit)
 	if !ok {
 		return rejected
 	}
 	r.Value, r.Known = v, true
 	r.Complete = !p.ResizePending && (!limit || r.Missing == 0)
 	return r
+}
+
+func withOverhead(value, overhead int64, limit bool) (int64, bool) {
+	if limit && value == 0 {
+		return 0, true
+	}
+	return addChecked(value, overhead)
 }
