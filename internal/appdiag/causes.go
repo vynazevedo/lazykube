@@ -409,6 +409,9 @@ func podsLink(f facts) Link {
 			continue
 		}
 		running.add(p)
+		if f.mixed[podID(p)] {
+			continue
+		}
 		switch p.Ready {
 		case condTrue:
 		case condFalse:
@@ -436,6 +439,9 @@ func podsLink(f facts) Link {
 	case len(notReady) > 0:
 		l.Affected = N(int64(len(notReady)))
 		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready.", len(notReady), len(running)))
+		return l
+	case len(f.mixed) > 0:
+		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready conflitante entre cópias em %d pods.", len(f.mixed)))
 		return l
 	case len(unread) > 0:
 		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready não lida em %d pods.", len(unread)))
@@ -497,13 +503,12 @@ func probes(f facts) Link {
 	hits := map[string][]probeHit{}
 	ready, notReady := podSet{}, podSet{}
 	for _, p := range f.pods {
-		switch p.Ready {
-		case condTrue:
+		switch {
+		case f.mixed[podID(p)]:
+		case p.Ready == condTrue:
 			ready.add(p)
-		case condFalse:
-			if !done(p) {
-				notReady.add(p)
-			}
+		case p.Ready == condFalse && !done(p):
+			notReady.add(p)
 		}
 		seen := map[string]bool{}
 		for _, e := range warnings(f, p.UID, "Unhealthy") {
@@ -535,7 +540,7 @@ func probes(f facts) Link {
 		if len(active) > 0 {
 			st = StateBroken
 		}
-		l.set(st, "probes-readiness", fmt.Sprintf("Readiness falhou segundo evento em %d pods; prontidão atual %d/%d Ready.", len(affected), len(ready), distinct(f.pods)))
+		l.set(st, "probes-readiness", fmt.Sprintf("Readiness falhou segundo evento em %d pods; prontidão atual %d/%d Ready%s.", len(affected), len(ready), distinct(f.pods), mixedSuffix(f)))
 		return l
 	}
 	if lv := append(slices.Clone(hits["liveness"]), hits["startup"]...); len(lv) > 0 {
@@ -554,6 +559,13 @@ func probes(f facts) Link {
 	}
 	l.set(StateReady, "probes", "Probes: nenhuma falha reportada nos eventos lidos.")
 	return settle(l, "Probes")
+}
+
+func mixedSuffix(f facts) string {
+	if len(f.mixed) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d com Ready conflitante entre cópias", len(f.mixed))
 }
 
 func hitPods(hs []probeHit) int {
@@ -807,8 +819,8 @@ func cronJob(f facts, l *Link) {
 			}
 		}
 		tail := "observado."
-		if len(tied) > 1 {
-			tail = fmt.Sprintf("observado; %d Jobs com o mesmo horário de condição, ordem entre eles não determinada.", len(tied))
+		if n := distinctBy(tied, func(j *Controller) string { return identity(j.UID, j.Namespace, j.Name) }); n > 1 {
+			tail = fmt.Sprintf("observado; %d Jobs com o mesmo horário de condição, ordem entre eles não determinada.", n)
 		}
 		l.setTail(StateBroken, "job-falhou", "Job falhou: "+failed(broken[0]).Reason, tail)
 		return
@@ -899,6 +911,8 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	slices.SortFunc(routes, func(a, b netpath.Route) int {
 		return cmp.Or(strings.Compare(a.Title, b.Title), strings.Compare(routeKey(a), routeKey(b)))
 	})
+	routes = compact(routes, func(r netpath.Route) string { return r.Title })
+	conflicting := conflictingTitles(routes)
 	cut := len(routes) > MaxRoutes
 	if cut {
 		routes = routes[:MaxRoutes]
@@ -910,6 +924,14 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	out := make([]RouteVerdict, 0, len(routes))
 	for _, r := range routes {
 		rv := routeVerdict(r, source)
+		if conflicting[r.Title] {
+			rv.Gaps = append(rv.Gaps, "cópias conflitantes da mesma rota")
+			rv.Coverage = worst(rv.Coverage, CoveragePartial)
+			if rv.State == StateReady {
+				rv.State, rv.Verdict = StateUnknown, "Rede: rota com cópias conflitantes; indeterminado."
+				rv.head, rv.tail = rv.Verdict, ""
+			}
+		}
 		for _, g := range rv.Gaps {
 			l.cite(Evidence{Kind: "Rota", Name: rv.Title, Source: "netpath", Rule: rule("rede-lacuna"), Text: safe("lacuna anterior ou paralela: " + g)})
 		}
@@ -972,7 +994,7 @@ func hpaLink(f facts) Link {
 	}
 	uids := map[string]bool{}
 	for _, h := range matches {
-		uids[h.UID+"/"+h.Name] = true
+		uids[identity(h.UID, "", h.Name)] = true
 		l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: "hpa", At: h.LastScale, Rule: rule("hpa"), Text: safe(fmt.Sprintf("alvo por nome %s/%s, sem UID; min %s, max %s, atual %s, desejado %s", h.TargetKind, h.TargetName, h.Min, h.Max, h.Current, h.Desired))})
 		citeHPAConditions(h, &l)
 	}
@@ -1103,8 +1125,8 @@ func pdbLink(f facts) Link {
 		l.set(StateNotApplicable, "pdb", "PDB: nenhum aplicável observado.")
 	case len(selecting) == 0:
 		l.set(StateUnknown, "pdb", "PDB: indeterminado, cobertura "+l.Coverage.String()+".")
-	case len(selecting) > 1:
-		l.set(StateUnknown, "pdb-multiplo", fmt.Sprintf("PDB: %d PDBs selecionam os pods; avaliação de eviction indeterminada.", len(selecting)))
+	case distinctBy(selecting, func(b PDB) string { return identity(b.UID, "", b.Name) }) > 1:
+		l.set(StateUnknown, "pdb-multiplo", fmt.Sprintf("PDB: %d PDBs selecionam os pods; avaliação de eviction indeterminada.", distinctBy(selecting, func(b PDB) string { return identity(b.UID, "", b.Name) })))
 	case generationBehind(selecting[0].Generation, selecting[0].ObservedGeneration):
 		l.set(StateUnknown, "pdb-geracao", "PDB: status ainda não reflete a geração atual.")
 	case !selecting[0].DisruptionsAllowed.Known:
