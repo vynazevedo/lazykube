@@ -1,7 +1,6 @@
 package appdiag
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -907,11 +906,7 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 		l.set(StateUnknown, "rede", "Rede: indeterminado, painel não carregado.")
 		return l, nil, false
 	}
-	routes := slices.Clone(f.in.Network.Routes)
-	slices.SortFunc(routes, func(a, b netpath.Route) int {
-		return cmp.Or(strings.Compare(a.Title, b.Title), strings.Compare(routeKey(a), routeKey(b)))
-	})
-	routes = compact(routes, func(r netpath.Route) string { return r.Title })
+	routes := f.in.Network.Routes
 	conflicting := conflictingTitles(routes)
 	cut := len(routes) > MaxRoutes
 	if cut {
