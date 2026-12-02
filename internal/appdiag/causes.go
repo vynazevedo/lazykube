@@ -89,9 +89,9 @@ func findContainer(p Pod, name string) *Container {
 	return nil
 }
 
-func condition(cs []Condition, kind string) *Condition {
+func condition(cs []Condition, kind, status string, reasons ...string) *Condition {
 	for i := range cs {
-		if cs[i].Type == kind {
+		if cs[i].Type == kind && cs[i].Status == status && (len(reasons) == 0 || slices.Contains(reasons, cs[i].Reason)) {
 			return &cs[i]
 		}
 	}
@@ -120,26 +120,30 @@ func admission(f facts) Link {
 			limit = append(limit, e)
 		}
 	}
+	refused := map[string]bool{}
+	for _, e := range quota {
+		l.cite(eventEvidence(e, "quota-recusa"))
+		refused[quotaName(e.Message)] = true
+	}
+	for _, q := range f.in.Quotas {
+		if refused[q.Name] {
+			l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota, contexto atual", Rule: rule("quota-recusa"), Text: safe(quotaText(q))})
+		}
+	}
+	for _, e := range limit {
+		l.cite(eventEvidence(e, "limitrange-recusa"))
+	}
 	switch {
 	case len(quota) > 0:
 		l.setTail(StateBroken, "quota-recusa", "Criação recusada por quota segundo evento: "+quotaName(quota[0].Message), ".")
-		for _, e := range quota {
-			l.cite(eventEvidence(e, "quota-recusa"))
-		}
-		for _, q := range f.in.Quotas {
-			if q.Name == quotaName(quota[0].Message) {
-				l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota, contexto atual", Rule: rule("quota-recusa"), Text: safe(quotaText(q))})
-			}
-		}
 	case len(limit) > 0:
 		l.set(StateBroken, "limitrange-recusa", "Criação recusada por restrição de recursos segundo evento.")
-		for _, e := range limit {
-			l.cite(eventEvidence(e, "limitrange-recusa"))
-		}
 	default:
-		if q, ok := atLimit(f.in.Quotas); ok && f.in.QuotaSource.Coverage == CoverageComplete {
-			l.setTail(StateAttention, "quota-limite", "Quota no limite observado: "+q.Name, "; nenhuma recusa confirmada.")
-			l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota", Rule: rule("quota-limite"), Text: safe(quotaText(q))})
+		if qs := atLimit(f.in.Quotas); len(qs) > 0 && f.in.QuotaSource.Coverage == CoverageComplete {
+			l.setTail(StateAttention, "quota-limite", "Quota no limite observado: "+qs[0].Name, "; nenhuma recusa confirmada.")
+			for _, q := range qs {
+				l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota", Rule: rule("quota-limite"), Text: safe(quotaText(q))})
+			}
 			break
 		}
 		if len(f.in.Limits) > 0 {
@@ -181,15 +185,17 @@ func sortedKeys(m map[string]string) []string {
 	return keys
 }
 
-func atLimit(qs []Quota) (Quota, bool) {
+func atLimit(qs []Quota) []Quota {
+	var out []Quota
 	for _, q := range qs {
 		for _, k := range sortedKeys(q.Hard) {
 			if used, ok := q.Used[k]; ok && used == q.Hard[k] {
-				return q, true
+				out = append(out, q)
+				break
 			}
 		}
 	}
-	return Quota{}, false
+	return out
 }
 
 func quotaText(q Quota) string {
@@ -245,7 +251,9 @@ func scheduling(f facts) Link {
 			other = append(other, e)
 		}
 		l.cite(podEvidence(p, "agendamento", "PodScheduled=False"))
-		l.cite(eventEvidence(e, "agendamento"))
+		for _, ev := range evs {
+			l.cite(eventEvidence(ev, "agendamento"))
+		}
 	}
 	switch {
 	case len(resources) > 0:
@@ -588,7 +596,11 @@ func rollout(f facts) Link {
 func deployment(f facts, l *Link) {
 	c := f.ctl
 	imageChange(f, l)
-	if p := condition(c.Conditions, "Progressing"); p != nil && p.Status == condFalse && p.Reason == "ProgressDeadlineExceeded" {
+	newRS := attentionReplicaSets(f)
+	for _, rs := range newRS {
+		l.cite(Evidence{Kind: "ReplicaSet", Namespace: safe(rs.Namespace), Name: safe(rs.Name), UID: safe(rs.UID), Source: safe("replicaset da revisão " + rs.Revision), Rule: rule("rollout-replicaset"), Text: safe(fmt.Sprintf("0/%d prontas", rs.Replicas.Value))})
+	}
+	if p := condition(c.Conditions, "Progressing", condFalse, "ProgressDeadlineExceeded"); p != nil {
 		l.cite(controllerEvidence(c, "rollout-prazo", "Progressing=False/ProgressDeadlineExceeded: "+p.Message))
 		l.set(StateBroken, "rollout-prazo", fmt.Sprintf("Rollout: prazo de progresso excedido segundo o controlador; %s/%s disponíveis.", c.Available, c.Desired))
 		return
@@ -601,15 +613,9 @@ func deployment(f facts, l *Link) {
 		l.set(StateReady, "rollout", "Rollout: 0 réplicas desejadas.")
 		return
 	}
-	if f.in.ReplicaSetSource.Coverage == CoverageComplete && c.Revision != "" {
-		for _, rs := range f.in.ReplicaSets {
-			if rs.OwnerUID != c.UID || rs.Namespace != c.Namespace || rs.Revision != c.Revision || !rs.Replicas.Known || rs.Replicas.Value == 0 || !rs.Ready.Known || rs.Ready.Value != 0 {
-				continue
-			}
-			l.cite(Evidence{Kind: "ReplicaSet", Namespace: safe(rs.Namespace), Name: safe(rs.Name), UID: safe(rs.UID), Source: safe("replicaset da revisão " + rs.Revision), Rule: rule("rollout-replicaset"), Text: safe(fmt.Sprintf("0/%d prontas", rs.Replicas.Value))})
-			l.set(StateAttention, "rollout-replicaset", fmt.Sprintf("Atenção: novo ReplicaSet com 0/%d réplicas prontas; veja pods e eventos.", rs.Replicas.Value))
-			return
-		}
+	if len(newRS) > 0 {
+		l.set(StateAttention, "rollout-replicaset", fmt.Sprintf("Atenção: novo ReplicaSet com 0/%d réplicas prontas; veja pods e eventos.", newRS[0].Replicas.Value))
+		return
 	}
 	if behind(c.Updated, c.Desired) || behind(c.Available, c.Desired) {
 		l.set(StateAttention, "rollout-andamento", fmt.Sprintf("Rollout em andamento: %s/%s atualizadas, %s/%s disponíveis.", c.Updated, c.Desired, c.Available, c.Desired))
@@ -620,6 +626,20 @@ func deployment(f facts, l *Link) {
 		return
 	}
 	l.set(StateReady, "rollout", fmt.Sprintf("Rollout: %s/%s disponíveis na geração observada.", c.Available, c.Desired))
+}
+
+func attentionReplicaSets(f facts) []ReplicaSet {
+	c := f.ctl
+	if f.in.ReplicaSetSource.Coverage != CoverageComplete || c.Revision == "" {
+		return nil
+	}
+	var out []ReplicaSet
+	for _, rs := range f.in.ReplicaSets {
+		if rs.OwnerUID == c.UID && rs.Namespace == c.Namespace && rs.Revision == c.Revision && rs.Replicas.Known && rs.Replicas.Value > 0 && rs.Ready.Known && rs.Ready.Value == 0 {
+			out = append(out, rs)
+		}
+	}
+	return out
 }
 
 func behind(have, want Count) bool {
@@ -671,12 +691,12 @@ func ordered(c *Controller, l *Link) {
 }
 
 func job(c *Controller, l *Link) {
-	if fc := condition(c.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
+	if fc := condition(c.Conditions, "Failed", condTrue); fc != nil {
 		l.cite(controllerEvidence(c, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
 		l.setTail(StateBroken, "job-falhou", "Job falhou: "+fc.Reason, "observado.")
 		return
 	}
-	if cc := condition(c.Conditions, "Complete"); cc != nil && cc.Status == condTrue {
+	if cc := condition(c.Conditions, "Complete", condTrue); cc != nil {
 		l.set(StateReady, "job-concluido", "Job concluído segundo o controlador.")
 		return
 	}
@@ -699,10 +719,7 @@ func ownedJobs(f facts) []*Controller {
 }
 
 func failed(j *Controller) *Condition {
-	if fc := condition(j.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
-		return fc
-	}
-	return nil
+	return condition(j.Conditions, "Failed", condTrue)
 }
 
 func jobTime(j *Controller) (latest time.Time) {
@@ -927,19 +944,25 @@ func hpaVerdict(h HPA, l *Link) {
 	if !h.LastScale.IsZero() {
 		last = clock(h.LastScale)
 	}
-	active := condition(h.Conditions, "ScalingActive")
-	able := condition(h.Conditions, "AbleToScale")
-	limited := condition(h.Conditions, "ScalingLimited")
+	metric := condition(h.Conditions, "ScalingActive", condFalse, metricReasons...)
+	active := condition(h.Conditions, "ScalingActive", condFalse)
+	able := condition(h.Conditions, "AbleToScale", condFalse)
+	limited := condition(h.Conditions, "ScalingLimited", condTrue)
+	for _, c := range h.Conditions {
+		if c.Status == condFalse && (c.Type == "ScalingActive" || c.Type == "AbleToScale") || c.Status == condTrue && c.Type == "ScalingLimited" {
+			l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: "condição do hpa", At: c.At, Rule: rule("hpa-condicao"), Text: safe(c.Type + "=" + c.Status + " " + c.Reason + ": " + c.Message)})
+		}
+	}
 	switch {
-	case active != nil && active.Status == condFalse && slices.Contains(metricReasons, active.Reason):
-		l.setTail(StateAttention, "hpa-metrica", "HPA sem métrica utilizável segundo o controlador: "+active.Reason, ".")
-	case able != nil && able.Status == condFalse:
+	case metric != nil:
+		l.setTail(StateAttention, "hpa-metrica", "HPA sem métrica utilizável segundo o controlador: "+metric.Reason, ".")
+	case able != nil:
 		l.setTail(StateAttention, "hpa-escala", "HPA: "+able.Reason, "; última escala "+last+".")
-	case active != nil && active.Status == condFalse:
+	case active != nil:
 		l.setTail(StateAttention, "hpa-escala", "HPA: "+active.Reason, "; última escala "+last+".")
-	case limited != nil && limited.Status == condTrue && !h.Desired.Known:
+	case limited != nil && !h.Desired.Known:
 		l.setTail(StateAttention, "hpa-limitado", "HPA: escala limitada segundo o controlador ("+limited.Reason, "); réplicas desejadas não lidas.")
-	case limited != nil && limited.Status == condTrue:
+	case limited != nil:
 		l.setTail(StateAttention, "hpa-limitado", fmt.Sprintf("HPA: escala limitada a %s réplicas (%s", h.Desired, limited.Reason), ").")
 	case h.Current.Known && h.Max.Known && h.Current.Value >= h.Max.Value:
 		l.set(StateAttention, "hpa-limite", "HPA no máximo; isso não prova saturação.")

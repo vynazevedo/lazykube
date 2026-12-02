@@ -452,3 +452,85 @@ func TestLynxR2RouteOrderAndCoverage(t *testing.T) {
 		t.Fatalf("o elo agrega a lacuna: %+v", l)
 	}
 }
+
+func TestEveryCauseStaysInTheEvidence(t *testing.T) {
+	t.Run("quota e limitrange juntos", func(t *testing.T) {
+		in := healthy()
+		fc := func(uid, msg string) Event {
+			e := warning(uid, "rs-5", "FailedCreate", msg, at(6, 0))
+			e.InvolvedKind, e.FieldPath = "ReplicaSet", ""
+			return e
+		}
+		in.Quotas = []Quota{{Name: "a", UID: "q-a", Hard: map[string]string{"pods": "1"}, Used: map[string]string{"pods": "1"}}, {Name: "b", UID: "q-b", Hard: map[string]string{"pods": "2"}, Used: map[string]string{"pods": "2"}}}
+		in.Events = []Event{
+			fc("ev-a", `pods "x" is forbidden: exceeded quota: a, requested: pods=1`),
+			fc("ev-b", `pods "y" is forbidden: exceeded quota: b, requested: pods=1`),
+			fc("ev-l", `pods "z" is forbidden: maximum cpu usage per Container is 500m, but limit is 1`),
+		}
+		l := link(t, analyze(t, in), LinkAdmission)
+		for _, want := range []string{"exceeded quota: a", "exceeded quota: b", "usage per Container", "usado/limite: pods 1/1", "usado/limite: pods 2/2"} {
+			if !hasEvidence(l, want) {
+				t.Fatalf("%q sumiu: %+v", want, l.Evidence)
+			}
+		}
+	})
+	t.Run("todas as quotas no limite", func(t *testing.T) {
+		in := healthy()
+		in.Quotas = []Quota{{Name: "a", UID: "q-a", Hard: map[string]string{"pods": "1"}, Used: map[string]string{"pods": "1"}}, {Name: "b", UID: "q-b", Hard: map[string]string{"cpu": "2"}, Used: map[string]string{"cpu": "2"}}}
+		l := link(t, analyze(t, in), LinkAdmission)
+		if l.State != StateAttention || !hasEvidence(l, "pods 1/1") || !hasEvidence(l, "cpu 2/2") {
+			t.Fatalf("%+v", l)
+		}
+	})
+	t.Run("todos os eventos de agendamento", func(t *testing.T) {
+		in := healthy()
+		p := podAt(&in, "api-c")
+		p.Scheduled, p.Ready, p.Phase = condFalse, condFalse, podPending
+		in.Events = []Event{
+			warning("ev-new", "uid-api-c", "FailedScheduling", "0/3 nodes are available: 3 node(s) had untolerated taint {x: y}.", at(7, 0)),
+			warning("ev-old", "uid-api-c", "FailedScheduling", "0/3 nodes are available: 3 Insufficient cpu.", at(5, 0)),
+		}
+		l := link(t, analyze(t, in), LinkScheduling)
+		if !hasEvidence(l, "untolerated taint") || !hasEvidence(l, "Insufficient cpu") {
+			t.Fatalf("%+v", l.Evidence)
+		}
+	})
+	t.Run("todas as condicoes do hpa", func(t *testing.T) {
+		in := healthy()
+		in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(3), Desired: N(3), Conditions: []Condition{
+			{Type: "AbleToScale", Status: condFalse, Reason: "FailedGetScale"},
+			{Type: "ScalingActive", Status: condFalse, Reason: "FailedGetResourceMetric"},
+			{Type: "ScalingLimited", Status: condTrue, Reason: "TooFewReplicas"},
+		}}}
+		l := link(t, analyze(t, in), LinkHPA)
+		if l.Text != "HPA sem métrica utilizável segundo o controlador: FailedGetResourceMetric." {
+			t.Fatalf("%q", l.Text)
+		}
+		for _, want := range []string{"AbleToScale=False FailedGetScale", "ScalingActive=False FailedGetResourceMetric", "ScalingLimited=True TooFewReplicas"} {
+			if !hasEvidence(l, want) {
+				t.Fatalf("%q sumiu: %+v", want, l.Evidence)
+			}
+		}
+	})
+	t.Run("replicaset novo com prazo excedido", func(t *testing.T) {
+		in := healthy()
+		in.Controller.Revision = "6"
+		in.Controller.Conditions = []Condition{{Type: "Progressing", Status: condFalse, Reason: "ProgressDeadlineExceeded"}}
+		in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Namespace: "apps", Name: "api-6", UID: "rs-6", OwnerUID: "dep-1", Revision: "6", Replicas: N(2), Ready: N(0)})
+		l := link(t, analyze(t, in), LinkRollout)
+		if l.State != StateBroken || !hasEvidence(l, "0/2 prontas") {
+			t.Fatalf("%+v", l)
+		}
+	})
+	t.Run("condicao duplicada nao esconde falha", func(t *testing.T) {
+		for _, order := range [][]int{{0, 1}, {1, 0}} {
+			in := healthy()
+			jobTarget(&in)
+			cs := []Condition{{Type: "Failed", Status: condFalse}, {Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded"}}
+			in.Controller.Conditions = []Condition{cs[order[0]], cs[order[1]]}
+			if l := link(t, analyze(t, in), LinkRollout); l.State != StateBroken {
+				t.Fatalf("%v: %+v", order, l)
+			}
+		}
+	})
+}
