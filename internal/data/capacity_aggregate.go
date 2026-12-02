@@ -368,6 +368,19 @@ func withInventory(r Reading, c Coverage, now time.Time) Reading {
 	return out
 }
 
+func nodeObject(r Reading, c Coverage, now time.Time) Reading {
+	switch c.State {
+	case CoverageComplete, CoveragePartial, CoverageCollecting:
+		return r
+	}
+	out := withInventory(r, c, now)
+	out.Observed, out.Total = r.Observed, r.Total
+	if out.State != ReadingStale {
+		out.Value, out.Observed = 0, 0
+	}
+	return out
+}
+
 func ratio(num Reading, complete bool, den Reading, global bool) Ratio {
 	if num.State != ReadingMeasured || den.State != ReadingMeasured || den.Value <= 0 {
 		return Ratio{State: RatioUnavailable, Global: global}
@@ -538,22 +551,22 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			}
 			t.Usage = u
 			nv.FreshnessKnown = nv.FreshnessKnown && (u.State != ReadingMeasured || u.FreshnessKnown)
+			alloc := Reading{State: ReadingUnknown, Total: 1}
 			if a := n.Allocatable.Get(res); a.Known && a.Value >= 0 {
-				t.Allocatable = Reading{State: ReadingMeasured, Value: a.Value, Observed: 1, Total: 1, FreshnessKnown: true}
-			} else {
-				t.Allocatable = Reading{State: ReadingUnknown, Total: 1}
+				alloc = Reading{State: ReadingMeasured, Value: a.Value, Observed: 1, Total: 1, FreshnessKnown: true}
 			}
+			t.Allocatable = nodeObject(alloc, s.NodeInventory, now)
 			t.Requests, t.Limits, t.NoRequest = nodeReserve[i][res].totals(s.PodInventory, now)
 			t.finish(v.Global)
 			clusterUsage[res].add(t.Usage)
-			clusterAlloc[res].add(t.Allocatable)
+			clusterAlloc[res].add(alloc)
 			switch {
 			case n.Unschedulable || n.Ready == NodeConditionFalse:
 			case n.Ready != NodeConditionTrue:
 				additional[res].add(Reading{State: ReadingUnknown})
 			default:
-				if t.Allocatable.State == ReadingMeasured && t.Requests.State == ReadingMeasured && v.Global {
-					additional[res].add(Reading{State: ReadingMeasured, Value: max(0, t.Allocatable.Value-t.Requests.Value), FreshnessKnown: true})
+				if alloc.State == ReadingMeasured && t.Requests.State == ReadingMeasured && v.Global {
+					additional[res].add(Reading{State: ReadingMeasured, Value: max(0, alloc.Value-t.Requests.Value), FreshnessKnown: true})
 				} else {
 					additional[res].add(Reading{State: ReadingUnknown})
 				}

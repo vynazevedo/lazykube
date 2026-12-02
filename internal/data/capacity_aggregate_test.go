@@ -542,3 +542,35 @@ func TestCapacityFutureSamplesNeverLookCurrent(t *testing.T) {
 		t.Fatalf("a future pod sample never completes its namespace: %+v", u)
 	}
 }
+
+func TestCapacityNodeInventoryReachesEachNode(t *testing.T) {
+	for name, tc := range map[string]struct {
+		inventory Coverage
+		state     ReadingState
+		text      string
+	}{
+		"complete":    {Coverage{State: CoverageComplete}, ReadingMeasured, "4 cores"},
+		"partial":     {Coverage{State: CoveragePartial, Evaluated: 2, Total: 3}, ReadingMeasured, "4 cores"},
+		"collecting":  {Coverage{State: CoverageCollecting, Evaluated: 2, Total: 3}, ReadingMeasured, "4 cores"},
+		"stale":       {Coverage{State: CoverageStale, ObservedAt: capacityNow.Add(-time.Hour)}, ReadingStale, "4 cores stale: 1h0m0s"},
+		"denied":      {Coverage{State: CoverageDenied}, ReadingDenied, "negado"},
+		"unavailable": {Coverage{State: CoverageUnavailable}, ReadingUnknown, "? desconhecido"},
+	} {
+		s := specFixture()
+		s.NodeInventory = tc.inventory
+		v := AggregateCapacity(s, nil, capacityNow)
+		n := v.Nodes[0].Totals[CapacityCPU]
+		if n.Allocatable.State != tc.state || n.Allocatable.Text(CapacityCPU) != tc.text {
+			t.Errorf("%s: node allocatable %+v %q", name, n.Allocatable, n.Allocatable.Text(CapacityCPU))
+		}
+		complete := tc.state == ReadingMeasured
+		if (n.UsageOfA.State == RatioComplete) != complete || (n.RequestsOfA.State == RatioComplete) != complete || (n.LimitsOfA.State == RatioUnavailable) == complete {
+			t.Errorf("%s: node ratios %+v %+v %+v", name, n.UsageOfA, n.RequestsOfA, n.LimitsOfA)
+		}
+		if tc.state == ReadingStale {
+			if c := v.Cluster[CapacityCPU].Allocatable; c.State != ReadingStale || c.Value != cores(8) {
+				t.Errorf("stale cluster allocatable keeps the cached sum: %+v", c)
+			}
+		}
+	}
+}
