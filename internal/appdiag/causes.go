@@ -98,6 +98,27 @@ func condition(cs []Condition, kind, status string, reasons ...string) *Conditio
 	return nil
 }
 
+func podID(p Pod) string {
+	if p.UID != "" {
+		return p.UID
+	}
+	return p.Namespace + "/" + p.Name
+}
+
+type podSet map[string]bool
+
+func (s podSet) add(p Pod) {
+	s[podID(p)] = true
+}
+
+func distinct(ps []Pod) int {
+	s := podSet{}
+	for _, p := range ps {
+		s.add(p)
+	}
+	return len(s)
+}
+
 func done(p Pod) bool {
 	return p.Phase == "Succeeded"
 }
@@ -211,7 +232,7 @@ func quotaText(q Quota) string {
 }
 
 func scheduling(f facts) Link {
-	l := Link{ID: LinkScheduling, Coverage: f.podCover, Observed: N(int64(len(f.pods)))}
+	l := Link{ID: LinkScheduling, Coverage: f.podCover, Observed: N(int64(distinct(f.pods)))}
 	if len(f.pods) == 0 {
 		l.set(StateNotApplicable, "agendamento", "Agendamento: nenhum pod relacionado observado.")
 		if f.podCover != CoverageComplete {
@@ -220,24 +241,24 @@ func scheduling(f facts) Link {
 		return l
 	}
 	var pending []Pod
-	unread := 0
+	unread := podSet{}
 	for _, p := range f.pods {
 		switch {
 		case p.Scheduled == condFalse:
 			pending = append(pending, p)
 		case p.Scheduled != condTrue && !done(p) && p.Phase != "Failed":
-			unread++
+			unread.add(p)
 		}
 	}
 	if len(pending) == 0 {
-		if unread > 0 {
-			l.set(StateUnknown, "agendamento", fmt.Sprintf("Agendamento: condição PodScheduled não lida em %d pods.", unread))
+		if len(unread) > 0 {
+			l.set(StateUnknown, "agendamento", fmt.Sprintf("Agendamento: condição PodScheduled não lida em %d pods.", len(unread)))
 			return l
 		}
 		l.set(StateReady, "agendamento", "Agendamento: pronto nos dados lidos.")
 		return settle(l, "Agendamento")
 	}
-	l.Affected = N(int64(len(pending)))
+	l.Affected = N(int64(distinct(pending)))
 	var resources, other []Event
 	for _, p := range pending {
 		evs := warnings(f, p.UID, "FailedScheduling")
@@ -262,7 +283,7 @@ func scheduling(f facts) Link {
 		l.setTail(StateBroken, "agendamento-motivo", "Agendamento: "+strings.TrimSuffix(clean(other[0].Message), "."), "; elegibilidade completa não avaliada.")
 	default:
 		l.Coverage = worst(l.Coverage, f.evCover)
-		l.set(StateAttention, "agendamento", fmt.Sprintf("Agendamento: %d/%d pods sem agendamento; motivo não observado nos eventos lidos.", len(pending), len(f.pods)))
+		l.set(StateAttention, "agendamento", fmt.Sprintf("Agendamento: %d/%d pods sem agendamento; motivo não observado nos eventos lidos.", distinct(pending), distinct(f.pods)))
 	}
 	return l
 }
@@ -339,25 +360,21 @@ func (f facts) desired() Count {
 }
 
 func podsLink(f facts) Link {
-	l := Link{ID: LinkPods, Coverage: f.podCover, Observed: N(int64(len(f.pods))), Expected: f.desired()}
+	l := Link{ID: LinkPods, Coverage: f.podCover, Observed: N(int64(distinct(f.pods))), Expected: f.desired()}
 	if len(f.pods) == 0 {
 		return emptyPods(f, l)
 	}
 	counts := map[string][]Pod{}
 	motives := make([][]motive, len(f.pods))
 	for i, p := range f.pods {
-		seen := map[string]bool{}
 		for _, m := range podMotives(p) {
 			motives[i] = append(motives[i], m)
-			if !seen[m.reason] {
-				seen[m.reason] = true
-				counts[m.reason] = append(counts[m.reason], p)
-			}
+			counts[m.reason] = append(counts[m.reason], p)
 		}
 	}
 	chosen := ""
 	for _, r := range brokenPodReasons {
-		if len(counts[r]) > len(counts[chosen]) {
+		if distinct(counts[r]) > distinct(counts[chosen]) {
 			chosen = r
 		}
 	}
@@ -383,46 +400,46 @@ func podsLink(f facts) Link {
 		}
 	}
 	if chosen != "" {
-		affected := counts[chosen]
-		l.Affected = N(int64(len(affected)))
+		affected := distinct(counts[chosen])
+		l.Affected = N(int64(affected))
 		st := StateBroken
 		if chosen == podPending {
 			st = StateAttention
 		}
-		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", len(affected), len(f.pods), chosen, clock(since)))
+		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", affected, distinct(f.pods), chosen, clock(since)))
 		return l
 	}
 	if lastExit != "" {
 		l.set(StateAttention, "encerramento", lastExit)
 		return l
 	}
-	notReady, unread, running := 0, 0, 0
+	notReady, unread, running := podSet{}, podSet{}, podSet{}
 	for _, p := range f.pods {
 		if done(p) {
 			continue
 		}
-		running++
+		running.add(p)
 		switch p.Ready {
 		case condTrue:
 		case condFalse:
-			notReady++
+			notReady.add(p)
 			l.cite(podEvidence(p, "pods-ready", "Ready=False observado"))
 		default:
-			unread++
+			unread.add(p)
 		}
 	}
 	switch {
-	case notReady > 0:
-		l.Affected = N(int64(notReady))
-		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready.", notReady, running))
+	case len(notReady) > 0:
+		l.Affected = N(int64(len(notReady)))
+		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready.", len(notReady), len(running)))
 		return l
-	case unread > 0:
-		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready não lida em %d pods.", unread))
+	case len(unread) > 0:
+		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready não lida em %d pods.", len(unread)))
 		return l
-	case running == 0:
+	case len(running) == 0:
 		l.set(StateReady, "pods-concluidos", "Pods: execução concluída.")
 	default:
-		l.set(StateReady, "pods-ready", fmt.Sprintf("Pods: %d/%d Ready.", running, running))
+		l.set(StateReady, "pods-ready", fmt.Sprintf("Pods: %d/%d Ready.", len(running), len(running)))
 	}
 	return settle(l, "Pods")
 }
@@ -465,7 +482,7 @@ func probeKind(msg string, ct *Container) string {
 }
 
 func probes(f facts) Link {
-	l := Link{ID: LinkProbes, Coverage: worst(f.podCover, f.evCover), Observed: N(int64(len(f.pods)))}
+	l := Link{ID: LinkProbes, Coverage: worst(f.podCover, f.evCover), Observed: N(int64(distinct(f.pods)))}
 	if len(f.pods) == 0 {
 		l.set(StateNotApplicable, "probes", "Probes: nenhum pod relacionado observado.")
 		if l.Coverage != CoverageComplete {
@@ -474,14 +491,14 @@ func probes(f facts) Link {
 		return l
 	}
 	hits := map[string][]probeHit{}
-	ready, notReady := 0, 0
+	ready, notReady := podSet{}, podSet{}
 	for _, p := range f.pods {
 		switch p.Ready {
 		case condTrue:
-			ready++
+			ready.add(p)
 		case condFalse:
 			if !done(p) {
-				notReady++
+				notReady.add(p)
 			}
 		}
 		seen := map[string]bool{}
@@ -502,36 +519,45 @@ func probes(f facts) Link {
 		}
 	}
 	if r := hits["readiness"]; len(r) > 0 {
-		active := 0
+		affected, active := podSet{}, podSet{}
 		for _, h := range r {
+			affected.add(h.pod)
 			if h.pod.Ready == condFalse {
-				active++
+				active.add(h.pod)
 			}
 		}
-		l.Affected = N(int64(len(r)))
+		l.Affected = N(int64(len(affected)))
 		st := StateAttention
-		if active > 0 {
+		if len(active) > 0 {
 			st = StateBroken
 		}
-		l.set(st, "probes-readiness", fmt.Sprintf("Readiness falhou segundo evento em %d pods; prontidão atual %d/%d Ready.", len(r), ready, len(f.pods)))
+		l.set(st, "probes-readiness", fmt.Sprintf("Readiness falhou segundo evento em %d pods; prontidão atual %d/%d Ready.", len(affected), len(ready), distinct(f.pods)))
 		return l
 	}
 	if lv := append(slices.Clone(hits["liveness"]), hits["startup"]...); len(lv) > 0 {
-		l.Affected = N(int64(len(lv)))
+		l.Affected = N(int64(hitPods(lv)))
 		l.set(StateAttention, "probes-liveness", "Liveness/startup: falha reportada; "+restartDelta(lv)+" Relação causal não confirmada.")
 		return l
 	}
 	if len(hits[""]) > 0 {
-		l.Affected = N(int64(len(hits[""])))
+		l.Affected = N(int64(hitPods(hits[""])))
 		l.set(StateAttention, "probes-generica", "Probes: falha reportada, probe não identificada.")
 		return l
 	}
-	if notReady > 0 {
-		l.set(StateUnknown, "probes-sem-evento", fmt.Sprintf("Probes: %d pods não Ready sem evento que identifique probe; probe não confirmada.", notReady))
+	if len(notReady) > 0 {
+		l.set(StateUnknown, "probes-sem-evento", fmt.Sprintf("Probes: %d pods não Ready sem evento que identifique probe; probe não confirmada.", len(notReady)))
 		return l
 	}
 	l.set(StateReady, "probes", "Probes: nenhuma falha reportada nos eventos lidos.")
 	return settle(l, "Probes")
+}
+
+func hitPods(hs []probeHit) int {
+	s := podSet{}
+	for _, h := range hs {
+		s.add(h.pod)
+	}
+	return len(s)
 }
 
 func cmpKind(kind string) string {

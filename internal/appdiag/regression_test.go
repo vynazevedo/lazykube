@@ -623,3 +623,67 @@ func TestDuplicatedFailedConditionsDoNotDependOnOrder(t *testing.T) {
 		t.Fatalf("condições duplicadas dependem da ordem: %q x %q", texts[0], texts[1])
 	}
 }
+
+func readinessOn(in *Input, p *Pod, names ...string) {
+	for _, name := range names {
+		e := warning("ev-"+p.Name+"-"+name, p.UID, "Unhealthy", "Readiness probe failed: 503", at(9, 0))
+		e.FieldPath = "spec.containers{" + name + "}"
+		in.Events = append(in.Events, e)
+	}
+}
+
+func TestLynxR3ProbeCountsPodsNotContainers(t *testing.T) {
+	in := healthy()
+	in.Pods = in.Pods[:2]
+	for i := range in.Pods {
+		in.Pods[i].Ready = condFalse
+		in.Pods[i].Containers = []Container{{Name: "a", Readiness: true}, {Name: "b", Readiness: true}}
+	}
+	readinessOn(&in, &in.Pods[0], "a", "b")
+	l := link(t, analyze(t, in), LinkProbes)
+	if l.Affected != N(1) || l.Observed != N(2) || l.Text != "Readiness falhou segundo evento em 1 pods; prontidão atual 0/2 Ready." || len(l.Evidence) != 2 {
+		t.Fatalf("%+v", l)
+	}
+	readinessOn(&in, &in.Pods[1], "a")
+	l = link(t, analyze(t, in), LinkProbes)
+	if l.Affected != N(2) || len(l.Evidence) != 3 {
+		t.Fatalf("%+v", l)
+	}
+	for _, msg := range []string{"Liveness probe failed: x", "Startup probe failed: x", "probe failed"} {
+		in := healthy()
+		in.Pods = in.Pods[:1]
+		in.Pods[0].Containers = []Container{{Name: "a", Liveness: true, Startup: true, RestartsAtStart: N(0)}, {Name: "b", Liveness: true, Startup: true, RestartsAtStart: N(0)}}
+		for _, name := range []string{"a", "b"} {
+			e := warning("ev-"+name, in.Pods[0].UID, "Unhealthy", msg, at(9, 0))
+			e.FieldPath = "spec.containers{" + name + "}"
+			in.Events = append(in.Events, e)
+		}
+		if l := link(t, analyze(t, in), LinkProbes); l.Affected != N(1) || len(l.Evidence) != 2 {
+			t.Fatalf("%q: %+v", msg, l)
+		}
+	}
+}
+
+func TestDuplicatedPodCountsOnce(t *testing.T) {
+	in := healthy()
+	in.Pods = in.Pods[:1]
+	p := &in.Pods[0]
+	p.Ready = condFalse
+	p.Containers = []Container{{Name: "a", WaitingReason: "CrashLoopBackOff"}}
+	dup := *p
+	dup.ResourceVersion = "outra"
+	in.Pods = append(in.Pods, dup)
+	r := analyze(t, in)
+	if l := link(t, r, LinkPods); l.Affected != N(1) || l.Observed != N(1) || !strings.HasPrefix(l.Text, "Pods: 1/1 com CrashLoopBackOff") {
+		t.Fatalf("%+v", l)
+	}
+	in.Pods[0].Containers, in.Pods[1].Containers = nil, nil
+	if l := link(t, analyze(t, in), LinkPods); l.Affected != N(1) || l.Text != "Pods: 1/1 não Ready." {
+		t.Fatalf("%+v", l)
+	}
+	in.Pods[0].Scheduled, in.Pods[1].Scheduled = condFalse, condFalse
+	in.Pods[0].Phase, in.Pods[1].Phase = podPending, podPending
+	if l := link(t, analyze(t, in), LinkScheduling); l.Affected != N(1) || l.Observed != N(1) || !strings.Contains(l.Text, "1/1 pods") {
+		t.Fatalf("%+v", l)
+	}
+}
