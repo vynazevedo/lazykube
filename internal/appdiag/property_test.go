@@ -34,6 +34,9 @@ var noises = []noise{
 		*cs[rng.IntN(len(cs))] = Count{}
 	}},
 	{"contador de replicaset desconhecido", func(rng *rand.Rand, in *Input) {
+		if len(in.ReplicaSets) == 0 {
+			return
+		}
 		rs := &in.ReplicaSets[rng.IntN(len(in.ReplicaSets))]
 		if rng.IntN(2) == 0 {
 			rs.Replicas = Count{}
@@ -70,6 +73,7 @@ var noises = []noise{
 	}},
 	{"job de outro namespace", func(_ *rand.Rand, in *Input) {
 		in.Jobs = append(in.Jobs, Controller{Kind: KindJob, Namespace: "other", Name: "intruso", UID: "foreign-job", OwnerUID: in.Target.UID, Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded"}}})
+		in.Events = append(in.Events, Event{UID: "foreign-job-ev", Type: typeWarning, Reason: "FailedCreate", Message: `pods "x" is forbidden: exceeded quota: intrusa`, InvolvedUID: "foreign-job", Last: at(6, 0)})
 	}},
 	{"snapshot anterior conflitante", func(rng *rand.Rand, in *Input) {
 		prev := *in.Controller
@@ -89,6 +93,9 @@ var noises = []noise{
 		}
 	}},
 	{"condicoes de pod nao lidas", func(rng *rand.Rand, in *Input) {
+		if len(in.Pods) < 2 {
+			return
+		}
 		p := &in.Pods[1+rng.IntN(len(in.Pods)-1)]
 		if rng.IntN(2) == 0 {
 			p.Ready = ""
@@ -182,6 +189,19 @@ func TestNoNoiseMakesAnythingFalselyReady(t *testing.T) {
 	for range 3000 {
 		in, applied := noisy(rng, healthy())
 		checkInvariants(t, analyze(t, in), applied)
+	}
+}
+
+func TestCronJobIgnoresNoiseFromForeignJobs(t *testing.T) {
+	rng := rand.New(rand.NewPCG(5, 8))
+	for range 500 {
+		base := healthy()
+		cronTarget(&base)
+		base.Network = &netpath.Report{}
+		base.Controller.Desired, base.Controller.Active = N(1), N(0)
+		in, applied := noisy(rng, base)
+		r := analyze(t, in)
+		checkInvariants(t, r, applied)
 	}
 }
 

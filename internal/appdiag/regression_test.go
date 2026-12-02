@@ -294,3 +294,13 @@ func TestControllerEvidenceKindIsSanitized(t *testing.T) {
 		t.Fatalf("%q", e.Kind)
 	}
 }
+
+func TestForeignJobEventsStayOutOfTheCronJob(t *testing.T) {
+	in := healthy()
+	cronTarget(&in)
+	in.Jobs = []Controller{{Kind: KindJob, Namespace: "other", Name: "intruso", UID: "foreign-job", OwnerUID: in.Target.UID}}
+	in.Events = []Event{{UID: "ev", Type: typeWarning, Reason: "FailedCreate", Message: `pods "x" is forbidden: exceeded quota: intrusa`, InvolvedUID: "foreign-job", Last: at(6, 0)}}
+	if l := link(t, analyze(t, in), LinkAdmission); l.State == StateBroken || len(l.Evidence) != 0 {
+		t.Fatalf("evento de Job de outro namespace: %+v", l)
+	}
+}
