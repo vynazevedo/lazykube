@@ -16,10 +16,11 @@ const (
 )
 
 type fakeStream struct {
-	life    context.Context
-	end     chan ActiveEnd
-	ignore  bool
-	waiting chan struct{}
+	life     context.Context
+	end      chan ActiveEnd
+	ignore   bool
+	onCancel *ActiveEnd
+	waiting  chan struct{}
 }
 
 func (s *fakeStream) Wait() ActiveEnd {
@@ -31,6 +32,9 @@ func (s *fakeStream) Wait() ActiveEnd {
 	case end := <-s.end:
 		return end
 	case <-s.life.Done():
+		if s.onCancel != nil {
+			return *s.onCancel
+		}
 		return ActiveEnd{Err: s.life.Err()}
 	}
 }
@@ -51,6 +55,11 @@ type activeFake struct {
 	streams   []*fakeStream
 	unsupport bool
 	realSends int
+	onCancel  *ActiveEnd
+	sendHook  func()
+	inflight  int
+	overlap   bool
+	slowAudit time.Duration
 }
 
 func (f *activeFake) Allowed(_ context.Context, a Access) (bool, error) {
@@ -68,23 +77,48 @@ func (f *activeFake) Validate(context.Context, Request) error {
 	defer f.mu.Unlock()
 	return f.invalid
 }
-func (f *activeFake) Send(_ context.Context, _ Request, dry bool) error {
+func (f *activeFake) Send(_ context.Context, r Request, dry bool) error {
 	if dry {
 		return nil
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.realSends++
-	return errors.New("short path used")
+	hook := f.sendHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	if Active(r.Action) {
+		return errors.New("short path used")
+	}
+	return nil
 }
 func (f *activeFake) Check(bool) error {
 	f.mu.Lock()
+	f.inflight++
+	if f.inflight > 1 {
+		f.overlap = true
+	}
+	slow := f.slowAudit
+	f.mu.Unlock()
+	time.Sleep(slow)
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inflight--
 	return f.checkErr
 }
 func (f *activeFake) Record(e AuditEvent) error {
 	f.mu.Lock()
+	f.inflight++
+	if f.inflight > 1 {
+		f.overlap = true
+	}
+	slow := f.slowAudit
+	f.mu.Unlock()
+	time.Sleep(slow)
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.inflight--
 	if e.Phase == f.failPhase {
 		return AuditFailed
 	}
@@ -104,8 +138,8 @@ func (f *activeFake) Open(life, start context.Context, r Request) (ActiveStream,
 	if err != nil {
 		return nil, err
 	}
-	s := &fakeStream{life: life, end: make(chan ActiveEnd, 1), ignore: ignore, waiting: make(chan struct{})}
 	f.mu.Lock()
+	s := &fakeStream{life: life, end: make(chan ActiveEnd, 1), ignore: ignore, onCancel: f.onCancel, waiting: make(chan struct{})}
 	f.streams = append(f.streams, s)
 	f.mu.Unlock()
 	return s, nil
@@ -214,15 +248,21 @@ func TestActiveLifecycleIsAudited(t *testing.T) {
 	}{
 		{"exit zero", execRequest(), ActiveEnd{ExitKnown: true}, "finished", Succeeded, true},
 		{"exit non zero", execRequest(), ActiveEnd{ExitCode: 3, ExitKnown: true}, "finished", RemoteFailed, true},
+		{"exec clean end without exit", execRequest(), ActiveEnd{}, "unknown", Unknown, false},
+		{"exec closed is not an exit", execRequest(), ActiveEnd{Closed: true}, "unknown", Unknown, false},
+		{"exec code without evidence", execRequest(), ActiveEnd{ExitCode: 7}, "unknown", Unknown, false},
+		{"exit with error", execRequest(), ActiveEnd{ExitKnown: true, Err: errors.New("late")}, "unknown", Unknown, false},
 		{"stream lost", execRequest(), ActiveEnd{Err: errors.New("websocket closed: " + stdinSentinel)}, "unknown", Unknown, false},
-		{"forward closed", forwardRequest(), ActiveEnd{}, "finished", Succeeded, false},
-		{"forward lost", forwardRequest(), ActiveEnd{Err: errors.New("reset")}, "unknown", Unknown, false},
+		{"forward closed", forwardRequest(), ActiveEnd{Closed: true}, "finished", Succeeded, false},
+		{"forward clean end without close", forwardRequest(), ActiveEnd{}, "unknown", Unknown, false},
+		{"forward exit is not a close", forwardRequest(), ActiveEnd{ExitKnown: true}, "unknown", Unknown, false},
+		{"forward lost", forwardRequest(), ActiveEnd{Closed: true, Err: errors.New("reset")}, "unknown", Unknown, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, f, _ := activeExecutor(t)
 			p := prepareActive(t, e, tc.r)
 			h, started, err := e.StartActive(context.Background(), p.ID, approved)
-			if err != nil || h == nil || !started.Started || h.ID() != p.ID || h.Action() != tc.r.Action {
+			if err != nil || h == nil || !started.Started || !started.Recorded || h.ID() != p.ID || h.Action() != tc.r.Action {
 				t.Fatal(started, err)
 			}
 			if got := f.phases(p.ID); strings.Join(got, ",") != "preview:,intent:,started:" {
@@ -233,7 +273,7 @@ func TestActiveLifecycleIsAudited(t *testing.T) {
 			}
 			f.stream(0).end <- tc.end
 			r := waitDone(t, h)
-			if r.Outcome != tc.want || r.ExitKnown != tc.exit || tc.exit && r.ExitCode != tc.end.ExitCode || !r.Started {
+			if r.Outcome != tc.want || r.ExitKnown != tc.exit || r.ExitCode != map[bool]int{true: tc.end.ExitCode}[tc.exit] || !r.Started || !r.Recorded {
 				t.Fatalf("%+v", r)
 			}
 			if got := f.phases(p.ID); got[len(got)-1] != tc.phase+":"+string(tc.want) || len(got) != 4 {
@@ -590,7 +630,7 @@ func TestStartedAuditFailureStopsTheStream(t *testing.T) {
 	if h == nil || !errors.Is(err, AuditFailed) || r.Outcome != Unknown || !r.Started || !e.AuditBlocked() {
 		t.Fatal(h, r, err)
 	}
-	if got := waitDone(t, h); got.Outcome != Unknown {
+	if got := waitDone(t, h); got.Outcome != Unknown || got.Recorded {
 		t.Fatal(got)
 	}
 	if d := e.Dispatch(p.ID); !d.Sent || d.Recorded {
@@ -610,5 +650,60 @@ func TestSessionClosedBeforeStart(t *testing.T) {
 	}
 	if got := f.phases(p.ID); len(got) != 2 || got[1] != "canceled:canceled" {
 		t.Fatal(got)
+	}
+}
+
+func TestCancelWithoutEvidenceIsUnknown(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		r        Request
+		onCancel ActiveEnd
+		close    bool
+		want     Reason
+	}{
+		{"exec cancel clean", execRequest(), ActiveEnd{}, false, Unknown},
+		{"exec close clean", execRequest(), ActiveEnd{}, true, Unknown},
+		{"forward cancel clean", forwardRequest(), ActiveEnd{}, false, Unknown},
+		{"forward close clean", forwardRequest(), ActiveEnd{}, true, Unknown},
+		{"exec cancel with remote exit", execRequest(), ActiveEnd{ExitKnown: true}, false, Succeeded},
+		{"forward cancel with listener closed", forwardRequest(), ActiveEnd{Closed: true}, false, Succeeded},
+		{"forward close with listener closed", forwardRequest(), ActiveEnd{Closed: true}, true, Succeeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, _ := activeExecutor(t)
+			f.onCancel = &tc.onCancel
+			h, _, err := e.StartActive(context.Background(), prepareActive(t, e, tc.r).ID, approved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.close {
+				e.Close()
+			} else {
+				h.Cancel()
+			}
+			if r := waitDone(t, h); r.Outcome != tc.want || !r.Recorded {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestConfirmedEndRacingCancel(t *testing.T) {
+	for range 50 {
+		e, f, _ := activeExecutor(t)
+		h, _, err := e.StartActive(context.Background(), prepareActive(t, e, execRequest()).ID, approved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go h.Cancel()
+		f.stream(0).end <- ActiveEnd{ExitKnown: true, ExitCode: 2}
+		r := waitDone(t, h)
+		if r.Outcome != RemoteFailed && r.Outcome != Unknown || r.Outcome == Unknown && r.ExitKnown {
+			t.Fatal(r)
+		}
+		if got := f.phases(h.ID()); len(got) != 4 {
+			t.Fatal(got)
+		}
+		e.Close()
 	}
 }
