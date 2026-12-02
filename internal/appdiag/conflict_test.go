@@ -177,6 +177,24 @@ var copyCases = []copyCase{
 	}},
 }
 
+var conflictTexts = map[string]string{
+	"hpa": "HPA: cópias conflitantes de HorizontalPodAutoscaler api; 1 objetos indeterminados.",
+	"pdb": "PDB: cópias conflitantes de PodDisruptionBudget api; 1 objetos indeterminados.",
+}
+
+func TestTiedCopiesOfOneJobAreOneJob(t *testing.T) {
+	in := healthy()
+	cronTarget(&in)
+	j := Controller{Kind: KindJob, Namespace: "apps", Name: "rel-1", UID: "j-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", Message: "a", At: at(9, 0)}}}
+	other := j
+	other.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", Message: "b", At: at(9, 0)}}
+	in.Jobs = []Controller{j, other}
+	l := link(t, analyze(t, in), LinkRollout)
+	if l.State != StateBroken || l.Text != "Job falhou: BackoffLimitExceeded observado." || !hasEvidence(l, "cópia 2 de 2") {
+		t.Fatalf("%+v", l)
+	}
+}
+
 func TestIdenticalCopiesCountOnce(t *testing.T) {
 	for _, c := range copyCases {
 		t.Run(c.name, func(t *testing.T) {
@@ -230,6 +248,9 @@ func TestConflictingCopiesAreUnknownWithBothVersions(t *testing.T) {
 			}
 			if !found["cópia 1 de 2"] || !found["cópia 2 de 2"] {
 				t.Fatalf("as duas versões devem ficar na evidência: %+v", l.Evidence)
+			}
+			if want, ok := conflictTexts[c.name]; ok && l.Text != want {
+				t.Fatalf("texto %q, quero %q", l.Text, want)
 			}
 			rev := c.base()
 			c.add(&rev, true)
