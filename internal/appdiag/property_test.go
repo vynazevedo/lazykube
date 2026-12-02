@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -169,6 +170,17 @@ func checkInvariants(t *testing.T, r Report, applied []string) {
 		if ready && l.State != StateNotApplicable && (l.State != StateReady && l.State != StateAttention || l.Coverage != CoverageComplete) {
 			t.Fatalf("%v: pronto com %s %s/%s", applied, l.ID, l.State, l.Coverage)
 		}
+		if l.Affected.Known && l.Observed.Known && l.Affected.Value > l.Observed.Value {
+			t.Fatalf("%v: %s com %d afetados acima de %d observados", applied, l.ID, l.Affected.Value, l.Observed.Value)
+		}
+		for _, c := range []Count{l.Affected, l.Observed, l.Expected} {
+			if c.Known && c.Value < 0 {
+				t.Fatalf("%v: %s com contador negativo %+v", applied, l.ID, l)
+			}
+		}
+		if l.State == StateReady && negative.MatchString(l.Text) {
+			t.Fatalf("%v: %s pronto com número negativo: %q", applied, l.ID, l.Text)
+		}
 		for _, e := range l.Evidence {
 			if e.Namespace == "other" || strings.HasPrefix(e.UID, "foreign") || strings.Contains(e.Text, "intrusa") || strings.Contains(e.Source, "foreign") {
 				t.Fatalf("%v: evidência de outro namespace em %s: %+v", applied, l.ID, e)
@@ -233,7 +245,54 @@ func TestConfirmedProblemsSurviveAnyNoise(t *testing.T) {
 
 var containerReasons = []string{"", "CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", "ContainerCreating"}
 
+var negative = regexp.MustCompile(`(^|[ (/])-[0-9]`)
+
 var mixedNoises = []noise{
+	{"pod duplicado", func(rng *rand.Rand, in *Input) {
+		if len(in.Pods) == 0 {
+			return
+		}
+		p := in.Pods[rng.IntN(len(in.Pods))]
+		p.ResourceVersion = fmt.Sprintf("dup-%d", rng.IntN(9))
+		p.Ready = []string{condTrue, condFalse, ""}[rng.IntN(3)]
+		in.Pods = append(in.Pods, p)
+	}},
+	{"probes em varios containers", func(rng *rand.Rand, in *Input) {
+		if len(in.Pods) == 0 {
+			return
+		}
+		i := rng.IntN(len(in.Pods))
+		p := &in.Pods[i]
+		p.Containers = append([]Container(nil), p.Containers...)
+		kinds := []string{"Readiness", "Liveness", "Startup", ""}
+		for k := range 1 + rng.IntN(3) {
+			name := fmt.Sprintf("p%d", k)
+			p.Containers = append(p.Containers, Container{Name: name, Readiness: true, Liveness: true, Startup: true, RestartsAtStart: N(0)})
+			e := warning(fmt.Sprintf("ev-probe-%d-%d", i, k), p.UID, "Unhealthy", kinds[rng.IntN(len(kinds))]+" probe failed: x", at(9, rng.IntN(3)))
+			e.FieldPath = "spec.containers{" + name + "}"
+			in.Events = append(in.Events, e)
+		}
+	}},
+	{"contadores negativos", func(rng *rand.Rand, in *Input) {
+		neg := N(-1 - int64(rng.IntN(5)))
+		if in.Controller != nil {
+			c := *in.Controller
+			fields := []*Count{&c.Desired, &c.Updated, &c.Ready, &c.Available, &c.Active, &c.Partition}
+			*fields[rng.IntN(len(fields))] = neg
+			if rng.IntN(4) == 0 {
+				c.Generation, c.ObservedGeneration = -1, -1
+			}
+			in.Controller = &c
+		}
+		in.HPAs = append(in.HPAs, HPA{Name: "neg", UID: "hpa-neg", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: neg, Current: neg, Desired: neg})
+		in.PDBs = append(in.PDBs, PDB{Name: "neg", UID: "pdb-neg", Selector: &Selector{}, DisruptionsAllowed: neg})
+		for i := range in.Pods {
+			in.Pods[i].Containers = append([]Container(nil), in.Pods[i].Containers...)
+			for k := range in.Pods[i].Containers {
+				in.Pods[i].Containers[k].Restarts = neg.Value
+			}
+		}
+	}},
 	{"containers multiplos", func(rng *rand.Rand, in *Input) {
 		if len(in.Pods) == 0 {
 			return
