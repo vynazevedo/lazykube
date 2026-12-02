@@ -59,7 +59,7 @@ func FormatCPU(nanocores int64) string {
 	case nanocores == 0:
 		return "0m"
 	}
-	milli := (nanocores + nanoPerMilli/2) / nanoPerMilli
+	milli := roundedDiv(nanocores, nanoPerMilli)
 	if milli == 0 {
 		return "<1m"
 	}
@@ -80,7 +80,7 @@ func FormatMemory(bytes int64) string {
 	case bytes == 0:
 		return "0Mi"
 	}
-	mi := (bytes + bytesPerMi/2) / bytesPerMi
+	mi := roundedDiv(bytes, bytesPerMi)
 	if mi == 0 {
 		return "<1Mi"
 	}
@@ -95,6 +95,14 @@ func FormatAmount(res CapacityResource, v int64) string {
 		return FormatCPU(v)
 	}
 	return FormatMemory(v)
+}
+
+func roundedDiv(value, unit int64) int64 {
+	q := value / unit
+	if value%unit >= unit-unit/2 {
+		q++
+	}
+	return q
 }
 
 func trimDecimal(v float64, places int) string {

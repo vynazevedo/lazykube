@@ -1,6 +1,7 @@
 package data
 
 import (
+	"math"
 	"testing"
 	"time"
 )
@@ -22,6 +23,8 @@ func TestCapacityUnits(t *testing.T) {
 		{1_500_000_000, "1.5 cores"},
 		{4_000_000_000, "4 cores"},
 		{12_345_678_901, "12.35 cores"},
+		{math.MaxInt64, "9223372036.85 cores"},
+		{math.MaxInt64 - nanoPerMilli/2, "9223372036.85 cores"},
 		{-1, "?"},
 	} {
 		if got := FormatCPU(tc.nano); got != tc.want {
@@ -44,6 +47,8 @@ func TestCapacityUnits(t *testing.T) {
 		{bytesPerGi + bytesPerGi/2, "1.5Gi"},
 		{16 * bytesPerGi, "16Gi"},
 		{1024 * bytesPerGi, "1024Gi"},
+		{math.MaxInt64, "8589934592Gi"},
+		{math.MaxInt64 - bytesPerMi, "8589934592Gi"},
 		{-5, "?"},
 	} {
 		if got := FormatMemory(tc.bytes); got != tc.want {
@@ -97,5 +102,18 @@ func TestCapacityScope(t *testing.T) {
 	}
 	if v, ok := addChecked(2, 3); !ok || v != 5 {
 		t.Fatal("plain sum")
+	}
+}
+
+func TestCapacityRoundingNeverOverflows(t *testing.T) {
+	for _, tc := range []struct{ value, unit, want int64 }{
+		{0, 1000, 0}, {499, 1000, 0}, {500, 1000, 1}, {1499, 1000, 1}, {1500, 1000, 2},
+		{math.MaxInt64, nanoPerMilli, math.MaxInt64/nanoPerMilli + 1},
+		{math.MaxInt64, bytesPerMi, math.MaxInt64/bytesPerMi + 1},
+		{7, 3, 2}, {5, 3, 2}, {4, 3, 1},
+	} {
+		if got := roundedDiv(tc.value, tc.unit); got != tc.want {
+			t.Errorf("roundedDiv(%d, %d) = %d, want %d", tc.value, tc.unit, got, tc.want)
+		}
 	}
 }
