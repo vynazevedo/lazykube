@@ -120,6 +120,26 @@ func TestPodLimitsNeedEveryContainer(t *testing.T) {
 			PodCapacity{SpecKnown: true, PodLimits: cpu(2000), Containers: []ContainerResources{app("a", cpu(100), Resources{})}},
 			Reserved{Value: 2000 * m, Known: true, Declared: true, Complete: true},
 		},
+		"an explicit zero limit is no limit": {
+			PodCapacity{SpecKnown: true, Containers: []ContainerResources{app("a", cpu(100), cpu(500)), app("b", cpu(100), cpu(0))}},
+			Reserved{Value: 500 * m, Known: true, Declared: true, Missing: 1},
+		},
+		"only zero limits are no limits": {
+			PodCapacity{SpecKnown: true, Overhead: cpu(10), Containers: []ContainerResources{app("a", cpu(100), cpu(0))}},
+			Reserved{Value: 0, Known: true, Missing: 1},
+		},
+		"a zero init limit is no limit": {
+			PodCapacity{SpecKnown: true, Containers: []ContainerResources{initC("i", cpu(100), cpu(0)), app("a", cpu(100), cpu(500))}},
+			Reserved{Value: 500 * m, Known: true, Declared: true, Missing: 1},
+		},
+		"a zero pod-level limit is no ceiling": {
+			PodCapacity{SpecKnown: true, PodLimits: cpu(0), Overhead: cpu(10), Containers: []ContainerResources{app("a", cpu(100), cpu(500))}},
+			Reserved{Value: 0, Known: true, Missing: 1},
+		},
+		"a zero request leaves the limit alone": {
+			PodCapacity{SpecKnown: true, Containers: []ContainerResources{app("a", cpu(0), cpu(500))}},
+			Reserved{Value: 500 * m, Known: true, Declared: true, Complete: true},
+		},
 		"no limits at all": {
 			PodCapacity{SpecKnown: true, Containers: []ContainerResources{app("a", cpu(100), Resources{})}},
 			Reserved{Value: 0, Known: true, Missing: 1},
@@ -128,6 +148,10 @@ func TestPodLimitsNeedEveryContainer(t *testing.T) {
 		if got := tc.pod.Reservation().Limit[CapacityCPU]; got != tc.want {
 			t.Errorf("%s: %+v, want %+v", name, got, tc.want)
 		}
+	}
+	z := PodCapacity{SpecKnown: true, Containers: []ContainerResources{app("a", mem(256), mem(512)), app("b", mem(0), mem(0))}}.Reservation()
+	if z.Limit[CapacityMemory].Complete || z.Limit[CapacityMemory].Value != 512*bytesPerMi || !z.Request[CapacityMemory].Declared {
+		t.Fatalf("a zero memory limit is no limit, a zero request is a request: %+v", z)
 	}
 	p := PodCapacity{SpecKnown: true, Containers: []ContainerResources{
 		sidecar("s", mem(64), mem(128)), initC("i", mem(512), mem(512)), app("a", mem(256), mem(512)),

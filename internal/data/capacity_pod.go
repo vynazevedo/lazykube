@@ -58,6 +58,9 @@ func (p PodCapacity) effective(res CapacityResource, field func(ContainerResourc
 			return rejected
 		}
 		r.Value, r.Known, r.Declared, r.Complete = v, true, true, !p.ResizePending
+		if limit && podLevel.Value == 0 {
+			r.Declared, r.Missing, r.Complete = false, 1, false
+		}
 		return r
 	}
 	var regular, sidecars, inits int64
@@ -69,7 +72,7 @@ func (p PodCapacity) effective(res CapacityResource, field func(ContainerResourc
 		if a.Known && a.Value < 0 {
 			return rejected
 		}
-		if a.Known {
+		if a.Known && (!limit || a.Value > 0) {
 			r.Declared = true
 		} else {
 			r.Missing++
