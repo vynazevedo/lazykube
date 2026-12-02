@@ -136,10 +136,64 @@ jobs:
           ENVTEST_VERSION: ${{ matrix.kubernetes }}
         run: bash scripts/test-integration.sh "$ENVTEST_VERSION"
 
+  release-rehearsal:
+    name: Release (ensaio sem publicar)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: 1.26.x
+          check-latest: true
+          cache: true
+      - uses: anchore/sbom-action/download-syft@f8bdd1d8ac5e901a77a92f111440fdb1b593736b
+        with:
+          syft-version: v1.55.0
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: v3.1.4
+      - name: Conferir syft e cosign da release
+        run: |
+          set -euo pipefail
+          syft_version="$(syft version)"
+          cosign_version="$(cosign version 2>&1)"
+          sign_help="$(cosign sign-blob --help 2>&1)"
+          verify_help="$(cosign verify-blob --help 2>&1)"
+          grep -Eq '^Version:[[:space:]]+1\.55\.0$' <<<"$syft_version"
+          grep -Eq '^GitVersion:[[:space:]]+v3\.1\.4$' <<<"$cosign_version"
+          for flag in --bundle --yes; do
+            grep -q -- "$flag" <<<"$sign_help"
+          done
+          for flag in --bundle --certificate-identity --certificate-oidc-issuer; do
+            grep -q -- "$flag" <<<"$verify_help"
+          done
+      - uses: goreleaser/goreleaser-action@9c156ee8a17a598857849441385a2041ef570552
+        with:
+          distribution: goreleaser
+          version: v2.18.3
+          args: release --snapshot --clean
+      - name: Conferir pacotes, checksums e SBOM
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(lazykube_*.tar.gz lazykube_*.zip)
+          test "${#archives[@]}" -eq 6
+          for archive in "${archives[@]}"; do
+            test -s "$archive.sbom.json"
+            grep -q "  $archive\$" checksums.txt
+          done
+          sha256sum --quiet --strict -c checksums.txt
+          test ! -e checksums.txt.sigstore.json
+
   gate:
     name: CI gate
     if: ${{ always() }}
-    needs: [test, windows, lint, vulnerabilities, installer, integration]
+    needs: [test, windows, lint, vulnerabilities, installer, integration, release-rehearsal]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks
