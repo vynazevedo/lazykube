@@ -354,3 +354,36 @@ func TestEveryContainerTerminationAndProbeStays(t *testing.T) {
 		t.Fatalf("readiness de um dos containers sumiu: %+v", probe.Evidence)
 	}
 }
+
+func TestLynxR2JobWithoutExecution(t *testing.T) {
+	cases := []struct {
+		name    string
+		active  Count
+		state   State
+		text    string
+		counted bool
+	}{
+		{"zero ativos com contadores zerados", N(0), StateUnknown, "Job sem condição final e sem execução ativa observada.", true},
+		{"ativos desconhecidos", Count{}, StateUnknown, "Job sem condição final e sem execução ativa observada.", false},
+		{"um ativo com demais desconhecidos", N(1), StateReady, "Job em execução: 1 ativos, sem condição final.", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := healthy()
+			in.Target = Target{Kind: KindJob, Namespace: "apps", Name: "job", UID: "job-uid"}
+			in.Controller = &Controller{Kind: KindJob, Namespace: "apps", Name: "job", UID: "job-uid", Generation: 1, ObservedGeneration: 1, Active: tc.active}
+			if tc.counted {
+				in.Controller.Succeeded, in.Controller.Failed = N(0), N(0)
+			}
+			in.Pods, in.Network = nil, nil
+			r := analyze(t, in)
+			l := link(t, r, LinkRollout)
+			if l.State != tc.state || l.Text != tc.text || strings.Contains(l.Text, "?") {
+				t.Fatalf("%s %q", l.State, l.Text)
+			}
+			if tc.state != StateReady && strings.HasPrefix(r.Verdict, "Pronto") {
+				t.Fatalf("veredito %q", r.Verdict)
+			}
+		})
+	}
+}

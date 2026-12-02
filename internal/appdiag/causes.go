@@ -679,11 +679,11 @@ func job(c *Controller, l *Link) {
 		l.set(StateReady, "job-concluido", "Job concluído segundo o controlador.")
 		return
 	}
-	if !c.Active.Known {
-		l.set(StateUnknown, "job-execucao", "Job sem condição final e sem contador de ativos lido.")
+	if !c.Active.Known || c.Active.Value == 0 {
+		l.set(StateUnknown, "job-execucao", "Job sem condição final e sem execução ativa observada.")
 		return
 	}
-	l.set(StateReady, "job-execucao", fmt.Sprintf("Job em execução: %s ativos, %s concluídos, %s falhas.", c.Active, c.Succeeded, c.Failed))
+	l.set(StateReady, "job-execucao", fmt.Sprintf("Job em execução: %d ativos, sem condição final.", c.Active.Value))
 }
 
 func lastJob(f facts) *Controller {
