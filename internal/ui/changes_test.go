@@ -1,0 +1,64 @@
+package ui
+
+import (
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vynazevedo/lazykube/internal/draw"
+	"github.com/vynazevedo/lazykube/internal/timemachine"
+)
+
+func demoChanges(t *testing.T) ChangesView {
+	t.Helper()
+	j, err := timemachine.NewDemo()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ChangesView{Changes: j.Changes(40), Usage: j.Usage()}
+}
+
+func TestRecentChangesGoldens(t *testing.T) {
+	v := demoChanges(t)
+	for _, size := range []struct{ w, h int }{{80, 24}, {130, 40}, {160, 48}} {
+		c := canvas(size.w, size.h, func(r draw.Region) { RecentChanges(r, fixedCtx(), v) })
+		check(t, "changes_"+strconv.Itoa(size.w)+"x"+strconv.Itoa(size.h), c)
+	}
+}
+
+func TestRecentChangesFirstValueIsVisible(t *testing.T) {
+	v := demoChanges(t)
+	c := canvas(80, 24, func(r draw.Region) { RecentChanges(r, fixedCtx(), v) })
+	plain := c.Plain()
+	for _, want := range []string{"Dados sinteticos do demo", "Somente memoria", "replicas 3 -> 5", "imagem mudou (valor", "omitido)", "Lacuna", "valor desconhecido", "Secret recusado: 1"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("missing %q in\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "demo-only") || strings.Contains(plain, "db-credentials") {
+		t.Fatal("demo Secret visible")
+	}
+}
+
+func TestRecentChangesStates(t *testing.T) {
+	empty := canvas(80, 12, func(r draw.Region) {
+		RecentChanges(r, fixedCtx(), ChangesView{Usage: timemachine.Usage{Budget: 64 << 20}})
+	})
+	if p := empty.Plain(); !strings.Contains(p, "Nenhuma mudanca observada ainda.") || strings.Contains(p, "sinteticos") {
+		t.Fatal(p)
+	}
+	at := time.Date(2026, 1, 1, 9, 5, 0, 0, time.UTC)
+	hostile := ChangesView{
+		Changes: []timemachine.Change{{At: at, Kind: timemachine.KindPod, Op: timemachine.OpUpsert, First: true, Label: "ns/a\x1b[31mred\u202e"}},
+		Usage:   timemachine.Usage{Budget: 1 << 20, Used: 1 << 20, Paused: true, PausedAt: at, Dropped: 7},
+	}
+	c := canvas(80, 12, func(r draw.Region) { RecentChanges(r, fixedCtx(), hostile) })
+	p := c.Plain()
+	if strings.ContainsAny(p, "\x1b\u202e") || !strings.Contains(p, "Gravacao pausada") || !strings.Contains(p, "7 descartados") || !strings.Contains(p, "1.0 MiB de 1.0 MiB") {
+		t.Fatal(p)
+	}
+	for _, size := range []struct{ w, h int }{{1, 1}, {9, 3}, {12, 4}, {40, 6}} {
+		_ = canvas(size.w, size.h, func(r draw.Region) { RecentChanges(r, fixedCtx(), demoChanges(t)) })
+	}
+}
