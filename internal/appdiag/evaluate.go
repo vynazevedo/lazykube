@@ -207,13 +207,16 @@ func conclude(r *Report) {
 	first := firstOf(r.Path)
 	if first < 0 {
 		for _, l := range r.Conditions {
-			if l.State == StateUnknown {
+			if l.State == StateUnknown || l.State != StateNotApplicable && l.Coverage != CoverageComplete {
 				r.Gaps = append(r.Gaps, l.ID)
 			}
 		}
 		if len(r.Gaps) > 0 {
 			c, _ := r.Link(r.Gaps[0])
 			r.Verdict = unknownVerdict(c)
+			if c.State != StateUnknown {
+				r.Verdict = "Indeterminado: fonte " + c.ID.Label() + " com cobertura " + c.Coverage.String() + "."
+			}
 			return
 		}
 		r.Verdict = "Pronto nos objetos observados; tráfego não testado."
