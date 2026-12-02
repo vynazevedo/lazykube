@@ -469,3 +469,45 @@ func TestCapacityConflictingDuplicatesNeverDependOnOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestCapacitySweepNeverCompletesWithMissingData(t *testing.T) {
+	s := specFixture()
+	pending := s.Pods[1]
+	pending.NodeName = ""
+	pending.Phase = PodPhasePending
+	s.Pods = append(s.Pods, pending)
+	v := AggregateCapacity(s, nil, capacityNow)
+	if u := v.UnscheduledRequests[CapacityCPU]; u.State != ReadingUnknown || u.Total != 1 {
+		t.Fatalf("a conflict between a pending and a scheduled copy reaches the unscheduled demand: %+v", u)
+	}
+	if v.Nodes[0].Totals[CapacityCPU].Requests.State != ReadingPartial {
+		t.Fatal("and the node of the scheduled copy")
+	}
+	if f := AggregateCapacity(s, []string{"kube-system"}, capacityNow); f.Cluster[CapacityCPU].Requests.State != ReadingMeasured || f.Cluster[CapacityCPU].Requests.Value != cores(5) {
+		t.Fatalf("a conflict outside the filter leaves the filtered totals alone: %+v", f.Cluster[CapacityCPU].Requests)
+	}
+	s = specFixture()
+	gone := s.Pods[1]
+	gone.Phase = PodPhaseSucceeded
+	s.Pods[1].Phase = PodPhaseFailed
+	s.Pods = append(s.Pods, gone)
+	if r := AggregateCapacity(s, nil, capacityNow).Cluster[CapacityCPU].Requests; r.State != ReadingMeasured || r.Value != cores(5) {
+		t.Fatalf("conflicting copies that are all terminal reserve nothing: %+v", r)
+	}
+	for ready, want := range map[NodeCondition]ReadingState{NodeConditionUnknown: ReadingPartial, NodeConditionFalse: ReadingMeasured} {
+		s = specFixture()
+		s.Nodes[0].Unschedulable = false
+		s.Nodes[0].Ready = ready
+		if m := AggregateCapacity(s, nil, capacityNow).AdditionalAllocatable[CapacityCPU]; m.State != want {
+			t.Errorf("Ready %q: additional allocatable %+v", ready, m)
+		}
+	}
+	s = specFixture()
+	s.Nodes[1].DiskPressure = NodeConditionFalse
+	s.Nodes[1].PIDPressure = NodeConditionUnknown
+	s.Nodes[1].PodsCapacity = AmountOf(-1)
+	n := AggregateCapacity(s, nil, capacityNow).Nodes[0]
+	if !slices.Equal(n.Pressure, []string{"Memory"}) || !slices.Equal(n.PressureUnknown, []string{"PID"}) || n.PodsCapacity.Known {
+		t.Fatalf("unknown pressure is not False and a negative capacity is unknown: %+v", n)
+	}
+}

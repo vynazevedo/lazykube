@@ -60,16 +60,17 @@ type ResourceTotals struct {
 }
 
 type NodeView struct {
-	UID            string
-	Name           string
-	Ready          NodeCondition
-	Pressure       []string
-	Cordoned       bool
-	Taints         []NodeTaint
-	Pods           int
-	PodsCapacity   Amount
-	Totals         [2]ResourceTotals
-	FreshnessKnown bool
+	UID             string
+	Name            string
+	Ready           NodeCondition
+	Pressure        []string
+	PressureUnknown []string
+	Cordoned        bool
+	Taints          []NodeTaint
+	Pods            int
+	PodsCapacity    Amount
+	Totals          [2]ResourceTotals
+	FreshnessKnown  bool
 }
 
 type NamespaceView struct {
@@ -287,14 +288,15 @@ func reconcile[T any](items []T, uid func(T) string) (kept []T, conflicts [][]T,
 	return kept, append(conflicts, anonymous...), duplicates
 }
 
-func shared[T any](copies []T, key func(T) string) (string, bool) {
-	first := key(copies[0])
-	for _, c := range copies[1:] {
-		if key(c) != first {
-			return "", false
+func distinct[T any](items []T, key func(T) string) []string {
+	var out []string
+	for _, item := range items {
+		if k := key(item); !slices.Contains(out, k) {
+			out = append(out, k)
 		}
 	}
-	return first, true
+	slices.Sort(out)
+	return out
 }
 
 func (r *reserveSum) add(res CapacityResource, p PodReservation) {
@@ -412,10 +414,14 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	nsUsage := map[string]*[2]readingSum{}
 	nsPods, nsPending := map[string]int{}, map[string]int{}
 	for _, copies := range podConflicts {
+		live := slices.DeleteFunc(slices.Clone(copies), func(p PodCapacity) bool { return p.Terminal() || !inFilter(filter, p.Namespace) })
+		if len(live) == 0 {
+			continue
+		}
 		for _, res := range CapacityResources {
 			clusterReserve[res].unknown()
 		}
-		if ns, same := shared(copies, func(p PodCapacity) string { return p.Namespace }); same && inFilter(filter, ns) {
+		for _, ns := range distinct(live, func(p PodCapacity) string { return p.Namespace }) {
 			if nsReserve[ns] == nil {
 				nsReserve[ns], nsUsage[ns] = &[2]reserveSum{}, &[2]readingSum{}
 			}
@@ -424,9 +430,13 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 				nsUsage[ns][res].add(Reading{State: ReadingUnknown})
 			}
 		}
-		if node, same := shared(copies, func(p PodCapacity) string { return p.NodeName }); same {
-			if i, ok := byName[node]; ok {
-				for _, res := range CapacityResources {
+		for _, node := range distinct(live, func(p PodCapacity) string { return p.NodeName }) {
+			i, ok := byName[node]
+			for _, res := range CapacityResources {
+				switch {
+				case node == "":
+					unscheduled[res].unknown()
+				case ok:
 					nodeReserve[i][res].unknown()
 				}
 			}
@@ -487,12 +497,20 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	nodeRejected := map[string]bool{}
 	for i, n := range nodes {
 		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
+		if nv.PodsCapacity.Known && nv.PodsCapacity.Value < 0 {
+			nv.PodsCapacity = Amount{}
+		}
 		for name, c := range map[string]NodeCondition{"Memory": n.MemoryPressure, "Disk": n.DiskPressure, "PID": n.PIDPressure} {
-			if c == NodeConditionTrue {
+			switch c {
+			case NodeConditionTrue:
 				nv.Pressure = append(nv.Pressure, name)
+			case NodeConditionFalse:
+			default:
+				nv.PressureUnknown = append(nv.PressureUnknown, name)
 			}
 		}
 		slices.Sort(nv.Pressure)
+		slices.Sort(nv.PressureUnknown)
 		if ambiguous[n.Name] {
 			for _, res := range CapacityResources {
 				nodeReserve[i][res].unknown()
@@ -515,7 +533,11 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			t.finish(v.Global)
 			clusterUsage[res].add(t.Usage)
 			clusterAlloc[res].add(t.Allocatable)
-			if n.Ready == NodeConditionTrue && !n.Unschedulable {
+			switch {
+			case n.Unschedulable || n.Ready == NodeConditionFalse:
+			case n.Ready != NodeConditionTrue:
+				additional[res].add(Reading{State: ReadingUnknown})
+			default:
 				if t.Allocatable.State == ReadingMeasured && t.Requests.State == ReadingMeasured && v.Global {
 					additional[res].add(Reading{State: ReadingMeasured, Value: max(0, t.Allocatable.Value-t.Requests.Value), FreshnessKnown: true})
 				} else {
