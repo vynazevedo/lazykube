@@ -35,11 +35,12 @@ type ActiveResult struct {
 }
 
 type ActiveHandle struct {
-	id     string
-	action Action
-	cancel context.CancelFunc
-	done   chan struct{}
-	result ActiveResult
+	id       string
+	action   Action
+	cancel   context.CancelFunc
+	done     chan struct{}
+	result   ActiveResult
+	finished bool
 }
 
 func (h *ActiveHandle) ID() string            { return h.id }
@@ -159,10 +160,10 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		return refuse(d, safeReason(err, Stale))
 	}
 	var (
+		h                *ActiveHandle
 		stream           ActiveStream
 		expired          bool
 		openErr, started error
-		cancelLife       = context.CancelFunc(func() {})
 	)
 	err = e.dispatch(func() error {
 		if err := e.record(id, p.request, d, "intent", ""); err != nil {
@@ -171,8 +172,9 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		if expired = e.planExpired(start, p); expired {
 			return nil
 		}
-		var life context.Context
-		life, cancelLife = context.WithCancel(e.ctx)
+		life, cancelLife := context.WithCancel(e.ctx)
+		h = &ActiveHandle{id: id, action: p.request.Action, cancel: cancelLife, done: make(chan struct{})}
+		e.active.add(h)
 		e.dispatched(id, Dispatch{Sent: true})
 		stream, openErr = opener.Open(life, start, p.request)
 		if openErr == nil && stream != nil {
@@ -184,38 +186,41 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 	case err != nil:
 		return nil, result, err
 	case expired:
-		return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: Canceled}, Dispatch{})
+		return e.finishActive(nil, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: Canceled}, Dispatch{})
 	case openErr != nil:
-		cancelLife()
 		var unsent NotSent
 		switch {
 		case errors.As(openErr, &unsent):
-			return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(unsent.Reason, Unavailable)}, Dispatch{})
+			return e.finishActive(h, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(unsent.Reason, Unavailable)}, Dispatch{})
 		case errors.Is(openErr, Denied), errors.Is(openErr, Stale):
-			return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(openErr, Unknown)}, Dispatch{Sent: true})
+			return e.finishActive(h, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(openErr, Unknown)}, Dispatch{Sent: true})
 		}
-		return e.finishActive(id, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
+		return e.finishActive(h, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
 	case stream == nil:
-		cancelLife()
-		return e.finishActive(id, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
+		return e.finishActive(h, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
 	}
-	h := &ActiveHandle{id: id, action: p.request.Action, cancel: cancelLife, done: make(chan struct{})}
-	e.active.add(h)
+	closed := e.ctx.Err() != nil
 	if started != nil {
-		cancelLife()
+		h.cancel()
 	}
 	go e.watchActive(h, stream, p.request, d)
-	if started != nil {
+	switch {
+	case started != nil:
 		return h, ActiveResult{OperationID: id, Started: true, Outcome: Unknown}, started
+	case closed:
+		return h, ActiveResult{OperationID: id, Started: true, Outcome: Unknown, Recorded: true}, Canceled
 	}
 	return h, ActiveResult{OperationID: id, Started: true, Recorded: true}, nil
 }
 
-func (e *Executor) finishActive(id string, r Request, d Decision, phase string, result ActiveResult, state Dispatch) (*ActiveHandle, ActiveResult, error) {
-	auditErr := e.event(id, r, d, phase, result.Outcome)
+func (e *Executor) finishActive(h *ActiveHandle, r Request, d Decision, phase string, result ActiveResult, state Dispatch) (*ActiveHandle, ActiveResult, error) {
+	if h != nil {
+		h.cancel()
+	}
+	auditErr := e.event(result.OperationID, r, d, phase, result.Outcome)
 	result.Recorded = auditErr == nil
 	state.Outcome, state.Recorded = result.Outcome, result.Recorded
-	e.dispatched(id, state)
+	e.settle(result.OperationID, h, state, result)
 	if auditErr != nil {
 		return nil, result, auditErr
 	}
@@ -228,10 +233,24 @@ func (e *Executor) watchActive(h *ActiveHandle, stream ActiveStream, r Request, 
 	phase, result := activeEnd(h.id, h.action, end)
 	auditErr := e.event(h.id, r, d, phase, result.Outcome)
 	result.Recorded = auditErr == nil
-	e.dispatched(h.id, Dispatch{Sent: true, Outcome: result.Outcome, Recorded: result.Recorded})
-	h.result = result
-	e.active.remove(h.id)
-	close(h.done)
+	e.settle(h.id, h, Dispatch{Sent: true, Outcome: result.Outcome, Recorded: result.Recorded}, result)
+}
+
+func (e *Executor) settle(id string, h *ActiveHandle, state Dispatch, result ActiveResult) {
+	e.sendMu.Lock()
+	if state.Sent {
+		e.sends[id] = state
+	} else {
+		delete(e.sends, id)
+	}
+	if h != nil {
+		h.finished, h.result = true, result
+	}
+	e.sendMu.Unlock()
+	if h != nil {
+		e.active.remove(id)
+		close(h.done)
+	}
 }
 
 func activeEnd(id string, a Action, end ActiveEnd) (string, ActiveResult) {

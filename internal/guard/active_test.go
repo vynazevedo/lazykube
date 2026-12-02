@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -385,8 +386,13 @@ func TestHandshakeFailuresAreTyped(t *testing.T) {
 		e, f, _ := activeExecutor(t)
 		p := prepareActive(t, e, execRequest())
 		f.openErr = tc.err
+		var life context.Context
+		f.openHook = func(l, _ context.Context) error {
+			life = l
+			return nil
+		}
 		h, r, err := e.StartActive(context.Background(), p.ID, approved)
-		if h != nil || r.Outcome != tc.want || !errors.Is(err, tc.want) || r.Started || f.openCount() != 1 {
+		if h != nil || r.Outcome != tc.want || !errors.Is(err, tc.want) || r.Started || f.openCount() != 1 || life.Err() == nil || e.ActiveCount() != 0 {
 			t.Fatal(tc.err, r, err)
 		}
 		if got := f.phases(p.ID); got[len(got)-1] != tc.phase+":"+string(tc.want) {
@@ -928,5 +934,115 @@ func TestAuditCheckWaitsForAnOpenHandshake(t *testing.T) {
 	}
 	if got := f.phases(p.ID); strings.Join(got, ",") != "preview:,intent:,started:" {
 		t.Fatal(got)
+	}
+}
+
+func TestMarkingNeverOverwritesAFinalResult(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	h, err := startOne(t, e, forwardRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := e.active.all()
+	f.stream(0).end <- ActiveEnd{Closed: true}
+	waitDone(t, h)
+	e.markUnfinished(snapshot)
+	if got := e.Unfinished(); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if d := e.Dispatch(h.ID()); d != (Dispatch{Sent: true, Outcome: Succeeded, Recorded: true}) {
+		t.Fatal(d)
+	}
+}
+
+func TestMarkingRacingTheFinalResult(t *testing.T) {
+	for i := range 40 {
+		e, f, _ := activeExecutor(t)
+		h, err := startOne(t, e, forwardRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapshot := e.active.all()
+		e.sendMu.Lock()
+		f.stream(0).end <- ActiveEnd{Closed: true}
+		marked := make(chan struct{})
+		go func() {
+			defer close(marked)
+			e.markUnfinished(snapshot)
+		}()
+		time.Sleep(time.Duration(i%4) * time.Millisecond)
+		e.sendMu.Unlock()
+		<-marked
+		waitDone(t, h)
+		if d := e.Dispatch(h.ID()); d != (Dispatch{Sent: true, Outcome: Succeeded, Recorded: true}) {
+			t.Fatal(i, d, e.Unfinished())
+		}
+		e.Close()
+	}
+}
+
+func TestOpenBlockedPastClose(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		openErr  error
+		started  bool
+		want     Reason
+		wantErr  Reason
+		phase    string
+		final    Reason
+		dispatch Dispatch
+	}{
+		{"late success", nil, true, Unknown, Canceled, "unknown", Unknown, Dispatch{Sent: true, Outcome: Unknown, Recorded: true}},
+		{"late failure", errors.New("reset"), false, Unknown, Unknown, "unknown", Unknown, Dispatch{Sent: true, Outcome: Unknown, Recorded: true}},
+		{"late refusal", NotSent{Canceled}, false, Canceled, Canceled, "failed", Canceled, Dispatch{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, _ := activeExecutor(t)
+			p := prepareActive(t, e, execRequest())
+			entered, release := make(chan struct{}), make(chan struct{})
+			f.openHook = func(_, _ context.Context) error {
+				close(entered)
+				<-release
+				return tc.openErr
+			}
+			type outcome struct {
+				h   *ActiveHandle
+				r   ActiveResult
+				err error
+			}
+			done := make(chan outcome, 1)
+			go func() {
+				h, r, err := e.StartActive(context.Background(), p.ID, approved)
+				done <- outcome{h, r, err}
+			}()
+			<-entered
+			e.Close()
+			if got := e.Unfinished(); len(got) != 1 || got[0] != p.ID {
+				t.Fatal("a handshake in flight at Close is reported", got)
+			}
+			if d := e.Dispatch(p.ID); d != (Dispatch{Sent: true, Outcome: Unknown}) {
+				t.Fatal(d)
+			}
+			close(release)
+			o := <-done
+			if (o.h != nil) != tc.started || o.r.Outcome != tc.want || !errors.Is(o.err, tc.wantErr) {
+				t.Fatal(o.h != nil, o.r, o.err)
+			}
+			if o.h != nil {
+				if r := waitDone(t, o.h); r.Outcome != Unknown || !r.Recorded {
+					t.Fatal(r)
+				}
+			}
+			got := f.phases(p.ID)
+			if got[len(got)-1] != tc.phase+":"+string(tc.final) || tc.started != slices.Contains(got, "started:") {
+				t.Fatal(got)
+			}
+			if d := e.Dispatch(p.ID); d != tc.dispatch || e.ActiveCount() != 0 {
+				t.Fatal(d, e.ActiveCount())
+			}
+			if got := e.Unfinished(); len(got) != 1 {
+				t.Fatal(got)
+			}
+		})
 	}
 }

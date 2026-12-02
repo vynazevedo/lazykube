@@ -80,7 +80,7 @@ func (e *Executor) Close() {
 	timer := time.NewTimer(closeWait)
 	defer timer.Stop()
 	e.awaitIdle(idle, timer.C)
-	e.markUnfinished()
+	e.markUnfinished(e.active.all())
 }
 
 func (e *Executor) awaitIdle(idle <-chan struct{}, expired <-chan time.Time) {
@@ -98,19 +98,15 @@ func (e *Executor) awaitIdle(idle <-chan struct{}, expired <-chan time.Time) {
 	}
 }
 
-func (e *Executor) markUnfinished() {
-	for _, h := range e.active.all() {
-		select {
-		case <-h.Done():
+func (e *Executor) markUnfinished(handles []*ActiveHandle) {
+	e.sendMu.Lock()
+	defer e.sendMu.Unlock()
+	for _, h := range handles {
+		if h.finished || slices.Contains(e.unfinished, h.id) {
 			continue
-		default:
 		}
-		e.sendMu.Lock()
-		if !slices.Contains(e.unfinished, h.id) {
-			e.unfinished = append(e.unfinished, h.id)
-			e.sends[h.id] = Dispatch{Sent: true, Outcome: Unknown}
-		}
-		e.sendMu.Unlock()
+		e.unfinished = append(e.unfinished, h.id)
+		e.sends[h.id] = Dispatch{Sent: true, Outcome: Unknown}
 	}
 }
 
