@@ -1,0 +1,903 @@
+package appdiag
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/vynazevedo/lazykube/internal/netpath"
+)
+
+const (
+	podPending  = "Pending"
+	podEvicted  = "Evicted"
+	condTrue    = "True"
+	condFalse   = "False"
+	typeWarning = "Warning"
+)
+
+var brokenPodReasons = []string{"CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError", podEvicted}
+
+var metricReasons = []string{
+	"FailedGetResourceMetric",
+	"FailedGetContainerResourceMetric",
+	"FailedGetPodsMetric",
+	"FailedGetObjectMetric",
+	"FailedGetExternalMetric",
+	"InvalidMetricSourceType",
+	"FailedComputeMetricsReplicas",
+}
+
+func (l *Link) set(st State, name, text string) {
+	l.State, l.Rule, l.Text = st, rule(name), safe(text)
+}
+
+func (l *Link) cite(e Evidence) {
+	l.Evidence = append(l.Evidence, e)
+}
+
+func podEvidence(p Pod, name, text string) Evidence {
+	return Evidence{Kind: string(KindPod), Namespace: safe(p.Namespace), Name: safe(p.Name), UID: safe(p.UID), ResourceVersion: safe(p.ResourceVersion), Source: "pod", At: p.ObservedSince, Rule: rule(name), Text: safe(text)}
+}
+
+func eventEvidence(e Event, name string) Evidence {
+	text := fmt.Sprintf("%s %s: %s (count %d, série; primeiro %s, último %s)", e.Type, e.Reason, e.Message, e.Count, clock(e.First), clock(e.Last))
+	return Evidence{Kind: "Event", UID: safe(e.UID), Source: safe("evento sobre " + e.InvolvedKind + " " + e.InvolvedUID), At: e.Last, Rule: rule(name), Text: safe(text)}
+}
+
+func controllerEvidence(c *Controller, name, text string) Evidence {
+	return Evidence{Kind: string(c.Kind), Namespace: safe(c.Namespace), Name: safe(c.Name), UID: safe(c.UID), ResourceVersion: safe(c.ResourceVersion), Source: "controlador", Rule: rule(name), Text: safe(text)}
+}
+
+func warnings(f facts, uid, reason string) []Event {
+	var out []Event
+	for _, e := range f.events {
+		if e.Type == typeWarning && e.Reason == reason && e.InvolvedUID == uid {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func containerOf(fieldPath string) string {
+	for _, prefix := range []string{"spec.containers{", "spec.initContainers{", "spec.ephemeralContainers{"} {
+		if rest, ok := strings.CutPrefix(fieldPath, prefix); ok {
+			if name, ok := strings.CutSuffix(rest, "}"); ok {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func findContainer(p Pod, name string) *Container {
+	for i := range p.Containers {
+		if p.Containers[i].Name == name {
+			return &p.Containers[i]
+		}
+	}
+	return nil
+}
+
+func condition(cs []Condition, kind string) *Condition {
+	for i := range cs {
+		if cs[i].Type == kind {
+			return &cs[i]
+		}
+	}
+	return nil
+}
+
+func done(p Pod) bool {
+	return p.Phase == "Succeeded"
+}
+
+func admission(f facts) Link {
+	l := Link{ID: LinkAdmission, Coverage: f.evCover}
+	if f.in.Target.Kind == KindPod {
+		l.set(StateNotApplicable, "admissao", "Recursos: o pod já foi criado.")
+		return l
+	}
+	var quota, limit []Event
+	for _, e := range f.events {
+		if e.Type != typeWarning || e.Reason != "FailedCreate" || !f.owners[e.InvolvedUID] {
+			continue
+		}
+		switch {
+		case quotaName(e.Message) != "":
+			quota = append(quota, e)
+		case limitRejection(e.Message):
+			limit = append(limit, e)
+		}
+	}
+	switch {
+	case len(quota) > 0:
+		l.set(StateBroken, "quota-recusa", "Criação recusada por quota segundo evento: "+quotaName(quota[0].Message)+".")
+		for _, e := range quota {
+			l.cite(eventEvidence(e, "quota-recusa"))
+		}
+		for _, q := range f.in.Quotas {
+			if q.Name == quotaName(quota[0].Message) {
+				l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota, contexto atual", Rule: rule("quota-recusa"), Text: safe(quotaText(q))})
+			}
+		}
+	case len(limit) > 0:
+		l.set(StateBroken, "limitrange-recusa", "Criação recusada por restrição de recursos segundo evento.")
+		for _, e := range limit {
+			l.cite(eventEvidence(e, "limitrange-recusa"))
+		}
+	default:
+		if q, ok := atLimit(f.in.Quotas); ok && f.in.QuotaSource.Coverage == CoverageComplete {
+			l.set(StateAttention, "quota-limite", "Quota no limite observado: "+q.Name+"; nenhuma recusa confirmada.")
+			l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota", Rule: rule("quota-limite"), Text: safe(quotaText(q))})
+			break
+		}
+		if len(f.in.Limits) > 0 {
+			l.set(StateReady, "limitrange-sem-recusa", "Recursos: sem recusa confirmada; LimitRange observado, impacto na falha não confirmado.")
+			break
+		}
+		l.set(StateReady, "admissao", "Recursos: sem recusa confirmada nos eventos lidos.")
+	}
+	return settle(l, "Recursos")
+}
+
+func quotaName(msg string) string {
+	_, rest, ok := strings.Cut(msg, "exceeded quota: ")
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, ",")
+	return safe(strings.TrimSpace(name))
+}
+
+func limitRejection(msg string) bool {
+	if !strings.Contains(msg, "forbidden") {
+		return false
+	}
+	for _, mark := range []string{"usage per Container is", "usage per Pod is", "LimitRange", "limit to request ratio"} {
+		if strings.Contains(msg, mark) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func atLimit(qs []Quota) (Quota, bool) {
+	for _, q := range qs {
+		for _, k := range sortedKeys(q.Hard) {
+			if used, ok := q.Used[k]; ok && used == q.Hard[k] {
+				return q, true
+			}
+		}
+	}
+	return Quota{}, false
+}
+
+func quotaText(q Quota) string {
+	var parts []string
+	for _, k := range sortedKeys(q.Hard) {
+		used, ok := q.Used[k]
+		if !ok {
+			used = "?"
+		}
+		parts = append(parts, k+" "+used+"/"+q.Hard[k])
+	}
+	return "usado/limite: " + strings.Join(parts, ", ")
+}
+
+func scheduling(f facts) Link {
+	l := Link{ID: LinkScheduling, Coverage: f.podCover, Observed: N(int64(len(f.pods)))}
+	if len(f.pods) == 0 {
+		l.set(StateNotApplicable, "agendamento", "Agendamento: nenhum pod relacionado observado.")
+		if f.podCover != CoverageComplete {
+			l.set(StateUnknown, "agendamento", "Agendamento: indeterminado, pods com cobertura "+f.podCover.String()+".")
+		}
+		return l
+	}
+	var pending []Pod
+	unread := 0
+	for _, p := range f.pods {
+		switch {
+		case p.Scheduled == condFalse:
+			pending = append(pending, p)
+		case p.Scheduled != condTrue && !done(p) && p.Phase != "Failed":
+			unread++
+		}
+	}
+	if len(pending) == 0 {
+		if unread > 0 {
+			l.set(StateUnknown, "agendamento", fmt.Sprintf("Agendamento: condição PodScheduled não lida em %d pods.", unread))
+			return l
+		}
+		l.set(StateReady, "agendamento", "Agendamento: pronto nos dados lidos.")
+		return settle(l, "Agendamento")
+	}
+	l.Affected = N(int64(len(pending)))
+	var resources, other []Event
+	for _, p := range pending {
+		evs := warnings(f, p.UID, "FailedScheduling")
+		if len(evs) == 0 {
+			continue
+		}
+		e := evs[0]
+		if strings.Contains(e.Message, "Insufficient cpu") || strings.Contains(e.Message, "Insufficient memory") {
+			resources = append(resources, e)
+		} else {
+			other = append(other, e)
+		}
+		l.cite(podEvidence(p, "agendamento", "PodScheduled=False"))
+		l.cite(eventEvidence(e, "agendamento"))
+	}
+	switch {
+	case len(resources) > 0:
+		l.set(StateBroken, "agendamento-recursos", "Agendamento recusado por recursos insuficientes segundo evento.")
+	case len(other) > 0:
+		l.set(StateBroken, "agendamento-motivo", "Agendamento: "+strings.TrimSuffix(safe(other[0].Message), ".")+"; elegibilidade completa não avaliada.")
+	default:
+		l.Coverage = worst(l.Coverage, f.evCover)
+		l.set(StateAttention, "agendamento", fmt.Sprintf("Agendamento: %d/%d pods sem agendamento; motivo não observado nos eventos lidos.", len(pending), len(f.pods)))
+	}
+	return l
+}
+
+func podReason(p Pod) string {
+	if p.Phase == "Failed" && p.Reason == podEvicted {
+		return podEvicted
+	}
+	for _, c := range p.Containers {
+		if slices.Contains(brokenPodReasons, c.WaitingReason) {
+			return c.WaitingReason
+		}
+	}
+	if p.Phase == podPending {
+		return podPending
+	}
+	return ""
+}
+
+func termination(p Pod) (string, bool) {
+	var other string
+	for _, c := range p.Containers {
+		t := c.LastTerminated
+		if t == nil {
+			continue
+		}
+		if t.Reason == "OOMKilled" && !t.FinishedAt.IsZero() {
+			return fmt.Sprintf("Container %s: OOMKilled às %s; exit code %d.", safe(c.Name), clock(t.FinishedAt), t.ExitCode), true
+		}
+		if other == "" && t.ExitCode != 0 {
+			other = fmt.Sprintf("Encerramento %d; causa não confirmada.", t.ExitCode)
+		}
+	}
+	return other, other != ""
+}
+
+func (f facts) desired() Count {
+	if f.ctl == nil {
+		return Count{}
+	}
+	return f.ctl.Desired
+}
+
+func podsLink(f facts) Link {
+	l := Link{ID: LinkPods, Coverage: f.podCover, Observed: N(int64(len(f.pods))), Expected: f.desired()}
+	if len(f.pods) == 0 {
+		return emptyPods(f, l)
+	}
+	counts := map[string][]Pod{}
+	for _, p := range f.pods {
+		if r := podReason(p); r != "" {
+			counts[r] = append(counts[r], p)
+		}
+	}
+	motive := ""
+	for _, r := range append(slices.Clone(brokenPodReasons), podPending) {
+		if len(counts[r]) > len(counts[motive]) {
+			motive = r
+		}
+	}
+	var lastExit string
+	for _, p := range f.pods {
+		if text, ok := termination(p); ok {
+			l.cite(podEvidence(p, "encerramento", text))
+			if lastExit == "" || strings.Contains(text, "OOMKilled") && !strings.Contains(lastExit, "OOMKilled") {
+				lastExit = text
+			}
+		}
+	}
+	if motive != "" {
+		affected := counts[motive]
+		since := affected[0].ObservedSince
+		for _, p := range affected {
+			if !p.ObservedSince.IsZero() && (since.IsZero() || p.ObservedSince.Before(since)) {
+				since = p.ObservedSince
+			}
+			l.cite(podEvidence(p, "pods-motivo", motive))
+		}
+		l.Affected = N(int64(len(affected)))
+		st := StateBroken
+		if motive == podPending {
+			st = StateAttention
+		}
+		l.set(st, "pods-motivo", fmt.Sprintf("Pods: %d/%d com %s; observado desde %s.", len(affected), len(f.pods), motive, clock(since)))
+		return l
+	}
+	if lastExit != "" {
+		l.set(StateAttention, "encerramento", lastExit)
+		return l
+	}
+	notReady, unread, running := 0, 0, 0
+	for _, p := range f.pods {
+		if done(p) {
+			continue
+		}
+		running++
+		switch p.Ready {
+		case condTrue:
+		case condFalse:
+			notReady++
+			l.cite(podEvidence(p, "pods-ready", "Ready=False observado"))
+		default:
+			unread++
+		}
+	}
+	switch {
+	case notReady > 0:
+		l.Affected = N(int64(notReady))
+		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready.", notReady, running))
+		return l
+	case unread > 0:
+		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready não lida em %d pods.", unread))
+		return l
+	case running == 0:
+		l.set(StateReady, "pods-concluidos", "Pods: execução concluída.")
+	default:
+		l.set(StateReady, "pods-ready", fmt.Sprintf("Pods: %d/%d Ready.", running, running))
+	}
+	return settle(l, "Pods")
+}
+
+func emptyPods(f facts, l Link) Link {
+	d := f.desired()
+	switch {
+	case f.podCover != CoverageComplete:
+		l.set(StateUnknown, "pods-vazio", "Pods: indeterminado, cobertura "+f.podCover.String()+".")
+	case f.in.Target.Kind == KindJob || f.in.Target.Kind == KindCronJob:
+		l.set(StateNotApplicable, "pods-vazio", "Pods: nenhuma execução ativa observada.")
+	case d.Known && d.Value == 0:
+		l.set(StateNotApplicable, "pods-vazio", "Pods: 0 réplicas desejadas.")
+	case d.Known:
+		l.set(StateAttention, "pods-vazio", fmt.Sprintf("Pods: 0/%d observados.", d.Value))
+	default:
+		l.set(StateUnknown, "pods-vazio", "Pods: nenhum pod relacionado observado; réplicas desejadas não lidas.")
+	}
+	return l
+}
+
+type probeHit struct {
+	pod   Pod
+	event Event
+	ct    *Container
+}
+
+func probeKind(msg string, ct *Container) string {
+	switch {
+	case ct == nil:
+		return ""
+	case strings.HasPrefix(msg, "Readiness probe") && ct.Readiness:
+		return "readiness"
+	case strings.HasPrefix(msg, "Liveness probe") && ct.Liveness:
+		return "liveness"
+	case strings.HasPrefix(msg, "Startup probe") && ct.Startup:
+		return "startup"
+	}
+	return ""
+}
+
+func probes(f facts) Link {
+	l := Link{ID: LinkProbes, Coverage: worst(f.podCover, f.evCover), Observed: N(int64(len(f.pods)))}
+	if len(f.pods) == 0 {
+		l.set(StateNotApplicable, "probes", "Probes: nenhum pod relacionado observado.")
+		if l.Coverage != CoverageComplete {
+			l.set(StateUnknown, "probes", "Probes: indeterminado, cobertura "+l.Coverage.String()+".")
+		}
+		return l
+	}
+	hits := map[string][]probeHit{}
+	ready, notReady := 0, 0
+	for _, p := range f.pods {
+		switch p.Ready {
+		case condTrue:
+			ready++
+		case condFalse:
+			if !done(p) {
+				notReady++
+			}
+		}
+		seen := map[string]bool{}
+		for _, e := range warnings(f, p.UID, "Unhealthy") {
+			ct := findContainer(p, containerOf(e.FieldPath))
+			kind := probeKind(e.Message, ct)
+			if seen[kind] {
+				continue
+			}
+			seen[kind] = true
+			hits[kind] = append(hits[kind], probeHit{pod: p, event: e, ct: ct})
+		}
+	}
+	for _, kind := range []string{"readiness", "liveness", "startup", ""} {
+		for _, h := range hits[kind] {
+			l.cite(eventEvidence(h.event, "probes-"+cmpKind(kind)))
+		}
+	}
+	if r := hits["readiness"]; len(r) > 0 {
+		active := 0
+		for _, h := range r {
+			if h.pod.Ready == condFalse {
+				active++
+			}
+		}
+		l.Affected = N(int64(len(r)))
+		st := StateAttention
+		if active > 0 {
+			st = StateBroken
+		}
+		l.set(st, "probes-readiness", fmt.Sprintf("Readiness falhou segundo evento em %d pods; prontidão atual %d/%d Ready.", len(r), ready, len(f.pods)))
+		return l
+	}
+	if lv := append(slices.Clone(hits["liveness"]), hits["startup"]...); len(lv) > 0 {
+		l.Affected = N(int64(len(lv)))
+		l.set(StateAttention, "probes-liveness", "Liveness/startup: falha reportada; "+restartDelta(lv)+" Relação causal não confirmada.")
+		return l
+	}
+	if len(hits[""]) > 0 {
+		l.Affected = N(int64(len(hits[""])))
+		l.set(StateAttention, "probes-generica", "Probes: falha reportada, probe não identificada.")
+		return l
+	}
+	if notReady > 0 {
+		l.set(StateUnknown, "probes-sem-evento", fmt.Sprintf("Probes: %d pods não Ready sem evento que identifique probe; probe não confirmada.", notReady))
+		return l
+	}
+	l.set(StateReady, "probes", "Probes: nenhuma falha reportada nos eventos lidos.")
+	return settle(l, "Probes")
+}
+
+func cmpKind(kind string) string {
+	if kind == "" {
+		return "generica"
+	}
+	return kind
+}
+
+func restartDelta(hits []probeHit) string {
+	total := int64(0)
+	seen := map[string]bool{}
+	for _, h := range hits {
+		key := h.pod.UID + "/" + h.ct.Name
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if !h.ct.RestartsAtStart.Known {
+			return "reinícios na janela não observados."
+		}
+		total += max(h.ct.Restarts-h.ct.RestartsAtStart.Value, 0)
+	}
+	return fmt.Sprintf("%d reinícios observados na janela.", total)
+}
+
+func rollout(f facts) Link {
+	t := f.in.Target
+	l := Link{ID: LinkRollout, Coverage: f.in.ControllerSource.Coverage}
+	if t.Kind == KindPod {
+		l.set(StateNotApplicable, "rollout", "Rollout: não aplicável a um pod isolado.")
+		return l
+	}
+	if f.ctl == nil {
+		l.set(StateUnknown, "rollout", "Rollout: "+f.ctlStale+".")
+		return l
+	}
+	c := f.ctl
+	l.Expected = c.Desired
+	if c.ObservedGeneration < c.Generation {
+		l.set(StateUnknown, "rollout-geracao", fmt.Sprintf("Rollout: controlador ainda não observou a geração %d (observada %d).", c.Generation, c.ObservedGeneration))
+		return l
+	}
+	switch t.Kind {
+	case KindDeployment:
+		l.Coverage = worst(l.Coverage, f.in.ReplicaSetSource.Coverage)
+		deployment(f, &l)
+	case KindStatefulSet, KindDaemonSet:
+		ordered(c, &l)
+	case KindJob:
+		job(c, &l)
+	case KindCronJob:
+		l.Coverage = worst(l.Coverage, f.in.JobSource.Coverage)
+		cronJob(f, &l)
+	default:
+		l.set(StateUnknown, "rollout", "Rollout: tipo "+safe(string(t.Kind))+" sem regra de diagnóstico.")
+		return l
+	}
+	return settle(l, "Rollout")
+}
+
+func deployment(f facts, l *Link) {
+	c := f.ctl
+	imageChange(f, l)
+	if p := condition(c.Conditions, "Progressing"); p != nil && p.Status == condFalse && p.Reason == "ProgressDeadlineExceeded" {
+		l.cite(controllerEvidence(c, "rollout-prazo", "Progressing=False/ProgressDeadlineExceeded: "+p.Message))
+		l.set(StateBroken, "rollout-prazo", fmt.Sprintf("Rollout: prazo de progresso excedido segundo o controlador; %s/%s disponíveis.", c.Available, c.Desired))
+		return
+	}
+	if c.Paused {
+		l.set(StateAttention, "rollout-pausado", fmt.Sprintf("Rollout pausado; %s/%s disponíveis.", c.Available, c.Desired))
+		return
+	}
+	if c.Desired.Known && c.Desired.Value == 0 {
+		l.set(StateReady, "rollout", "Rollout: 0 réplicas desejadas.")
+		return
+	}
+	if f.in.ReplicaSetSource.Coverage == CoverageComplete && c.Revision != "" {
+		for _, rs := range f.in.ReplicaSets {
+			if rs.OwnerUID != c.UID || rs.Revision != c.Revision || !rs.Replicas.Known || rs.Replicas.Value == 0 || !rs.Ready.Known || rs.Ready.Value != 0 {
+				continue
+			}
+			l.cite(Evidence{Kind: "ReplicaSet", Namespace: safe(rs.Namespace), Name: safe(rs.Name), UID: safe(rs.UID), Source: safe("replicaset da revisão " + rs.Revision), Rule: rule("rollout-replicaset"), Text: safe(fmt.Sprintf("0/%d prontas", rs.Replicas.Value))})
+			l.set(StateAttention, "rollout-replicaset", fmt.Sprintf("Atenção: novo ReplicaSet com 0/%d réplicas prontas; veja pods e eventos.", rs.Replicas.Value))
+			return
+		}
+	}
+	if behind(c.Updated, c.Desired) || behind(c.Available, c.Desired) {
+		l.set(StateAttention, "rollout-andamento", fmt.Sprintf("Rollout em andamento: %s/%s atualizadas, %s/%s disponíveis.", c.Updated, c.Desired, c.Available, c.Desired))
+		return
+	}
+	if !c.Available.Known || !c.Desired.Known {
+		l.set(StateUnknown, "rollout", "Rollout: contadores de réplicas não lidos.")
+		return
+	}
+	l.set(StateReady, "rollout", fmt.Sprintf("Rollout: %s/%s disponíveis na geração observada.", c.Available, c.Desired))
+}
+
+func behind(have, want Count) bool {
+	return have.Known && want.Known && have.Value < want.Value
+}
+
+func imageChange(f facts, l *Link) {
+	prev := f.in.Previous
+	if prev == nil || prev.UID != f.ctl.UID {
+		l.cite(controllerEvidence(f.ctl, "mudanca-imagem", "Mudança de imagem: snapshot anterior não observado nesta sessão."))
+		return
+	}
+	before := map[string]string{}
+	for _, im := range prev.Images {
+		before[im.Container] = im.Image
+	}
+	for _, im := range f.ctl.Images {
+		if old, ok := before[im.Container]; ok && old != im.Image {
+			l.cite(controllerEvidence(f.ctl, "mudanca-imagem", fmt.Sprintf("Mudança observada: %s %s -> %s; associação temporal, não causa confirmada.", safe(im.Container), safe(old), safe(im.Image))))
+		}
+	}
+}
+
+func ordered(c *Controller, l *Link) {
+	strategy := safe(c.Strategy)
+	if strategy == "" {
+		strategy = "não informada"
+	}
+	if c.Partition.Known && c.Partition.Value > 0 {
+		strategy += fmt.Sprintf(" partition %d", c.Partition.Value)
+	}
+	if c.Desired.Known && c.Desired.Value == 0 {
+		l.set(StateReady, "atualizacao", "Rollout: 0 réplicas desejadas.")
+		return
+	}
+	revisions := c.UpdateRevision != "" && c.CurrentRevision != "" && c.UpdateRevision != c.CurrentRevision
+	if behind(c.Ready, c.Desired) || behind(c.Updated, c.Desired) || revisions {
+		if revisions {
+			l.cite(controllerEvidence(c, "atualizacao", "currentRevision "+c.CurrentRevision+", updateRevision "+c.UpdateRevision))
+		}
+		l.set(StateAttention, "atualizacao", fmt.Sprintf("Atualização incompleta: %s/%s prontas; estratégia %s.", c.Ready, c.Desired, strategy))
+		return
+	}
+	if !c.Ready.Known || !c.Desired.Known {
+		l.set(StateUnknown, "atualizacao", "Rollout: contadores de réplicas não lidos.")
+		return
+	}
+	l.set(StateReady, "atualizacao", fmt.Sprintf("Rollout: %s/%s prontas; estratégia %s.", c.Ready, c.Desired, strategy))
+}
+
+func job(c *Controller, l *Link) {
+	if fc := condition(c.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
+		l.cite(controllerEvidence(c, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
+		l.set(StateBroken, "job-falhou", "Job falhou: "+safe(fc.Reason)+" observado.")
+		return
+	}
+	if cc := condition(c.Conditions, "Complete"); cc != nil && cc.Status == condTrue {
+		l.set(StateReady, "job-concluido", "Job concluído segundo o controlador.")
+		return
+	}
+	l.set(StateReady, "job-execucao", fmt.Sprintf("Job em execução: %s ativos, %s concluídos, %s falhas.", c.Active, c.Succeeded, c.Failed))
+}
+
+func lastJob(f facts) *Controller {
+	var last *Controller
+	for i := range f.in.Jobs {
+		j := &f.in.Jobs[i]
+		if j.OwnerUID != f.ctl.UID {
+			continue
+		}
+		if last == nil || jobTime(j).After(jobTime(last)) {
+			last = j
+		}
+	}
+	return last
+}
+
+func jobTime(j *Controller) (latest time.Time) {
+	for _, c := range j.Conditions {
+		if c.At.After(latest) {
+			latest = c.At
+		}
+	}
+	return latest
+}
+
+func cronJob(f facts, l *Link) {
+	if j := lastJob(f); j != nil {
+		if fc := condition(j.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
+			l.cite(controllerEvidence(j, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
+			l.set(StateBroken, "job-falhou", "Job falhou: "+safe(fc.Reason)+" observado.")
+			return
+		}
+	}
+	if f.ctl.Suspend {
+		l.set(StateAttention, "cronjob-suspenso", "CronJob suspenso; novas execuções agendadas suspensas.")
+		return
+	}
+	l.set(StateReady, "cronjob", "CronJob: última execução sem falha observada; último agendamento "+clock(f.ctl.LastSchedule)+".")
+}
+
+func routeState(s netpath.Status) State {
+	switch s {
+	case netpath.StatusOK:
+		return StateReady
+	case netpath.StatusAttention:
+		return StateAttention
+	case netpath.StatusDraining:
+		return StateDraining
+	case netpath.StatusBroken:
+		return StateBroken
+	}
+	return StateUnknown
+}
+
+func networkVerdict(r netpath.Route) string {
+	v := "Rede: " + r.Verdict()
+	if strings.Contains(v, "tráfego não foi testado") {
+		return safe(v + ".")
+	}
+	return safe(v + ". Tráfego não testado.")
+}
+
+func networkLink(f facts) (Link, []RouteVerdict, bool) {
+	l := Link{ID: LinkNetwork, Coverage: f.in.NetworkSource.Coverage}
+	jobLike := f.in.Target.Kind == KindJob || f.in.Target.Kind == KindCronJob
+	if f.in.Network == nil {
+		if jobLike {
+			l.set(StateNotApplicable, "rede", "Rede: não aplicável a Job sem rota observada.")
+			return l, nil, false
+		}
+		l.set(StateUnknown, "rede", "Rede: indeterminado, painel não carregado.")
+		return l, nil, false
+	}
+	routes := slices.Clone(f.in.Network.Routes)
+	slices.SortStableFunc(routes, func(a, b netpath.Route) int { return strings.Compare(a.Title, b.Title) })
+	cut := len(routes) > MaxRoutes
+	if cut {
+		routes = routes[:MaxRoutes]
+	}
+	if cut || f.in.Network.Truncated {
+		l.Coverage = worst(l.Coverage, CoveragePartial)
+	}
+	out := make([]RouteVerdict, 0, len(routes))
+	for _, r := range routes {
+		st := StateReady
+		if s, ok := r.First(); ok {
+			st = routeState(s.Status)
+		}
+		out = append(out, RouteVerdict{Title: safe(r.Title), State: st, Verdict: networkVerdict(r)})
+	}
+	l.Observed = N(int64(len(out)))
+	switch len(out) {
+	case 0:
+		l.set(StateNotApplicable, "rede", "Rede: nenhuma rota observada para o alvo.")
+		if l.Coverage != CoverageComplete {
+			l.set(StateUnknown, "rede", "Rede: indeterminado, cobertura "+l.Coverage.String()+".")
+		}
+		return l, out, cut
+	case 1:
+		l.set(out[0].State, "rede-rota", out[0].Verdict)
+		return settle(l, "Rede"), out, cut
+	}
+	worstState, n := StateReady, 0
+	for _, r := range out {
+		if r.State > worstState {
+			worstState, n = r.State, 0
+		}
+		if r.State == worstState {
+			n++
+		}
+	}
+	l.Affected = N(int64(n))
+	switch {
+	case worstState == StateReady:
+		l.set(StateReady, "rede-rotas", fmt.Sprintf("Rede: %d rotas sem elo quebrado nos objetos lidos. Tráfego não testado.", len(out)))
+	case worstState == StateBroken && n < len(out):
+		l.set(StateAttention, "rede-rotas", fmt.Sprintf("Rede: %d/%d rotas com elo quebrado; veredito por rota. Tráfego não testado.", n, len(out)))
+	default:
+		l.set(worstState, "rede-rotas", fmt.Sprintf("Rede: %d/%d rotas com estado %s; veredito por rota. Tráfego não testado.", n, len(out), worstState))
+	}
+	return settle(l, "Rede"), out, cut
+}
+
+func hpaLink(f facts) Link {
+	t := f.in.Target
+	l := Link{ID: LinkHPA, Coverage: f.in.HPASource.Coverage}
+	if t.Kind != KindDeployment && t.Kind != KindStatefulSet {
+		l.set(StateNotApplicable, "hpa", "HPA: não aplicável a "+safe(string(t.Kind))+".")
+		return l
+	}
+	var matches []HPA
+	for _, h := range f.in.HPAs {
+		if h.TargetKind == string(t.Kind) && h.TargetName == t.Name {
+			matches = append(matches, h)
+		}
+	}
+	if len(matches) == 0 {
+		if l.Coverage == CoverageComplete {
+			l.set(StateNotApplicable, "hpa", "HPA: nenhum aplicável observado.")
+			return l
+		}
+		l.set(StateUnknown, "hpa", "HPA: indeterminado, cobertura "+l.Coverage.String()+".")
+		return l
+	}
+	for _, h := range matches {
+		l.cite(Evidence{Kind: "HorizontalPodAutoscaler", Name: safe(h.Name), UID: safe(h.UID), Source: "hpa", At: h.LastScale, Rule: rule("hpa"), Text: safe(fmt.Sprintf("alvo por nome %s/%s, sem UID; min %s, max %s, atual %s, desejado %s", h.TargetKind, h.TargetName, h.Min, h.Max, h.Current, h.Desired))})
+	}
+	if len(matches) > 1 {
+		l.set(StateAttention, "hpa-multiplo", fmt.Sprintf("HPA: %d HPAs referenciam o alvo por nome.", len(matches)))
+		return l
+	}
+	hpaVerdict(matches[0], &l)
+	return settle(l, "HPA")
+}
+
+func hpaVerdict(h HPA, l *Link) {
+	if h.Generation > 0 && h.ObservedGeneration < h.Generation {
+		l.set(StateUnknown, "hpa-geracao", "HPA: controlador ainda não observou a geração atual.")
+		return
+	}
+	last := "não informada"
+	if !h.LastScale.IsZero() {
+		last = clock(h.LastScale)
+	}
+	active := condition(h.Conditions, "ScalingActive")
+	able := condition(h.Conditions, "AbleToScale")
+	limited := condition(h.Conditions, "ScalingLimited")
+	switch {
+	case active != nil && active.Status == condFalse && slices.Contains(metricReasons, active.Reason):
+		l.set(StateAttention, "hpa-metrica", "HPA sem métrica utilizável segundo o controlador: "+safe(active.Reason)+".")
+	case able != nil && able.Status == condFalse:
+		l.set(StateAttention, "hpa-escala", "HPA: "+safe(able.Reason)+"; última escala "+last+".")
+	case active != nil && active.Status == condFalse:
+		l.set(StateAttention, "hpa-escala", "HPA: "+safe(active.Reason)+"; última escala "+last+".")
+	case limited != nil && limited.Status == condTrue:
+		l.set(StateAttention, "hpa-limitado", fmt.Sprintf("HPA: escala limitada a %s réplicas (%s).", h.Desired, safe(limited.Reason)))
+	case h.Current.Known && h.Max.Known && h.Current.Value >= h.Max.Value:
+		l.set(StateAttention, "hpa-limite", "HPA no máximo; isso não prova saturação.")
+	case h.Current.Known && h.Min.Known && h.Current.Value <= h.Min.Value:
+		l.set(StateReady, "hpa-limite", "HPA no mínimo; isso não prova saturação.")
+	case !h.Current.Known:
+		l.set(StateUnknown, "hpa", "HPA: réplicas atuais não lidas.")
+	default:
+		l.set(StateReady, "hpa", fmt.Sprintf("HPA: %s réplicas entre %s e %s.", h.Current, h.Min, h.Max))
+	}
+}
+
+func (s *Selector) matches(labels map[string]string) (bool, bool) {
+	if s == nil {
+		return false, true
+	}
+	for _, k := range sortedKeys(s.MatchLabels) {
+		if v, ok := labels[k]; !ok || v != s.MatchLabels[k] {
+			return false, true
+		}
+	}
+	for _, r := range s.Expressions {
+		v, has := labels[r.Key]
+		switch r.Operator {
+		case "In":
+			if !has || !slices.Contains(r.Values, v) {
+				return false, true
+			}
+		case "NotIn":
+			if has && slices.Contains(r.Values, v) {
+				return false, true
+			}
+		case "Exists":
+			if !has {
+				return false, true
+			}
+		case "DoesNotExist":
+			if has {
+				return false, true
+			}
+		default:
+			return false, false
+		}
+	}
+	return true, true
+}
+
+func pdbLink(f facts) Link {
+	l := Link{ID: LinkPDB, Coverage: worst(f.in.PDBSource.Coverage, f.podCover)}
+	if len(f.pods) == 0 {
+		l.set(StateNotApplicable, "pdb", "PDB: nenhum pod relacionado observado.")
+		if f.podCover != CoverageComplete {
+			l.set(StateUnknown, "pdb", "PDB: indeterminado, pods com cobertura "+f.podCover.String()+".")
+		}
+		return l
+	}
+	var selecting []PDB
+	uncertain := false
+	for _, b := range f.in.PDBs {
+		for _, p := range f.pods {
+			ok, known := b.Selector.matches(p.Labels)
+			if !known {
+				uncertain = true
+			}
+			if ok {
+				selecting = append(selecting, b)
+				break
+			}
+		}
+	}
+	for _, b := range selecting {
+		policy := safe(b.UnhealthyPolicy)
+		if policy == "" {
+			policy = "não informada"
+		}
+		l.cite(Evidence{Kind: "PodDisruptionBudget", Name: safe(b.Name), UID: safe(b.UID), Source: "pdb", Rule: rule("pdb"), Text: safe(fmt.Sprintf("disruptionsAllowed %s, saudáveis %s/%s, esperados %s, unhealthyPodEvictionPolicy %s", b.DisruptionsAllowed, b.CurrentHealthy, b.DesiredHealthy, b.Expected, policy))})
+	}
+	switch {
+	case uncertain:
+		l.set(StateUnknown, "pdb", "PDB: seletor com operador não suportado; avaliação de eviction indeterminada.")
+	case len(selecting) == 0 && l.Coverage == CoverageComplete:
+		l.set(StateNotApplicable, "pdb", "PDB: nenhum aplicável observado.")
+	case len(selecting) == 0:
+		l.set(StateUnknown, "pdb", "PDB: indeterminado, cobertura "+l.Coverage.String()+".")
+	case len(selecting) > 1:
+		l.set(StateUnknown, "pdb-multiplo", fmt.Sprintf("PDB: %d PDBs selecionam os pods; avaliação de eviction indeterminada.", len(selecting)))
+	case selecting[0].Generation > 0 && selecting[0].ObservedGeneration < selecting[0].Generation:
+		l.set(StateUnknown, "pdb-geracao", "PDB: status ainda não reflete a geração atual.")
+	case !selecting[0].DisruptionsAllowed.Known:
+		l.set(StateUnknown, "pdb", "PDB: disruptionsAllowed não lido.")
+	case selecting[0].DisruptionsAllowed.Value == 0:
+		l.Next = "PDB não limita rolling update; pode impedir eviction durante drain."
+		l.set(StateAttention, "pdb-sem-margem", "PDB: budget observado sem margem; pode impedir eviction.")
+	default:
+		l.set(StateReady, "pdb", fmt.Sprintf("PDB: margem de %d disrupções observada.", selecting[0].DisruptionsAllowed.Value))
+	}
+	return settle(l, "PDB")
+}
