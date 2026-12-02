@@ -237,3 +237,30 @@ func TestLynxComposedCaveats(t *testing.T) {
 		})
 	}
 }
+
+func TestLynxCapsMarkPartial(t *testing.T) {
+	in := healthy()
+	in.Pods = nil
+	for i := range 90 {
+		p := readyPod(fmt.Sprintf("api-%03d", i))
+		p.Ready = condFalse
+		in.Pods = append(in.Pods, p)
+		in.Events = append(in.Events, warning(fmt.Sprintf("e%d", i), p.UID, "Unhealthy", "Readiness probe failed", at(9, 0)))
+	}
+	r := analyze(t, in)
+	if !r.Truncated || !r.Partial || !strings.HasSuffix(r.Verdict, "Cobertura parcial; pode haver outros bloqueios.") {
+		t.Fatalf("evidence cap: truncated=%v partial=%v verdict=%q", r.Truncated, r.Partial, r.Verdict)
+	}
+	in = healthy()
+	in.Controller.Conditions = nil
+	for i := range 201 {
+		in.Controller.Conditions = append(in.Controller.Conditions, Condition{Type: fmt.Sprintf("cond%d", i), Status: condTrue, At: at(9, 0)})
+	}
+	r = analyze(t, in)
+	if len(r.Timeline) != MaxTimeline || !r.Truncated || !r.Partial || strings.HasPrefix(r.Verdict, "Pronto") {
+		t.Fatalf("timeline cap: len=%d truncated=%v partial=%v verdict=%q", len(r.Timeline), r.Truncated, r.Partial, r.Verdict)
+	}
+	if r.Verdict != "Sem falha confirmada nos objetos lidos; relatório cortado nos tetos de evidência ou timeline, cobertura parcial; tráfego não testado." {
+		t.Fatalf("%q", r.Verdict)
+	}
+}

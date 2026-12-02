@@ -43,9 +43,9 @@ func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	r.Truncated = r.Truncated || cut
 	r.Conditions = []Link{hpaLink(f), pdbLink(f)}
 	r.Timeline, cut = timeline(f, now)
-	r.Truncated = r.Truncated || cut
-	r.Truncated = capEvidence(&r) || r.Truncated
-	conclude(&r)
+	shown := capEvidence(&r) || cut
+	r.Truncated = r.Truncated || shown
+	conclude(&r, shown)
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
@@ -199,7 +199,8 @@ func unknownVerdict(l Link) string {
 	return "Indeterminado: fonte " + l.ID.Label() + " não foi avaliada."
 }
 
-func conclude(r *Report) {
+func conclude(r *Report, shown bool) {
+	r.Partial = shown
 	for _, l := range append(slices.Clone(r.Path), r.Conditions...) {
 		if l.State != StateNotApplicable && l.Coverage != CoverageComplete {
 			r.Partial = true
@@ -221,6 +222,9 @@ func conclude(r *Report) {
 			return
 		}
 		r.Verdict = "Pronto nos objetos observados; tráfego não testado."
+		if shown {
+			r.Verdict = "Sem falha confirmada nos objetos lidos; relatório cortado nos tetos de evidência ou timeline, cobertura parcial; tráfego não testado."
+		}
 		return
 	}
 	l := r.Path[first]
