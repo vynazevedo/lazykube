@@ -232,7 +232,7 @@ func conclude(r *Report) {
 	}
 	r.Verdict = l.Text
 	if r.Partial {
-		r.Verdict += " Cobertura parcial; pode haver outros bloqueios."
+		r.Verdict = withTail(l.Text, "Cobertura parcial; pode haver outros bloqueios.")
 	}
 }
 

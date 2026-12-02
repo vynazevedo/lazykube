@@ -360,17 +360,32 @@ func rule(name string) string {
 	return "appdiag/" + name + "@" + strconv.Itoa(RuleVersion)
 }
 
-func safe(s string) string {
+func clean(s string) string {
 	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
-	s = strings.Join(strings.Fields(draw.Sanitize(s)), " ")
-	if len(s) <= MaxText {
+	return strings.Join(strings.Fields(draw.Sanitize(s)), " ")
+}
+
+func clip(s string, n int) string {
+	if len(s) <= n {
 		return s
 	}
-	cut := MaxText - len("…")
+	cut := max(n-len("…"), 0)
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
 	return s[:cut] + "…"
+}
+
+func safe(s string) string {
+	return clip(clean(s), MaxText)
+}
+
+func withTail(head, tail string) string {
+	tail = clean(tail)
+	if tail != "" && strings.ContainsAny(tail[:1], ".;),") {
+		return clip(clean(head), MaxText-len(tail)) + tail
+	}
+	return clip(clean(head), MaxText-len(tail)-1) + " " + tail
 }
 
 func clock(t time.Time) string {

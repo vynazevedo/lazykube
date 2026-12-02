@@ -113,7 +113,7 @@ func admission(f facts) Link {
 	}
 	switch {
 	case len(quota) > 0:
-		l.set(StateBroken, "quota-recusa", "Criação recusada por quota segundo evento: "+quotaName(quota[0].Message)+".")
+		l.set(StateBroken, "quota-recusa", withTail("Criação recusada por quota segundo evento: "+quotaName(quota[0].Message), "."))
 		for _, e := range quota {
 			l.cite(eventEvidence(e, "quota-recusa"))
 		}
@@ -129,7 +129,7 @@ func admission(f facts) Link {
 		}
 	default:
 		if q, ok := atLimit(f.in.Quotas); ok && f.in.QuotaSource.Coverage == CoverageComplete {
-			l.set(StateAttention, "quota-limite", "Quota no limite observado: "+q.Name+"; nenhuma recusa confirmada.")
+			l.set(StateAttention, "quota-limite", withTail("Quota no limite observado: "+q.Name, "; nenhuma recusa confirmada."))
 			l.cite(Evidence{Kind: "ResourceQuota", Name: safe(q.Name), UID: safe(q.UID), Source: "quota", Rule: rule("quota-limite"), Text: safe(quotaText(q))})
 			break
 		}
@@ -242,7 +242,7 @@ func scheduling(f facts) Link {
 	case len(resources) > 0:
 		l.set(StateBroken, "agendamento-recursos", "Agendamento recusado por recursos insuficientes segundo evento.")
 	case len(other) > 0:
-		l.set(StateBroken, "agendamento-motivo", "Agendamento: "+strings.TrimSuffix(safe(other[0].Message), ".")+"; elegibilidade completa não avaliada.")
+		l.set(StateBroken, "agendamento-motivo", withTail("Agendamento: "+strings.TrimSuffix(clean(other[0].Message), "."), "; elegibilidade completa não avaliada."))
 	default:
 		l.Coverage = worst(l.Coverage, f.evCover)
 		l.set(StateAttention, "agendamento", fmt.Sprintf("Agendamento: %d/%d pods sem agendamento; motivo não observado nos eventos lidos.", len(pending), len(f.pods)))
@@ -585,7 +585,7 @@ func imageChange(f facts, l *Link) {
 	}
 	for _, im := range f.ctl.Images {
 		if old, ok := before[im.Container]; ok && old != im.Image {
-			l.cite(controllerEvidence(f.ctl, "mudanca-imagem", fmt.Sprintf("Mudança observada: %s %s -> %s; associação temporal, não causa confirmada.", safe(im.Container), safe(old), safe(im.Image))))
+			l.cite(controllerEvidence(f.ctl, "mudanca-imagem", withTail(fmt.Sprintf("Mudança observada: %s %s -> %s", im.Container, old, im.Image), "; associação temporal, não causa confirmada.")))
 		}
 	}
 }
@@ -620,7 +620,7 @@ func ordered(c *Controller, l *Link) {
 func job(c *Controller, l *Link) {
 	if fc := condition(c.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
 		l.cite(controllerEvidence(c, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
-		l.set(StateBroken, "job-falhou", "Job falhou: "+safe(fc.Reason)+" observado.")
+		l.set(StateBroken, "job-falhou", withTail("Job falhou: "+fc.Reason, "observado."))
 		return
 	}
 	if cc := condition(c.Conditions, "Complete"); cc != nil && cc.Status == condTrue {
@@ -657,7 +657,7 @@ func cronJob(f facts, l *Link) {
 	if j := lastJob(f); j != nil {
 		if fc := condition(j.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
 			l.cite(controllerEvidence(j, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
-			l.set(StateBroken, "job-falhou", "Job falhou: "+safe(fc.Reason)+" observado.")
+			l.set(StateBroken, "job-falhou", withTail("Job falhou: "+fc.Reason, "observado."))
 			return
 		}
 	}
@@ -683,11 +683,11 @@ func routeState(s netpath.Status) State {
 }
 
 func networkVerdict(r netpath.Route) string {
-	v := "Rede: " + r.Verdict()
-	if strings.Contains(v, "tráfego não foi testado") {
-		return safe(v + ".")
+	v := r.Verdict()
+	if head, ok := strings.CutSuffix(v, "; o tráfego não foi testado"); ok {
+		return withTail("Rede: "+head, "; o tráfego não foi testado.")
 	}
-	return safe(v + ". Tráfego não testado.")
+	return withTail("Rede: "+v, ". Tráfego não testado.")
 }
 
 func networkLink(f facts) (Link, []RouteVerdict, bool) {
@@ -797,13 +797,13 @@ func hpaVerdict(h HPA, l *Link) {
 	limited := condition(h.Conditions, "ScalingLimited")
 	switch {
 	case active != nil && active.Status == condFalse && slices.Contains(metricReasons, active.Reason):
-		l.set(StateAttention, "hpa-metrica", "HPA sem métrica utilizável segundo o controlador: "+safe(active.Reason)+".")
+		l.set(StateAttention, "hpa-metrica", withTail("HPA sem métrica utilizável segundo o controlador: "+active.Reason, "."))
 	case able != nil && able.Status == condFalse:
-		l.set(StateAttention, "hpa-escala", "HPA: "+safe(able.Reason)+"; última escala "+last+".")
+		l.set(StateAttention, "hpa-escala", withTail("HPA: "+able.Reason, "; última escala "+last+"."))
 	case active != nil && active.Status == condFalse:
-		l.set(StateAttention, "hpa-escala", "HPA: "+safe(active.Reason)+"; última escala "+last+".")
+		l.set(StateAttention, "hpa-escala", withTail("HPA: "+active.Reason, "; última escala "+last+"."))
 	case limited != nil && limited.Status == condTrue:
-		l.set(StateAttention, "hpa-limitado", fmt.Sprintf("HPA: escala limitada a %s réplicas (%s).", h.Desired, safe(limited.Reason)))
+		l.set(StateAttention, "hpa-limitado", withTail(fmt.Sprintf("HPA: escala limitada a %s réplicas (%s", h.Desired, limited.Reason), ")."))
 	case h.Current.Known && h.Max.Known && h.Current.Value >= h.Max.Value:
 		l.set(StateAttention, "hpa-limite", "HPA no máximo; isso não prova saturação.")
 	case h.Current.Known && h.Min.Known && h.Current.Value <= h.Min.Value:
