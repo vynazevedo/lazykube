@@ -549,6 +549,9 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			if u.Skew > capacityClockSkew {
 				nodeFuture[n.UID] = true
 			}
+			if ambiguous[n.Name] {
+				u = Reading{State: ReadingUnknown}
+			}
 			t.Usage = u
 			nv.FreshnessKnown = nv.FreshnessKnown && (u.State != ReadingMeasured || u.FreshnessKnown)
 			alloc := Reading{State: ReadingUnknown, Total: 1}
@@ -558,6 +561,12 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			t.Allocatable = nodeObject(alloc, s.NodeInventory, now)
 			t.Requests, t.Limits, t.NoRequest = nodeReserve[i][res].totals(s.PodInventory, now)
 			t.finish(v.Global)
+			if ambiguous[n.Name] {
+				clusterUsage[res].add(Reading{State: ReadingUnknown})
+				clusterAlloc[res].add(Reading{State: ReadingUnknown})
+				additional[res].add(Reading{State: ReadingUnknown})
+				continue
+			}
 			clusterUsage[res].add(t.Usage)
 			clusterAlloc[res].add(alloc)
 			switch {

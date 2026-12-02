@@ -1,6 +1,7 @@
 package data
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -571,6 +572,41 @@ func TestCapacityNodeInventoryReachesEachNode(t *testing.T) {
 			if c := v.Cluster[CapacityCPU].Allocatable; c.State != ReadingStale || c.Value != cores(8) {
 				t.Errorf("stale cluster allocatable keeps the cached sum: %+v", c)
 			}
+		}
+	}
+}
+
+func TestCapacityAmbiguousNodeNamesStayOutOfPhysicalTotals(t *testing.T) {
+	build := func(reverse bool) CapacityView {
+		s := specFixture()
+		twin := s.Nodes[1]
+		twin.UID = "replacement"
+		s.Nodes = append(s.Nodes, twin)
+		if reverse {
+			slices.Reverse(s.Nodes)
+		}
+		return AggregateCapacity(s, nil, capacityNow)
+	}
+	v, w := build(false), build(true)
+	if !reflect.DeepEqual(v, w) {
+		t.Fatal("the same ambiguity gives the same view in any order")
+	}
+	c := v.Cluster[CapacityCPU]
+	if c.Allocatable.State != ReadingPartial || c.Allocatable.Value != cores(4) || c.Allocatable.Observed != 1 || c.Allocatable.Total != 3 {
+		t.Errorf("two incarnations of node-a never add to the allocatable: %+v", c.Allocatable)
+	}
+	if c.Usage.State != ReadingPartial || c.Usage.Value != cores(1) {
+		t.Errorf("nor to the usage: %+v", c.Usage)
+	}
+	if c.UsageOfA.State == RatioComplete || c.RequestsOfA.State == RatioComplete || c.LimitsOfA.State == RatioComplete {
+		t.Errorf("cluster ratios: %+v %+v %+v", c.UsageOfA, c.RequestsOfA, c.LimitsOfA)
+	}
+	if m := v.AdditionalAllocatable[CapacityCPU]; m.State == ReadingMeasured {
+		t.Errorf("additional allocatable: %+v", m)
+	}
+	for _, n := range v.Nodes {
+		if n.Name == "node-a" && (n.Totals[CapacityCPU].Usage.State != ReadingUnknown || n.Totals[CapacityCPU].UsageOfA.State != RatioUnavailable) {
+			t.Errorf("metrics keyed by an ambiguous name belong to neither node: %+v", n.Totals[CapacityCPU].Usage)
 		}
 	}
 }
