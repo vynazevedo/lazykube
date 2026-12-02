@@ -32,7 +32,7 @@ func busy() Input {
 		in.Pods = append(in.Pods, p)
 	}
 	in.Events = append(in.Events, warning("ev-same-time", "uid-api-01", "Unhealthy", "Liveness probe failed", at(4, 0)))
-	in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Name: "api-4", UID: "rs-4", OwnerUID: "dep-1", Revision: "4", Replicas: N(0), Ready: N(0)})
+	in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Namespace: "apps", Name: "api-4", UID: "rs-4", OwnerUID: "dep-1", Revision: "4", Replicas: N(0), Ready: N(0)})
 	in.HPAs = []HPA{
 		{Name: "web", UID: "hpa-2", TargetKind: "Deployment", TargetName: "web", Current: N(1)},
 		{Name: "api", UID: "hpa-1", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(5), Desired: N(5)},

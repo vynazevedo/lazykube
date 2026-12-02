@@ -48,7 +48,7 @@ func entry(kind EntryKind, uid, id string, server, observed time.Time, text stri
 func timeline(f facts, now time.Time) ([]Entry, bool) {
 	var out []Entry
 	if c := f.ctl; c != nil {
-		if prev := f.in.Previous; prev != nil && prev.UID == c.UID {
+		if prev := f.in.Previous; prev != nil && prev.UID == c.UID && prev.Namespace == c.Namespace {
 			before := map[string]string{}
 			for _, im := range prev.Images {
 				before[im.Container] = im.Image

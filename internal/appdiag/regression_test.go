@@ -36,3 +36,56 @@ func TestLynxPartialConditionCannotYieldReady(t *testing.T) {
 		})
 	}
 }
+
+func TestLynxCrossNamespaceOwners(t *testing.T) {
+	t.Run("replicaset", func(t *testing.T) {
+		in := healthy()
+		in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Namespace: "other", Name: "intruder", UID: "foreign", OwnerUID: in.Target.UID, Revision: in.Controller.Revision, Replicas: N(1), Ready: N(0)})
+		if l := link(t, analyze(t, in), LinkRollout); l.State != StateReady {
+			t.Fatalf("foreign RS consumed: %+v", l)
+		}
+	})
+	t.Run("job", func(t *testing.T) {
+		in := healthy()
+		cronTarget(&in)
+		in.Jobs = []Controller{{Kind: KindJob, Namespace: "other", Name: "intruder", UID: "j", OwnerUID: in.Target.UID, Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}}}
+		if l := link(t, analyze(t, in), LinkRollout); l.State == StateBroken {
+			t.Fatalf("foreign Job consumed: %+v", l)
+		}
+	})
+	t.Run("pods do replicaset alheio", func(t *testing.T) {
+		in := healthy()
+		in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Namespace: "other", Name: "intruder", UID: "foreign", OwnerUID: in.Target.UID})
+		p := readyPod("intruder-x")
+		p.Namespace, p.OwnerUID, p.Containers[0].WaitingReason = "other", "foreign", "CrashLoopBackOff"
+		in.Pods = append(in.Pods, p)
+		in.Events = append(in.Events, warning("ev-f", "foreign", "FailedCreate", `pods "x" is forbidden: exceeded quota: compute`, at(6, 0)))
+		r := analyze(t, in)
+		if r.Verdict != "Pronto nos objetos observados; tráfego não testado." {
+			t.Fatalf("objeto de outro namespace entrou no diagnóstico: %q", r.Verdict)
+		}
+	})
+	t.Run("controlador e snapshot de outro namespace", func(t *testing.T) {
+		in := healthy()
+		prev := *in.Controller
+		prev.Namespace, prev.Images = "other", []Image{{Container: "api", Image: "api:v1"}}
+		in.Previous = &prev
+		r := analyze(t, in)
+		if hasEvidence(link(t, r, LinkRollout), "Mudança observada") || len(r.Timeline) != 0 {
+			t.Fatalf("baseline de outro namespace: %+v", r.Timeline)
+		}
+		in = healthy()
+		in.Controller.Namespace = "other"
+		if l := link(t, analyze(t, in), LinkRollout); l.State != StateUnknown {
+			t.Fatalf("controlador de outro namespace aceito: %+v", l)
+		}
+	})
+	t.Run("pod alvo de outro namespace", func(t *testing.T) {
+		in := healthy()
+		in.Target = Target{Kind: KindPod, Namespace: "other", Name: "api-a", UID: "uid-api-a"}
+		in.Controller = nil
+		if l := link(t, analyze(t, in), LinkPods); l.State == StateReady {
+			t.Fatalf("pod de outro namespace aceito como alvo: %+v", l)
+		}
+	})
+}

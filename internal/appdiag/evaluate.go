@@ -97,7 +97,7 @@ func relate(ctx context.Context, in Input) (facts, error) {
 	case t.Kind == KindPod:
 	case in.Controller == nil:
 		f.ctlStale = "controlador não lido"
-	case in.Controller.UID != t.UID || in.Controller.Kind != t.Kind:
+	case in.Controller.UID != t.UID || in.Controller.Kind != t.Kind || in.Controller.Namespace != t.Namespace:
 		f.ctlStale = "o objeto lido tem outro UID; alvo recriado ou trocado"
 	default:
 		f.ctl = in.Controller
@@ -108,13 +108,13 @@ func relate(ctx context.Context, in Input) (facts, error) {
 	switch t.Kind {
 	case KindDeployment:
 		for _, rs := range in.ReplicaSets {
-			if rs.OwnerUID != "" && rs.OwnerUID == t.UID {
+			if rs.OwnerUID != "" && rs.OwnerUID == t.UID && rs.Namespace == t.Namespace {
 				f.owners[rs.UID] = true
 			}
 		}
 	case KindCronJob:
 		for _, j := range in.Jobs {
-			if j.OwnerUID != "" && j.OwnerUID == t.UID {
+			if j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace {
 				f.owners[j.UID] = true
 			}
 		}
@@ -123,7 +123,7 @@ func relate(ctx context.Context, in Input) (facts, error) {
 		if i%batch == 0 && ctx.Err() != nil {
 			return facts{}, ctx.Err()
 		}
-		mine := t.Kind == KindPod && p.UID != "" && p.UID == t.UID
+		mine := t.Kind == KindPod && p.UID != "" && p.UID == t.UID && p.Namespace == t.Namespace
 		if t.Kind != KindPod {
 			mine = p.OwnerUID != "" && f.owners[p.OwnerUID] && p.Namespace == t.Namespace
 		}

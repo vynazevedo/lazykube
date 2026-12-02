@@ -203,9 +203,9 @@ func TestControllerCauses(t *testing.T) {
 			mutate: func(in *Input) {
 				cronTarget(in)
 				in.Jobs = []Controller{
-					{Kind: KindJob, Name: "rel-1", UID: "job-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(2, 0)}}},
-					{Kind: KindJob, Name: "rel-2", UID: "job-2", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}},
-					{Kind: KindJob, Name: "rel-3", UID: "job-3", OwnerUID: "cron-outro", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 30)}}},
+					{Kind: KindJob, Namespace: "apps", Name: "rel-1", UID: "job-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(2, 0)}}},
+					{Kind: KindJob, Namespace: "apps", Name: "rel-2", UID: "job-2", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}},
+					{Kind: KindJob, Namespace: "apps", Name: "rel-3", UID: "job-3", OwnerUID: "cron-outro", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 30)}}},
 				}
 			},
 			link: LinkRollout, state: StateBroken,
@@ -216,8 +216,8 @@ func TestControllerCauses(t *testing.T) {
 			mutate: func(in *Input) {
 				cronTarget(in)
 				in.Jobs = []Controller{
-					{Kind: KindJob, Name: "rel-1", UID: "job-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(2, 0)}}},
-					{Kind: KindJob, Name: "rel-2", UID: "job-2", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 0)}}},
+					{Kind: KindJob, Namespace: "apps", Name: "rel-1", UID: "job-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(2, 0)}}},
+					{Kind: KindJob, Namespace: "apps", Name: "rel-2", UID: "job-2", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 0)}}},
 				}
 				in.Controller.LastSchedule = at(8, 0)
 			},

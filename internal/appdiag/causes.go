@@ -550,7 +550,7 @@ func deployment(f facts, l *Link) {
 	}
 	if f.in.ReplicaSetSource.Coverage == CoverageComplete && c.Revision != "" {
 		for _, rs := range f.in.ReplicaSets {
-			if rs.OwnerUID != c.UID || rs.Revision != c.Revision || !rs.Replicas.Known || rs.Replicas.Value == 0 || !rs.Ready.Known || rs.Ready.Value != 0 {
+			if rs.OwnerUID != c.UID || rs.Namespace != c.Namespace || rs.Revision != c.Revision || !rs.Replicas.Known || rs.Replicas.Value == 0 || !rs.Ready.Known || rs.Ready.Value != 0 {
 				continue
 			}
 			l.cite(Evidence{Kind: "ReplicaSet", Namespace: safe(rs.Namespace), Name: safe(rs.Name), UID: safe(rs.UID), Source: safe("replicaset da revisão " + rs.Revision), Rule: rule("rollout-replicaset"), Text: safe(fmt.Sprintf("0/%d prontas", rs.Replicas.Value))})
@@ -575,7 +575,7 @@ func behind(have, want Count) bool {
 
 func imageChange(f facts, l *Link) {
 	prev := f.in.Previous
-	if prev == nil || prev.UID != f.ctl.UID {
+	if prev == nil || prev.UID != f.ctl.UID || prev.Namespace != f.ctl.Namespace {
 		l.cite(controllerEvidence(f.ctl, "mudanca-imagem", "Mudança de imagem: snapshot anterior não observado nesta sessão."))
 		return
 	}
@@ -634,7 +634,7 @@ func lastJob(f facts) *Controller {
 	var last *Controller
 	for i := range f.in.Jobs {
 		j := &f.in.Jobs[i]
-		if j.OwnerUID != f.ctl.UID {
+		if j.OwnerUID != f.ctl.UID || j.Namespace != f.ctl.Namespace {
 			continue
 		}
 		if last == nil || jobTime(j).After(jobTime(last)) {
