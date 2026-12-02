@@ -51,6 +51,8 @@ type Executor struct {
 
 	sendMu sync.Mutex
 	sends  map[string]Dispatch
+
+	active activeSet
 }
 
 func NewExecutor(ctx context.Context, s Session, p Policy, a Authorizer, b Backend, audit Auditor, clock Clock) (*Executor, error) {
@@ -77,6 +79,14 @@ func (e *Executor) Close() {
 	select {
 	case <-idle:
 	case <-timer.C:
+		return
+	}
+	for _, h := range e.active.all() {
+		select {
+		case <-h.Done():
+		case <-timer.C:
+			return
+		}
 	}
 }
 
@@ -307,6 +317,9 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 	d, err := e.policy.Evaluate(e.session, p.request)
 	if err != nil {
 		return refuse(d, safeReason(err, Invalid))
+	}
+	if Active(p.request.Action) {
+		return refuse(d, Unsupported)
 	}
 	if !c.Approved || d.HighRisk && c.Resource != p.request.Target.Name || d.Mode.Protected && c.Context != e.session.Context {
 		return refuse(d, ConfirmationRequired)

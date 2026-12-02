@@ -1,0 +1,222 @@
+package guard
+
+import (
+	"context"
+	"errors"
+	"sync"
+)
+
+const RemoteFailed Reason = "remote_failed"
+
+const MaxActive = 5
+
+type ActiveEnd struct {
+	ExitCode  int
+	ExitKnown bool
+	Err       error
+}
+
+type ActiveStream interface {
+	Wait() ActiveEnd
+}
+
+type ActiveBackend interface {
+	Open(life, start context.Context, r Request) (ActiveStream, error)
+}
+
+type ActiveResult struct {
+	OperationID string
+	Outcome     Reason
+	Started     bool
+	ExitCode    int
+	ExitKnown   bool
+}
+
+type ActiveHandle struct {
+	id     string
+	action Action
+	cancel context.CancelFunc
+	done   chan struct{}
+	result ActiveResult
+}
+
+func (h *ActiveHandle) ID() string            { return h.id }
+func (h *ActiveHandle) Action() Action        { return h.action }
+func (h *ActiveHandle) Cancel()               { h.cancel() }
+func (h *ActiveHandle) Done() <-chan struct{} { return h.done }
+
+func (h *ActiveHandle) Result() (ActiveResult, bool) {
+	select {
+	case <-h.done:
+		return h.result, true
+	default:
+		return ActiveResult{OperationID: h.id, Started: true}, false
+	}
+}
+
+func Active(a Action) bool {
+	return a == Exec || a == PortForward
+}
+
+type activeSet struct {
+	mu      sync.Mutex
+	handles map[string]*ActiveHandle
+}
+
+func (s *activeSet) add(h *ActiveHandle) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handles == nil {
+		s.handles = make(map[string]*ActiveHandle)
+	}
+	s.handles[h.id] = h
+}
+
+func (s *activeSet) remove(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.handles, id)
+}
+
+func (s *activeSet) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.handles)
+}
+
+func (s *activeSet) all() []*ActiveHandle {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*ActiveHandle, 0, len(s.handles))
+	for _, h := range s.handles {
+		out = append(out, h)
+	}
+	return out
+}
+
+func (e *Executor) ActiveCount() int { return e.active.count() }
+
+func (e *Executor) StartActive(parent context.Context, id string, c Confirmation) (*ActiveHandle, ActiveResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	result := ActiveResult{OperationID: id}
+	p, ok := e.plans[id]
+	if !ok {
+		if e.ctx.Err() != nil {
+			result.Outcome = Canceled
+			return nil, result, Canceled
+		}
+		return nil, result, Invalid
+	}
+	delete(e.plans, id)
+	start, cancelStart := e.operationContext(parent)
+	defer cancelStart()
+	start, cancelDeadline := context.WithTimeout(start, max(0, p.preview.ExpiresAt.Sub(e.clock.Now())))
+	defer cancelDeadline()
+	refuse := func(d Decision, reason Reason) (*ActiveHandle, ActiveResult, error) {
+		result.Outcome = reason
+		if auditErr := e.rejection(id, p.request, d, reason); auditErr != nil {
+			return nil, result, auditErr
+		}
+		return nil, result, reason
+	}
+	d, err := e.policy.Evaluate(e.session, p.request)
+	if err != nil {
+		return refuse(d, safeReason(err, Invalid))
+	}
+	opener, ok := e.backend.(ActiveBackend)
+	if !Active(p.request.Action) || !ok || !e.backend.Supported(p.request.Action) {
+		return refuse(d, Unsupported)
+	}
+	if !c.Approved || d.HighRisk && c.Resource != p.request.Target.Name || d.Mode.Protected && c.Context != e.session.Context {
+		return refuse(d, ConfirmationRequired)
+	}
+	if e.planExpired(start, p) {
+		return refuse(d, Canceled)
+	}
+	if e.active.count() >= MaxActive {
+		return refuse(d, Unavailable)
+	}
+	if err = e.CheckAudit(true); err != nil {
+		return nil, result, err
+	}
+	err = e.access(start, p.request)
+	if e.planExpired(start, p) {
+		return refuse(d, Canceled)
+	}
+	if err != nil {
+		return refuse(d, safeReason(err, Unavailable))
+	}
+	err = e.backend.Validate(start, p.request)
+	if e.planExpired(start, p) {
+		return refuse(d, Canceled)
+	}
+	if err != nil {
+		return refuse(d, safeReason(err, Stale))
+	}
+	if err = e.event(id, p.request, d, "intent", ""); err != nil {
+		return nil, result, err
+	}
+	if e.planExpired(start, p) {
+		return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: Canceled}, Dispatch{})
+	}
+	life, cancelLife := context.WithCancel(e.ctx)
+	e.dispatched(id, Dispatch{Sent: true})
+	stream, err := opener.Open(life, start, p.request)
+	if err != nil {
+		cancelLife()
+		var unsent NotSent
+		switch {
+		case errors.As(err, &unsent):
+			return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(unsent.Reason, Unavailable)}, Dispatch{})
+		case errors.Is(err, Denied), errors.Is(err, Stale):
+			return e.finishActive(id, p.request, d, "failed", ActiveResult{OperationID: id, Outcome: safeReason(err, Unknown)}, Dispatch{Sent: true})
+		}
+		return e.finishActive(id, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
+	}
+	if stream == nil {
+		cancelLife()
+		return e.finishActive(id, p.request, d, "unknown", ActiveResult{OperationID: id, Outcome: Unknown}, Dispatch{Sent: true})
+	}
+	h := &ActiveHandle{id: id, action: p.request.Action, cancel: cancelLife, done: make(chan struct{})}
+	e.active.add(h)
+	started := e.event(id, p.request, d, "started", "")
+	if started != nil {
+		cancelLife()
+	}
+	go e.watchActive(h, stream, p.request, d)
+	if started != nil {
+		return h, ActiveResult{OperationID: id, Started: true, Outcome: Unknown}, started
+	}
+	return h, ActiveResult{OperationID: id, Started: true}, nil
+}
+
+func (e *Executor) finishActive(id string, r Request, d Decision, phase string, result ActiveResult, state Dispatch) (*ActiveHandle, ActiveResult, error) {
+	auditErr := e.event(id, r, d, phase, result.Outcome)
+	state.Outcome, state.Recorded = result.Outcome, auditErr == nil
+	e.dispatched(id, state)
+	if auditErr != nil {
+		return nil, result, auditErr
+	}
+	return nil, result, result.Outcome
+}
+
+func (e *Executor) watchActive(h *ActiveHandle, stream ActiveStream, r Request, d Decision) {
+	end := stream.Wait()
+	h.cancel()
+	result := ActiveResult{OperationID: h.id, Started: true, ExitCode: end.ExitCode, ExitKnown: end.ExitKnown}
+	phase := "finished"
+	switch {
+	case end.Err != nil:
+		phase, result.Outcome, result.ExitKnown, result.ExitCode = "unknown", Unknown, false, 0
+	case end.ExitKnown && end.ExitCode != 0:
+		result.Outcome = RemoteFailed
+	default:
+		result.Outcome = Succeeded
+	}
+	auditErr := e.event(h.id, r, d, phase, result.Outcome)
+	e.dispatched(h.id, Dispatch{Sent: true, Outcome: result.Outcome, Recorded: auditErr == nil})
+	h.result = result
+	e.active.remove(h.id)
+	close(h.done)
+}
