@@ -171,7 +171,9 @@ o stream e cancelado e novas acoes ficam bloqueadas.
 `Close` cancela os handles pelo contexto da sessao e espera por eles dentro do mesmo
 prazo de dois segundos. O handle existe desde antes do `Open`, entao um handshake em
 voo conta no limite e e visto pelo `Close` sem depender de o transporte respeitar o
-cancelamento. Handle que ainda nao terminou no prazo aparece em `Unfinished` e em
+cancelamento. A entrada no conjunto de handles e uma admissao atomica que o `Close`
+fecha antes de esperar: depois disso nenhum handle novo entra e nenhum `Open` comeca;
+o inicio recusado grava `failed` com `canceled`. Handle que ainda nao terminou no prazo aparece em `Unfinished` e em
 `Dispatch` como enviado, `unknown` e nao registrado. Fim e marcacao passam pelo mesmo
 lock: a marcacao nunca sobrescreve um fim ja gravado, e um fim gravado depois da
 marcacao substitui o `unknown` no `Dispatch`, mantendo o ID em `Unfinished`. Se o
