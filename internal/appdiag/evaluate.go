@@ -177,6 +177,7 @@ func settle(l Link, label string) Link {
 	if l.State == StateReady && l.Coverage != CoverageComplete {
 		l.State = StateUnknown
 		l.Text = label + ": indeterminado, cobertura " + l.Coverage.String() + "."
+		l.head, l.tail = l.Text, ""
 	}
 	return l
 }
@@ -235,7 +236,7 @@ func conclude(r *Report) {
 	}
 	r.Verdict = l.Text
 	if r.Partial {
-		r.Verdict = withTail(l.Text, "Cobertura parcial; pode haver outros bloqueios.")
+		r.Verdict = withTail(l.head, l.tail+" Cobertura parcial; pode haver outros bloqueios.")
 	}
 }
 

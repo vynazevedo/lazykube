@@ -198,3 +198,42 @@ func TestLynxUnknownCountersNotReady(t *testing.T) {
 		t.Fatalf("%q", l.Text)
 	}
 }
+
+func TestLynxComposedCaveats(t *testing.T) {
+	long := strings.Repeat("x", 2000)
+	cases := map[string]struct {
+		mutate func(in *Input)
+		tails  []string
+	}{
+		"rede": {func(in *Input) {
+			in.Network.Routes = []netpath.Route{route("route", netpath.StatusBroken, netpath.StepService, long)}
+		}, []string{"Tráfego não testado."}},
+		"agendamento": {func(in *Input) {
+			in.Pods[0].Scheduled = condFalse
+			in.Events = []Event{warning("ev", in.Pods[0].UID, "FailedScheduling", long, at(9, 0))}
+		}, []string{"; elegibilidade completa não avaliada."}},
+		"rede em drenagem": {func(in *Input) {
+			in.Network.Routes = []netpath.Route{route("route", netpath.StatusDraining, netpath.StepEndpoints, long)}
+		}, []string{"; o tráfego não foi testado."}},
+		"job": {func(in *Input) {
+			jobTarget(in)
+			in.Controller.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: long}}
+		}, []string{" observado."}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			in := healthy()
+			tc.mutate(&in)
+			in.PodSource.Coverage = CoveragePartial
+			r := analyze(t, in)
+			if len(r.Verdict) > MaxText || !strings.HasSuffix(r.Verdict, " Cobertura parcial; pode haver outros bloqueios.") {
+				t.Fatalf("%d bytes %q", len(r.Verdict), r.Verdict)
+			}
+			for _, tail := range tc.tails {
+				if !strings.Contains(r.Verdict, tail+" Cobertura parcial") {
+					t.Fatalf("ressalva %q perdida: %q", tail, r.Verdict)
+				}
+			}
+		})
+	}
+}

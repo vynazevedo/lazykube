@@ -326,6 +326,8 @@ type Link struct {
 	Rule     string
 	Evidence []Evidence
 	Next     string
+	head     string
+	tail     string
 }
 
 type RouteVerdict struct {
@@ -334,6 +336,8 @@ type RouteVerdict struct {
 	Coverage Coverage
 	Verdict  string
 	Gaps     []string
+	head     string
+	tail     string
 }
 
 type Report struct {
