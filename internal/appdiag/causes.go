@@ -690,6 +690,38 @@ func networkVerdict(r netpath.Route) string {
 	return withTail("Rede: "+v, ". Tráfego não testado.")
 }
 
+func firstStep(r netpath.Route) int {
+	for _, want := range []netpath.Status{netpath.StatusBroken, netpath.StatusDraining, netpath.StatusAttention, netpath.StatusUnknown} {
+		for i, st := range r.Steps {
+			if st.Status == want {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func routeVerdict(r netpath.Route, cov Coverage) RouteVerdict {
+	rv := RouteVerdict{Title: safe(r.Title), State: StateReady, Coverage: cov, Verdict: networkVerdict(r)}
+	first := firstStep(r)
+	if first >= 0 {
+		rv.State = routeState(r.Steps[first].Status)
+	}
+	for i, st := range r.Steps {
+		if i != first && st.Status == netpath.StatusUnknown {
+			rv.Gaps = append(rv.Gaps, safe(string(st.Kind)+": "+st.Evidence))
+		}
+	}
+	if len(rv.Gaps) > 0 {
+		rv.Coverage = worst(rv.Coverage, CoveragePartial)
+	}
+	if rv.State == StateReady && rv.Coverage != CoverageComplete {
+		rv.State = StateUnknown
+		rv.Verdict = "Rede: indeterminado, cobertura " + rv.Coverage.String() + "."
+	}
+	return rv
+}
+
 func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	l := Link{ID: LinkNetwork, Coverage: f.in.NetworkSource.Coverage}
 	jobLike := f.in.Target.Kind == KindJob || f.in.Target.Kind == KindCronJob
@@ -712,11 +744,12 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	}
 	out := make([]RouteVerdict, 0, len(routes))
 	for _, r := range routes {
-		st := StateReady
-		if s, ok := r.First(); ok {
-			st = routeState(s.Status)
+		rv := routeVerdict(r, l.Coverage)
+		for _, g := range rv.Gaps {
+			l.cite(Evidence{Kind: "Rota", Name: rv.Title, Source: "netpath", Rule: rule("rede-lacuna"), Text: safe("lacuna anterior ou paralela: " + g)})
 		}
-		out = append(out, RouteVerdict{Title: safe(r.Title), State: st, Verdict: networkVerdict(r)})
+		l.Coverage = worst(l.Coverage, rv.Coverage)
+		out = append(out, rv)
 	}
 	l.Observed = N(int64(len(out)))
 	switch len(out) {

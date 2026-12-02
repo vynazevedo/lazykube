@@ -1,8 +1,11 @@
 package appdiag
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/vynazevedo/lazykube/internal/netpath"
 )
 
 func TestLynxPartialConditionCannotYieldReady(t *testing.T) {
@@ -86,6 +89,44 @@ func TestLynxCrossNamespaceOwners(t *testing.T) {
 		in.Controller = nil
 		if l := link(t, analyze(t, in), LinkPods); l.State == StateReady {
 			t.Fatalf("pod de outro namespace aceito como alvo: %+v", l)
+		}
+	})
+}
+
+func TestLynxRoutesKeepGapsAndStaleness(t *testing.T) {
+	t.Run("lacuna interna", func(t *testing.T) {
+		in := healthy()
+		in.Network.Routes = []netpath.Route{{Title: "route", Steps: []netpath.Step{{Kind: netpath.StepClass, Status: netpath.StatusUnknown, Evidence: "IngressClasses denied"}, {Kind: netpath.StepService, Status: netpath.StatusBroken, Evidence: "missing service"}}}}
+		r := analyze(t, in)
+		if !r.Partial || !strings.Contains(fmt.Sprint(r), "IngressClasses denied") {
+			t.Fatalf("network gap discarded: partial=%v route=%+v verdict=%q", r.Partial, r.Routes, r.Verdict)
+		}
+		rv := r.Routes[0]
+		if rv.State != StateBroken || rv.Coverage != CoveragePartial || len(rv.Gaps) != 1 || rv.Gaps[0] != "IngressClass: IngressClasses denied" {
+			t.Fatalf("rota: %+v", rv)
+		}
+		if !hasEvidence(link(t, r, LinkNetwork), "IngressClasses denied") {
+			t.Fatal("lacuna fora da evidência do elo Rede")
+		}
+		if !strings.HasSuffix(r.Verdict, "Cobertura parcial; pode haver outros bloqueios.") {
+			t.Fatalf("veredito sem ressalva de cobertura: %q", r.Verdict)
+		}
+	})
+	t.Run("rotas desatualizadas", func(t *testing.T) {
+		in := healthy()
+		in.NetworkSource.Coverage = CoverageStale
+		rv := analyze(t, in).Routes[0]
+		if rv.State == StateReady || rv.Coverage != CoverageStale || rv.Verdict != "Rede: indeterminado, cobertura desatualizada." {
+			t.Fatalf("stale route exposed ready: %+v", rv)
+		}
+	})
+	t.Run("rota quebrada mantem o estado com fonte desatualizada", func(t *testing.T) {
+		in := healthy()
+		in.NetworkSource.Coverage = CoverageStale
+		in.Network.Routes = []netpath.Route{route("r", netpath.StatusBroken, netpath.StepService, "x")}
+		rv := analyze(t, in).Routes[0]
+		if rv.State != StateBroken || rv.Coverage != CoverageStale {
+			t.Fatalf("%+v", rv)
 		}
 	})
 }

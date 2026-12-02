@@ -329,9 +329,11 @@ type Link struct {
 }
 
 type RouteVerdict struct {
-	Title   string
-	State   State
-	Verdict string
+	Title    string
+	State    State
+	Coverage Coverage
+	Verdict  string
+	Gaps     []string
 }
 
 type Report struct {
