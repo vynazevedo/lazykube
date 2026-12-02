@@ -387,3 +387,39 @@ func TestLynxR2JobWithoutExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestLynxR2CronJobTiedFinish(t *testing.T) {
+	jobs := []Controller{
+		{Kind: KindJob, Namespace: "apps", Name: "a-complete", UID: "job-a", OwnerUID: "cron-uid", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 0)}}},
+		{Kind: KindJob, Namespace: "apps", Name: "z-failed", UID: "job-z", OwnerUID: "cron-uid", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded", At: at(9, 0)}}},
+	}
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		in := healthy()
+		in.Target = Target{Kind: KindCronJob, Namespace: "apps", Name: "cron", UID: "cron-uid"}
+		in.Controller = &Controller{Kind: KindCronJob, Namespace: "apps", Name: "cron", UID: "cron-uid", Generation: 1, ObservedGeneration: 1, LastSchedule: at(8, 0)}
+		in.Pods, in.Network = nil, nil
+		in.Jobs = []Controller{jobs[order[0]], jobs[order[1]]}
+		r := analyze(t, in)
+		l := link(t, r, LinkRollout)
+		want := "Job falhou: BackoffLimitExceeded observado; 2 Jobs com o mesmo horário de condição, ordem entre eles não determinada."
+		if strings.HasPrefix(r.Verdict, "Pronto") || l.State != StateBroken || l.Text != want {
+			t.Fatalf("tied failure erased: verdict=%q rollout=%+v", r.Verdict, l)
+		}
+		if !hasEvidence(l, "BackoffLimitExceeded") || !hasEvidence(l, "sem falha, mesmo horário") {
+			t.Fatalf("evidências dos empatados: %+v", l.Evidence)
+		}
+	}
+}
+
+func TestOlderJobFailureStaysAsEvidence(t *testing.T) {
+	in := healthy()
+	cronTarget(&in)
+	in.Jobs = []Controller{
+		{Kind: KindJob, Namespace: "apps", Name: "rel-1", UID: "job-1", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded", At: at(2, 0)}}},
+		{Kind: KindJob, Namespace: "apps", Name: "rel-2", UID: "job-2", OwnerUID: "cron-1", Conditions: []Condition{{Type: "Complete", Status: condTrue, At: at(9, 0)}}},
+	}
+	l := link(t, analyze(t, in), LinkRollout)
+	if l.State != StateReady || !hasEvidence(l, "falha anterior à execução mais recente: Failed=True DeadlineExceeded") {
+		t.Fatalf("%+v", l)
+	}
+}

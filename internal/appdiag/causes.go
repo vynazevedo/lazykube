@@ -686,18 +686,22 @@ func job(c *Controller, l *Link) {
 	l.set(StateReady, "job-execucao", fmt.Sprintf("Job em execução: %d ativos, sem condição final.", c.Active.Value))
 }
 
-func lastJob(f facts) *Controller {
-	var last *Controller
+func ownedJobs(f facts) []*Controller {
+	var out []*Controller
 	for i := range f.in.Jobs {
 		j := &f.in.Jobs[i]
-		if j.Kind != KindJob || j.OwnerUID != f.ctl.UID || j.Namespace != f.ctl.Namespace {
-			continue
-		}
-		if last == nil || jobTime(j).After(jobTime(last)) {
-			last = j
+		if j.Kind == KindJob && j.OwnerUID == f.ctl.UID && j.Namespace == f.ctl.Namespace {
+			out = append(out, j)
 		}
 	}
-	return last
+	return out
+}
+
+func failed(j *Controller) *Condition {
+	if fc := condition(j.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
+		return fc
+	}
+	return nil
 }
 
 func jobTime(j *Controller) (latest time.Time) {
@@ -710,12 +714,40 @@ func jobTime(j *Controller) (latest time.Time) {
 }
 
 func cronJob(f facts, l *Link) {
-	if j := lastJob(f); j != nil {
-		if fc := condition(j.Conditions, "Failed"); fc != nil && fc.Status == condTrue {
-			l.cite(controllerEvidence(j, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
-			l.setTail(StateBroken, "job-falhou", "Job falhou: "+fc.Reason, "observado.")
-			return
+	jobs := ownedJobs(f)
+	var latest time.Time
+	for _, j := range jobs {
+		if t := jobTime(j); t.After(latest) {
+			latest = t
 		}
+	}
+	var tied, broken []*Controller
+	for _, j := range jobs {
+		switch {
+		case jobTime(j).Equal(latest):
+			tied = append(tied, j)
+			if failed(j) != nil {
+				broken = append(broken, j)
+			}
+		case failed(j) != nil:
+			fc := failed(j)
+			l.cite(controllerEvidence(j, "job-falha-anterior", "falha anterior à execução mais recente: Failed=True "+fc.Reason+": "+fc.Message))
+		}
+	}
+	if len(broken) > 0 {
+		for _, j := range tied {
+			if fc := failed(j); fc != nil {
+				l.cite(controllerEvidence(j, "job-falhou", "Failed=True "+fc.Reason+": "+fc.Message))
+			} else {
+				l.cite(controllerEvidence(j, "job-empate", "sem falha, mesmo horário de condição "+clock(latest)))
+			}
+		}
+		tail := "observado."
+		if len(tied) > 1 {
+			tail = fmt.Sprintf("observado; %d Jobs com o mesmo horário de condição, ordem entre eles não determinada.", len(tied))
+		}
+		l.setTail(StateBroken, "job-falhou", "Job falhou: "+failed(broken[0]).Reason, tail)
+		return
 	}
 	if f.ctl.Suspend {
 		l.set(StateAttention, "cronjob-suspenso", "CronJob suspenso; novas execuções agendadas suspensas.")
