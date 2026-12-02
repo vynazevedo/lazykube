@@ -135,6 +135,9 @@ func (r Reading) Text(res CapacityResource) string {
 	case ReadingCollecting:
 		return fmt.Sprintf("coletando %d/%d", r.Observed, r.Total)
 	case ReadingPartial:
+		if r.Total <= 0 {
+			return FormatAmount(res, r.Value) + " parcial"
+		}
 		return fmt.Sprintf("%s parcial %d/%d", FormatAmount(res, r.Value), r.Observed, r.Total)
 	case ReadingStale:
 		return fmt.Sprintf("%s stale: %s", FormatAmount(res, r.Value), r.Age.Round(time.Second))

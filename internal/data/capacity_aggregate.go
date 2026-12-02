@@ -217,7 +217,27 @@ func podUsage(p PodCapacity, ch MetricsChannel, now time.Time, res CapacityResou
 	if len(seen) == 0 {
 		return Reading{State: ReadingUnknown}, true
 	}
-	return sampleReading(sum, p.Usage.Timestamp, p.CreatedAt, p.Usage.Window, now)
+	r, valid := sampleReading(sum, p.Usage.Timestamp, p.CreatedAt, p.Usage.Window, now)
+	if !valid || r.State != ReadingMeasured {
+		return r, valid
+	}
+	expected, observed := 0, 0
+	for _, c := range p.Containers {
+		if c.Kind == ContainerApp || c.Kind == ContainerSidecar {
+			expected++
+			if seen[c.Name] {
+				observed++
+			}
+		}
+	}
+	if !p.SpecKnown || expected == 0 || observed < expected {
+		total := expected
+		if !p.SpecKnown {
+			total = 0
+		}
+		return Reading{State: ReadingPartial, Value: sum, Observed: observed, Total: total, Age: r.Age, FreshnessKnown: r.FreshnessKnown}, true
+	}
+	return r, true
 }
 
 type reserveSum struct {

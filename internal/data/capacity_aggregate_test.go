@@ -319,3 +319,34 @@ func TestCapacityIsDeterministic(t *testing.T) {
 		t.Fatalf("an overflowing sum is unknown: %+v", r)
 	}
 }
+
+func TestCapacityPodUsageNeedsEveryRunningContainer(t *testing.T) {
+	at := capacityNow.Add(-10 * time.Second)
+	for name, tc := range map[string]struct {
+		change func(*PodCapacity)
+		state  ReadingState
+		text   string
+	}{
+		"every container measured":  {func(*PodCapacity) {}, ReadingMeasured, "500m"},
+		"second app without metric": {func(p *PodCapacity) { p.Containers = append(p.Containers, app("second", cpu(100), cpu(200))) }, ReadingPartial, "500m parcial 1/2"},
+		"sidecar without metric":    {func(p *PodCapacity) { p.Containers = append(p.Containers, sidecar("proxy", cpu(10), cpu(10))) }, ReadingPartial, "500m parcial 1/2"},
+		"finished init is not expected": {func(p *PodCapacity) {
+			p.Containers = append([]ContainerResources{initC("setup", cpu(100), cpu(100))}, p.Containers...)
+		}, ReadingMeasured, "500m"},
+		"unknown spec":                           {func(p *PodCapacity) { p.SpecKnown = false }, ReadingPartial, "500m parcial"},
+		"metric of an unexpected container only": {func(p *PodCapacity) { p.Usage.Containers[0].Name = "debug" }, ReadingPartial, "500m parcial 0/1"},
+	} {
+		p := pod("api-a", "apps", "node-a", res(1, 0.5), res(1, 0.5), podUsageAt(0.5, 0.25, at))
+		tc.change(&p)
+		got, valid := podUsage(p, MetricsChannel{State: ChannelServed}, capacityNow, CapacityCPU)
+		if !valid || got.State != tc.state || got.Text(CapacityCPU) != tc.text {
+			t.Errorf("%s: %+v %q", name, got, got.Text(CapacityCPU))
+		}
+	}
+	s := specFixture()
+	s.Pods[1].Containers = append(s.Pods[1].Containers, app("second", cpu(100), cpu(200)))
+	u := AggregateCapacity(s, nil, capacityNow).Namespaces[0].Totals[CapacityCPU].Usage
+	if u.State != ReadingPartial || u.Observed != 1 || u.Total != 2 || u.Text(CapacityCPU) != "250m parcial 1/2" {
+		t.Fatalf("a partially measured pod never completes its namespace: %+v", u)
+	}
+}
