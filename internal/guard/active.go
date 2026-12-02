@@ -164,8 +164,8 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		openErr, started error
 		cancelLife       = context.CancelFunc(func() {})
 	)
-	err = func() error {
-		if err := e.event(id, p.request, d, "intent", ""); err != nil {
+	err = e.dispatch(func() error {
+		if err := e.record(id, p.request, d, "intent", ""); err != nil {
 			return err
 		}
 		if expired = e.planExpired(start, p); expired {
@@ -176,10 +176,10 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		e.dispatched(id, Dispatch{Sent: true})
 		stream, openErr = opener.Open(life, start, p.request)
 		if openErr == nil && stream != nil {
-			started = e.event(id, p.request, d, "started", "")
+			started = e.record(id, p.request, d, "started", "")
 		}
 		return nil
-	}()
+	})
 	switch {
 	case err != nil:
 		return nil, result, err

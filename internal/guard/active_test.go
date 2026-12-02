@@ -707,3 +707,226 @@ func TestConfirmedEndRacingCancel(t *testing.T) {
 		e.Close()
 	}
 }
+
+func TestStreamEndAuditWaitsForAnOpenHandshake(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	first, err := startOne(t, e, forwardRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := prepareActive(t, e, execRequest())
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.openHook = func(_, _ context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	f.failPhase = "finished"
+	started := make(chan error, 1)
+	go func() {
+		_, _, err := e.StartActive(context.Background(), second.ID, approved)
+		started <- err
+	}()
+	<-entered
+	f.stream(0).end <- ActiveEnd{Closed: true}
+	select {
+	case <-first.Done():
+		t.Fatal("the end of a stream was audited in the middle of another handshake")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if e.AuditBlocked() {
+		t.Fatal("audit failed while the handshake was being decided")
+	}
+	close(release)
+	if err := <-started; err != nil {
+		t.Fatal("the handshake was decided before the failure", err)
+	}
+	if r := waitDone(t, first); r.Recorded || r.Outcome != Succeeded || !e.AuditBlocked() {
+		t.Fatal(r)
+	}
+	if got := f.phases(second.ID); strings.Join(got, ",") != "preview:,intent:,started:" {
+		t.Fatal(got)
+	}
+	if _, err := e.Prepare(context.Background(), execRequest()); !errors.Is(err, AuditFailed) || f.openCount() != 2 {
+		t.Fatal("no new preview after the audit failed", err, f.openCount())
+	}
+}
+
+func startOne(t *testing.T, e *Executor, r Request) (*ActiveHandle, error) {
+	t.Helper()
+	h, _, err := e.StartActive(context.Background(), prepareActive(t, e, r).ID, approved)
+	return h, err
+}
+
+func TestFailedEndAuditBlocksTheNextHandshake(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	first, err := startOne(t, e, forwardRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := prepareActive(t, e, execRequest())
+	f.failPhase = "finished"
+	f.stream(0).end <- ActiveEnd{Closed: true}
+	if r := waitDone(t, first); r.Recorded || r.Outcome != Succeeded {
+		t.Fatal(r)
+	}
+	if h, _, err := e.StartActive(context.Background(), second.ID, approved); h != nil || !errors.Is(err, AuditFailed) || f.openCount() != 1 {
+		t.Fatal(h, err)
+	}
+}
+
+func TestStreamEndAuditWaitsForAShortSend(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	first, err := startOne(t, e, forwardRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := prepareActive(t, e, guardRequest())
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.sendHook = func() {
+		close(entered)
+		<-release
+	}
+	f.failPhase = "finished"
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.Execute(context.Background(), short.ID, approved)
+		done <- err
+	}()
+	<-entered
+	f.stream(0).end <- ActiveEnd{Closed: true}
+	select {
+	case <-first.Done():
+		t.Fatal("the end of a stream was audited while a short mutation was being sent")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := f.phases(short.ID); got[len(got)-1] != "result:succeeded" {
+		t.Fatal(got)
+	}
+	if r := waitDone(t, first); r.Recorded || !e.AuditBlocked() {
+		t.Fatal(r)
+	}
+}
+
+func TestAuditorIsNeverCalledConcurrently(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	f.slowAudit = time.Millisecond
+	var handles []*ActiveHandle
+	for range MaxActive {
+		h, err := startOne(t, e, forwardRequest())
+		if err != nil {
+			t.Fatal(err)
+		}
+		handles = append(handles, h)
+	}
+	var wg sync.WaitGroup
+	for i := range MaxActive {
+		wg.Go(func() { f.stream(i).end <- ActiveEnd{Closed: true} })
+		wg.Go(func() { _, _ = e.Prepare(context.Background(), execRequest()) })
+		wg.Go(func() { _ = e.CheckAudit(true) })
+	}
+	wg.Wait()
+	for _, h := range handles {
+		waitDone(t, h)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.overlap {
+		t.Fatal("two audit records overlapped")
+	}
+}
+
+func TestLateEndAfterCloseIsVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failPhase string
+		recorded  bool
+	}{
+		{"recorded late", "", true},
+		{"late record fails", "finished", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, _ := activeExecutor(t)
+			f.ignore = true
+			h, err := startOne(t, e, execRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.Close()
+			if got := e.Unfinished(); len(got) != 1 || got[0] != h.ID() {
+				t.Fatal(got)
+			}
+			if d := e.Dispatch(h.ID()); d != (Dispatch{Sent: true, Outcome: Unknown}) {
+				t.Fatal(d)
+			}
+			if _, done := h.Result(); done {
+				t.Fatal("the handle outlived Close and has no result yet")
+			}
+			f.mu.Lock()
+			f.failPhase = tc.failPhase
+			f.mu.Unlock()
+			f.stream(0).end <- ActiveEnd{ExitKnown: true}
+			r := waitDone(t, h)
+			if r.Recorded != tc.recorded || r.Outcome != Succeeded {
+				t.Fatal(r)
+			}
+			if d := e.Dispatch(h.ID()); d != (Dispatch{Sent: true, Outcome: Succeeded, Recorded: tc.recorded}) || e.AuditBlocked() == tc.recorded {
+				t.Fatal(d, e.AuditBlocked())
+			}
+			if got := f.phases(h.ID()); tc.recorded != (got[len(got)-1] == "finished:succeeded") {
+				t.Fatal(got)
+			}
+			e.Close()
+			if got := e.Unfinished(); len(got) != 1 {
+				t.Fatal("Unfinished keeps the handles left by the first Close", got)
+			}
+		})
+	}
+}
+
+func TestAuditCheckWaitsForAnOpenHandshake(t *testing.T) {
+	e, f, _ := activeExecutor(t)
+	p := prepareActive(t, e, execRequest())
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.openHook = func(_, _ context.Context) error {
+		close(entered)
+		<-release
+		return nil
+	}
+	started := make(chan error, 1)
+	go func() {
+		_, _, err := e.StartActive(context.Background(), p.ID, approved)
+		started <- err
+	}()
+	<-entered
+	f.mu.Lock()
+	f.checkErr = RefusedOwner
+	f.mu.Unlock()
+	observed := make(chan error, 1)
+	go func() {
+		_, err := e.Observe(context.Background(), Exec, execRequest().Target)
+		observed <- err
+	}()
+	select {
+	case err := <-observed:
+		t.Fatal("an audit check failed in the middle of a handshake", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if e.AuditBlocked() {
+		t.Fatal("audit blocked while the handshake was being decided")
+	}
+	close(release)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-observed; !errors.Is(err, AuditFailed) || !e.AuditBlocked() {
+		t.Fatal(err)
+	}
+	if got := f.phases(p.ID); strings.Join(got, ",") != "preview:,intent:,started:" {
+		t.Fatal(got)
+	}
+}
