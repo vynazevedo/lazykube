@@ -21,7 +21,7 @@ type facts struct {
 	truncated bool
 }
 
-func Analyze(ctx context.Context, in Input, _ time.Time) (Report, error) {
+func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	in = normalize(in)
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
@@ -42,6 +42,8 @@ func Analyze(ctx context.Context, in Input, _ time.Time) (Report, error) {
 	r.Routes = routes
 	r.Truncated = r.Truncated || cut
 	r.Conditions = []Link{hpaLink(f), pdbLink(f)}
+	r.Timeline, cut = timeline(f, now)
+	r.Truncated = r.Truncated || cut
 	r.Truncated = capEvidence(&r) || r.Truncated
 	conclude(&r)
 	if err := ctx.Err(); err != nil {

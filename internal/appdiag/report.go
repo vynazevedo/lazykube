@@ -344,6 +344,7 @@ type Report struct {
 	Verdict    string
 	Partial    bool
 	Truncated  bool
+	Timeline   []Entry
 }
 
 func (r Report) Link(id LinkID) (Link, bool) {
