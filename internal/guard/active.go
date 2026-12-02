@@ -63,16 +63,27 @@ func Active(a Action) bool {
 
 type activeSet struct {
 	mu      sync.Mutex
+	closed  bool
 	handles map[string]*ActiveHandle
 }
 
-func (s *activeSet) add(h *ActiveHandle) {
+func (s *activeSet) admit(h *ActiveHandle) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
 	if s.handles == nil {
 		s.handles = make(map[string]*ActiveHandle)
 	}
 	s.handles[h.id] = h
+	return true
+}
+
+func (s *activeSet) close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
 }
 
 func (s *activeSet) remove(id string) {
@@ -174,7 +185,11 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		}
 		life, cancelLife := context.WithCancel(e.ctx)
 		h = &ActiveHandle{id: id, action: p.request.Action, cancel: cancelLife, done: make(chan struct{})}
-		e.active.add(h)
+		if !e.active.admit(h) {
+			cancelLife()
+			h, expired = nil, true
+			return nil
+		}
 		e.dispatched(id, Dispatch{Sent: true})
 		stream, openErr = opener.Open(life, start, p.request)
 		if openErr == nil && stream != nil {

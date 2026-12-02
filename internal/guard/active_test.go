@@ -171,11 +171,18 @@ func (f *activeFake) stream(i int) *fakeStream {
 }
 
 type activeClock struct {
-	mu  sync.Mutex
-	now time.Time
+	mu   sync.Mutex
+	now  time.Time
+	hook func()
 }
 
 func (c *activeClock) Now() time.Time {
+	c.mu.Lock()
+	hook := c.hook
+	c.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
@@ -1044,5 +1051,52 @@ func TestOpenBlockedPastClose(t *testing.T) {
 				t.Fatal(got)
 			}
 		})
+	}
+}
+
+func TestCloseBetweenPreflightAndAdmission(t *testing.T) {
+	e, f, clock := activeExecutor(t)
+	p := prepareActive(t, e, execRequest())
+	paused, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	clock.mu.Lock()
+	clock.hook = func() {
+		if slices.Contains(f.phases(p.ID), "intent:") {
+			once.Do(func() {
+				close(paused)
+				<-resume
+			})
+		}
+	}
+	clock.mu.Unlock()
+	type outcome struct {
+		started bool
+		r       ActiveResult
+		err     error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		h, r, err := e.StartActive(context.Background(), p.ID, approved)
+		done <- outcome{h != nil, r, err}
+	}()
+	<-paused
+	began := time.Now()
+	e.Close()
+	if time.Since(began) < closeWait {
+		t.Fatal("Close did not wait for the paused start")
+	}
+	if got := e.Unfinished(); len(got) != 0 {
+		t.Fatal(got)
+	}
+	close(resume)
+	o := <-done
+	if o.started || !errors.Is(o.err, Canceled) || o.r.Outcome != Canceled || f.openCount() != 0 || e.ActiveCount() != 0 {
+		t.Fatal(o, f.openCount())
+	}
+	if got := f.phases(p.ID); got[len(got)-1] != "failed:canceled" {
+		t.Fatal(got)
+	}
+	if d := e.Dispatch(p.ID); d.Sent {
+		t.Fatal(d)
 	}
 }

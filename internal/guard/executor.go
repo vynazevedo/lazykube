@@ -70,6 +70,7 @@ const closeWait = 2 * time.Second
 
 func (e *Executor) Close() {
 	e.cancel()
+	e.active.close()
 	idle := make(chan struct{})
 	go func() {
 		defer close(idle)
