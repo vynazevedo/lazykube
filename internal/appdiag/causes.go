@@ -55,7 +55,7 @@ func eventEvidence(e Event, name string) Evidence {
 }
 
 func controllerEvidence(c *Controller, name, text string) Evidence {
-	return Evidence{Kind: string(c.Kind), Namespace: safe(c.Namespace), Name: safe(c.Name), UID: safe(c.UID), ResourceVersion: safe(c.ResourceVersion), Source: "controlador", Rule: rule(name), Text: safe(text)}
+	return Evidence{Kind: safe(string(c.Kind)), Namespace: safe(c.Namespace), Name: safe(c.Name), UID: safe(c.UID), ResourceVersion: safe(c.ResourceVersion), Source: "controlador", Rule: rule(name), Text: safe(text)}
 }
 
 func warnings(f facts, uid, reason string) []Event {
@@ -659,7 +659,7 @@ func lastJob(f facts) *Controller {
 	var last *Controller
 	for i := range f.in.Jobs {
 		j := &f.in.Jobs[i]
-		if j.OwnerUID != f.ctl.UID || j.Namespace != f.ctl.Namespace {
+		if j.Kind != KindJob || j.OwnerUID != f.ctl.UID || j.Namespace != f.ctl.Namespace {
 			continue
 		}
 		if last == nil || jobTime(j).After(jobTime(last)) {

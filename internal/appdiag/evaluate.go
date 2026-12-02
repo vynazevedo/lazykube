@@ -114,7 +114,7 @@ func relate(ctx context.Context, in Input) (facts, error) {
 		}
 	case KindCronJob:
 		for _, j := range in.Jobs {
-			if j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace {
+			if j.Kind == KindJob && j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace {
 				f.owners[j.UID] = true
 			}
 		}

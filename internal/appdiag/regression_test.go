@@ -2,8 +2,10 @@ package appdiag
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/vynazevedo/lazykube/internal/netpath"
 )
@@ -262,5 +264,33 @@ func TestLynxCapsMarkPartial(t *testing.T) {
 	}
 	if r.Verdict != "Sem falha confirmada nos objetos lidos; relatório cortado nos tetos de evidência ou timeline, cobertura parcial; tráfego não testado." {
 		t.Fatalf("%q", r.Verdict)
+	}
+}
+
+func TestLynxAllReportStrings(t *testing.T) {
+	for _, payload := range []string{"\xff\xfe", strings.Repeat("界", 1000), "\x1b]8;;https://evil\x07\u202e"} {
+		in := healthy()
+		cronTarget(&in)
+		in.Jobs = []Controller{{Kind: Kind(payload), Namespace: "apps", Name: "j", UID: "j", OwnerUID: in.Target.UID, Conditions: []Condition{{Type: "Failed", Status: condTrue, Reason: "Failed", At: at(9, 0)}}}}
+		r := analyze(t, in)
+		if l := link(t, r, LinkRollout); l.State == StateBroken {
+			t.Fatalf("filho de tipo desconhecido aceito como Job: %+v", l)
+		}
+		in.Controller.Kind, in.Target.Kind = KindCronJob, KindCronJob
+		in.Jobs[0].Kind = KindJob
+		in.Controller.Name = payload
+		r = analyze(t, in)
+		eachString(reflect.ValueOf(r), "Report", func(path, s string) {
+			if len(s) > MaxText || !utf8.ValidString(s) || strings.ContainsFunc(s, unsafeRune) {
+				t.Errorf("unsafe %s bytes=%d", path, len(s))
+			}
+		})
+	}
+}
+
+func TestControllerEvidenceKindIsSanitized(t *testing.T) {
+	e := controllerEvidence(&Controller{Kind: Kind("\x1b[2J\u202e" + strings.Repeat("A", 3000))}, "x", "y")
+	if len(e.Kind) > MaxText || strings.ContainsFunc(e.Kind, unsafeRune) {
+		t.Fatalf("%q", e.Kind)
 	}
 }
