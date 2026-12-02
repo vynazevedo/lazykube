@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/vynazevedo/lazykube/internal/netpath"
@@ -543,7 +544,7 @@ func duplicated() Input {
 	dupPod.Ready = condFalse
 	in.Pods = append(in.Pods, dupPod)
 	e := in.Events[0]
-	e.Count, e.Type = 9, "Normal"
+	e.Count, e.First = 9, e.First.Add(-time.Hour)
 	in.Events = append(in.Events, e)
 	rs := in.ReplicaSets[0]
 	rs.Ready = N(1)
@@ -594,5 +595,31 @@ func TestDuplicatesNeverLetInputOrderDecide(t *testing.T) {
 		if got := analyze(t, in); !reflect.DeepEqual(got, want) {
 			t.Fatalf("permutação %d com duplicatas mudou o relatório", i)
 		}
+	}
+}
+
+func TestOOMFirstDoesNotHideTheNextTermination(t *testing.T) {
+	in := healthy()
+	in.Pods[0].Containers = []Container{
+		{Name: "a-oom", LastTerminated: &Termination{Reason: "OOMKilled", ExitCode: 137, FinishedAt: at(3, 0)}},
+		{Name: "z-err", LastTerminated: &Termination{Reason: "Error", ExitCode: 2, FinishedAt: at(4, 0)}},
+	}
+	l := link(t, analyze(t, in), LinkPods)
+	if l.Text != "Container a-oom: OOMKilled às 12:03:00; exit code 137." || !hasEvidence(l, "Container z-err: Encerramento 2; causa não confirmada.") {
+		t.Fatalf("%q %+v", l.Text, l.Evidence)
+	}
+}
+
+func TestDuplicatedFailedConditionsDoNotDependOnOrder(t *testing.T) {
+	cs := []Condition{{Type: "Failed", Status: condTrue, Reason: "DeadlineExceeded"}, {Type: "Failed", Status: condTrue, Reason: "BackoffLimitExceeded"}}
+	var texts []string
+	for _, order := range [][]int{{0, 1}, {1, 0}} {
+		in := healthy()
+		jobTarget(&in)
+		in.Controller.Conditions = []Condition{cs[order[0]], cs[order[1]]}
+		texts = append(texts, link(t, analyze(t, in), LinkRollout).Text)
+	}
+	if texts[0] != texts[1] {
+		t.Fatalf("condições duplicadas dependem da ordem: %q x %q", texts[0], texts[1])
 	}
 }
