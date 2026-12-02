@@ -83,13 +83,35 @@ func sortImages(is []Image) []Image {
 	return is
 }
 
+func valid(c Count) Count {
+	if c.Known && c.Value < 0 {
+		return Count{}
+	}
+	return c
+}
+
+func validAll(cs ...*Count) {
+	for _, c := range cs {
+		*c = valid(*c)
+	}
+}
+
 func normalController(c *Controller) *Controller {
 	if c == nil {
 		return nil
 	}
 	out := *c
 	out.Images, out.Conditions = sortImages(c.Images), sortConditions(c.Conditions)
+	validAll(&out.Desired, &out.Updated, &out.Ready, &out.Available, &out.Partition, &out.Active, &out.Succeeded, &out.Failed)
 	return &out
+}
+
+func validContainer(c Container) Container {
+	c.RestartsAtStart = valid(c.RestartsAtStart)
+	if c.Restarts < 0 {
+		c.Restarts, c.RestartsAtStart = 0, Count{}
+	}
+	return c
 }
 
 func containerKey(c Container) string {
@@ -127,6 +149,9 @@ func normalize(in Input) Input {
 	in.Pods = slices.Clone(in.Pods)
 	for i := range in.Pods {
 		in.Pods[i].Containers = slices.Clone(in.Pods[i].Containers)
+		for k := range in.Pods[i].Containers {
+			in.Pods[i].Containers[k] = validContainer(in.Pods[i].Containers[k])
+		}
 		slices.SortFunc(in.Pods[i].Containers, func(a, b Container) int {
 			if c := cmp.Compare(a.Name, b.Name); c != 0 {
 				return c
@@ -148,6 +173,9 @@ func normalize(in Input) Input {
 		return cmp.Compare(plain(a), plain(b))
 	})
 	in.ReplicaSets = slices.Clone(in.ReplicaSets)
+	for i := range in.ReplicaSets {
+		validAll(&in.ReplicaSets[i].Replicas, &in.ReplicaSets[i].Ready)
+	}
 	slices.SortFunc(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }, plain[ReplicaSet]))
 	in.Jobs = slices.Clone(in.Jobs)
 	for i := range in.Jobs {
@@ -157,9 +185,15 @@ func normalize(in Input) Input {
 	in.HPAs = slices.Clone(in.HPAs)
 	for i := range in.HPAs {
 		in.HPAs[i].Conditions = sortConditions(in.HPAs[i].Conditions)
+		h := &in.HPAs[i]
+		validAll(&h.Min, &h.Max, &h.Current, &h.Desired)
 	}
 	slices.SortFunc(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }, plain[HPA]))
 	in.PDBs = slices.Clone(in.PDBs)
+	for i := range in.PDBs {
+		b := &in.PDBs[i]
+		validAll(&b.DisruptionsAllowed, &b.CurrentHealthy, &b.DesiredHealthy, &b.Expected)
+	}
 	slices.SortFunc(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }, pdbKey))
 	in.Quotas = slices.Clone(in.Quotas)
 	slices.SortFunc(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }, func(x Quota) string { return fmt.Sprintf("%v", x) }))

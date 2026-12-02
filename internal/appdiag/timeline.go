@@ -83,7 +83,7 @@ func timeline(f facts, now time.Time) ([]Entry, bool) {
 			continue
 		}
 		w := entry(EntryWarning, e.InvolvedUID, e.UID, e.Last, e.Observed, fmt.Sprintf("Warning %s em %s: %s", e.Reason, e.InvolvedKind, e.Message))
-		w.Count = e.Count
+		w.Count = max(e.Count, 0)
 		w.Preexisting = !f.in.Opened.IsZero() && e.Last.Before(f.in.Opened)
 		out = append(out, w)
 	}

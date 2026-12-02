@@ -51,7 +51,11 @@ func podEvidence(p Pod, name, text string) Evidence {
 }
 
 func eventEvidence(e Event, name string) Evidence {
-	text := fmt.Sprintf("%s %s: %s (count %d, série; primeiro %s, último %s)", e.Type, e.Reason, e.Message, e.Count, clock(e.First), clock(e.Last))
+	count := "count não lido"
+	if e.Count > 0 {
+		count = fmt.Sprintf("count %d", e.Count)
+	}
+	text := fmt.Sprintf("%s %s: %s (%s, série; primeiro %s, último %s)", e.Type, e.Reason, e.Message, count, clock(e.First), clock(e.Last))
 	return Evidence{Kind: "Event", UID: safe(e.UID), Source: safe("evento sobre " + e.InvolvedKind + " " + e.InvolvedUID), At: e.Last, Rule: rule(name), Text: safe(text)}
 }
 
@@ -597,7 +601,7 @@ func rollout(f facts) Link {
 	}
 	c := f.ctl
 	l.Expected = c.Desired
-	if c.ObservedGeneration < c.Generation {
+	if c.Generation < 0 || c.ObservedGeneration < 0 || c.ObservedGeneration < c.Generation {
 		l.set(StateUnknown, "rollout-geracao", fmt.Sprintf("Rollout: controlador ainda não observou a geração %d (observada %d).", c.Generation, c.ObservedGeneration))
 		return l
 	}
@@ -668,6 +672,10 @@ func attentionReplicaSets(f facts) []ReplicaSet {
 	return out
 }
 
+func generationBehind(gen, observed int64) bool {
+	return gen < 0 || observed < 0 || gen > 0 && observed < gen
+}
+
 func behind(have, want Count) bool {
 	return have.Known && want.Known && have.Value < want.Value
 }
@@ -726,7 +734,7 @@ func job(c *Controller, l *Link) {
 		l.set(StateReady, "job-concluido", "Job concluído segundo o controlador.")
 		return
 	}
-	if !c.Active.Known || c.Active.Value == 0 {
+	if !c.Active.Known || c.Active.Value <= 0 {
 		l.set(StateUnknown, "job-execucao", "Job sem condição final e sem execução ativa observada.")
 		return
 	}
@@ -962,7 +970,7 @@ func hpaLink(f facts) Link {
 }
 
 func hpaVerdict(h HPA, l *Link) {
-	if h.Generation > 0 && h.ObservedGeneration < h.Generation {
+	if generationBehind(h.Generation, h.ObservedGeneration) {
 		l.set(StateUnknown, "hpa-geracao", "HPA: controlador ainda não observou a geração atual.")
 		return
 	}
@@ -1075,7 +1083,7 @@ func pdbLink(f facts) Link {
 		l.set(StateUnknown, "pdb", "PDB: indeterminado, cobertura "+l.Coverage.String()+".")
 	case len(selecting) > 1:
 		l.set(StateUnknown, "pdb-multiplo", fmt.Sprintf("PDB: %d PDBs selecionam os pods; avaliação de eviction indeterminada.", len(selecting)))
-	case selecting[0].Generation > 0 && selecting[0].ObservedGeneration < selecting[0].Generation:
+	case generationBehind(selecting[0].Generation, selecting[0].ObservedGeneration):
 		l.set(StateUnknown, "pdb-geracao", "PDB: status ainda não reflete a geração atual.")
 	case !selecting[0].DisruptionsAllowed.Known:
 		l.set(StateUnknown, "pdb", "PDB: disruptionsAllowed não lido.")

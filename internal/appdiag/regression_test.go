@@ -687,3 +687,73 @@ func TestDuplicatedPodCountsOnce(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestLynxR3NegativeActiveIsNotExecution(t *testing.T) {
+	for _, active := range []Count{N(-1), N(0), {}} {
+		in := healthy()
+		jobTarget(&in)
+		in.Controller.Conditions, in.Controller.Active, in.Pods, in.Network = nil, active, nil, nil
+		r := analyze(t, in)
+		if l := link(t, r, LinkRollout); l.State != StateUnknown || strings.Contains(r.Verdict, "Pronto") {
+			t.Fatalf("Active %v: %q %+v", active, r.Verdict, l)
+		}
+	}
+}
+
+func TestNegativeCountersAreUnknown(t *testing.T) {
+	in := healthy()
+	in.Controller.Desired, in.Controller.Available, in.Controller.Updated = N(-2), N(-2), N(-2)
+	if l := link(t, analyze(t, in), LinkRollout); l.State == StateReady || strings.Contains(l.Text, "-2") {
+		t.Fatalf("deployment: %+v", l)
+	}
+	in = healthy()
+	statefulSet(&in)
+	in.Controller.Ready, in.Controller.Desired, in.Controller.Updated = N(-1), N(-1), N(-1)
+	if l := link(t, analyze(t, in), LinkRollout); l.State == StateReady {
+		t.Fatalf("statefulset: %+v", l)
+	}
+	in = healthy()
+	in.Controller.Generation, in.Controller.ObservedGeneration = -1, -1
+	if l := link(t, analyze(t, in), LinkRollout); l.State != StateUnknown {
+		t.Fatalf("geração negativa: %+v", l)
+	}
+	in = healthy()
+	in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(-5), Current: N(-3), Desired: N(3)}}
+	if l := link(t, analyze(t, in), LinkHPA); l.State == StateReady || l.State == StateAttention {
+		t.Fatalf("hpa: %+v", l)
+	}
+	in = healthy()
+	in.HPAs = []HPA{{Name: "api", UID: "h", TargetKind: "Deployment", TargetName: "api", Min: N(1), Max: N(5), Current: N(3), Desired: N(3), Generation: 1, ObservedGeneration: -1}}
+	if l := link(t, analyze(t, in), LinkHPA); l.State != StateUnknown {
+		t.Fatalf("hpa geração: %+v", l)
+	}
+	in = healthy()
+	in.PDBs = []PDB{{Name: "api", UID: "p", Selector: &Selector{}, DisruptionsAllowed: N(-1)}}
+	if l := link(t, analyze(t, in), LinkPDB); l.State != StateUnknown {
+		t.Fatalf("pdb: %+v", l)
+	}
+	in.PDBs[0].DisruptionsAllowed, in.PDBs[0].Generation, in.PDBs[0].ObservedGeneration = N(1), -1, 0
+	if l := link(t, analyze(t, in), LinkPDB); l.State != StateUnknown {
+		t.Fatalf("pdb geração: %+v", l)
+	}
+	in = healthy()
+	in.Controller.Revision = "6"
+	in.ReplicaSets = append(in.ReplicaSets, ReplicaSet{Namespace: "apps", Name: "api-6", UID: "rs-6", OwnerUID: "dep-1", Revision: "6", Replicas: N(-2), Ready: N(0)})
+	if l := link(t, analyze(t, in), LinkRollout); hasEvidence(l, "-2") {
+		t.Fatalf("replicaset: %+v", l)
+	}
+	in = healthy()
+	in.Pods = in.Pods[:1]
+	in.Pods[0].Containers = []Container{{Name: "api", Liveness: true, Restarts: -4, RestartsAtStart: N(0)}}
+	in.Events = []Event{warning("ev-l", in.Pods[0].UID, "Unhealthy", "Liveness probe failed: x", at(9, 0))}
+	in.Events[0].Count = -3
+	r := analyze(t, in)
+	if l := link(t, r, LinkProbes); !strings.Contains(l.Text, "reinícios na janela não observados") || !hasEvidence(l, "count não lido") {
+		t.Fatalf("reinícios e count negativos: %+v", l)
+	}
+	for _, e := range r.Timeline {
+		if e.Count < 0 {
+			t.Fatalf("timeline com count negativo: %+v", e)
+		}
+	}
+}
