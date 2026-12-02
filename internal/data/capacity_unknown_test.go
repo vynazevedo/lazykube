@@ -39,25 +39,37 @@ func injectUnknown(v reflect.Value, payload func() int64) int {
 }
 
 func unknownFixtures() map[string]func() CapacitySnapshot {
+	sparse := func() CapacitySnapshot {
+		s := completeFixture()
+		s.Nodes[0].PodsCapacity = Amount{}
+		s.Nodes[0].Allocatable.Memory = Amount{}
+		s.Nodes[1].Usage.Usage.CPU = Amount{}
+		s.Pods[0].Overhead = Resources{CPU: AmountOf(cores(0.01))}
+		s.Pods[1].PodRequests = Resources{Memory: AmountOf(bytesPerGi)}
+		s.Pods[1].PodLimits = Resources{Memory: AmountOf(bytesPerGi)}
+		s.Pods[2].Containers = append(s.Pods[2].Containers, initC("setup", cpu(100), Resources{}), sidecar("proxy", Resources{}, mem(64)))
+		s.Pods[3].Usage.Containers[0].Usage.Memory = Amount{}
+		return s
+	}
 	return map[string]func() CapacitySnapshot{
-		"spec": specFixture,
-		"every field unknown somewhere": func() CapacitySnapshot {
-			s := completeFixture()
-			s.Nodes[0].PodsCapacity = Amount{}
-			s.Nodes[0].Allocatable.Memory = Amount{}
-			s.Nodes[1].Usage.Usage.CPU = Amount{}
-			s.Pods[0].Overhead = Resources{CPU: AmountOf(cores(0.01))}
-			s.Pods[1].PodRequests = Resources{Memory: AmountOf(bytesPerGi)}
-			s.Pods[1].PodLimits = Resources{Memory: AmountOf(bytesPerGi)}
-			s.Pods[2].Containers = append(s.Pods[2].Containers, initC("setup", cpu(100), Resources{}), sidecar("proxy", Resources{}, mem(64)))
-			s.Pods[3].Usage.Containers[0].Usage.Memory = Amount{}
-			return s
-		},
+		"spec":                          specFixture,
+		"every field unknown somewhere": sparse,
 		"copies that differ only in unknown fields": func() CapacitySnapshot {
-			s := completeFixture()
-			s.Pods = append(s.Pods, s.Pods[1])
-			s.Pods[len(s.Pods)-1].Containers = append([]ContainerResources(nil), s.Pods[1].Containers...)
-			s.Nodes = append(s.Nodes, s.Nodes[1])
+			s := sparse()
+			for _, i := range []int{2, 3} {
+				c := s.Pods[i]
+				c.Containers = append([]ContainerResources(nil), c.Containers...)
+				u := *c.Usage
+				u.Containers = append([]ContainerUsage(nil), u.Containers...)
+				c.Usage = &u
+				s.Pods = append(s.Pods, c)
+			}
+			for i := range s.Nodes {
+				n := s.Nodes[i]
+				u := *n.Usage
+				n.Usage = &u
+				s.Nodes = append(s.Nodes, n)
+			}
 			return s
 		},
 		"pending and terminal pods": func() CapacitySnapshot {
@@ -85,8 +97,12 @@ func TestCapacityUnknownPayloadNeverChangesAResult(t *testing.T) {
 		for _, filter := range filters {
 			want := AggregateCapacity(build(), filter, capacityNow)
 			for round := range 200 {
-				s := build()
-				n := injectUnknown(reflect.ValueOf(&s), payload)
+				s, twin := build(), build()
+				seed := rng.Uint64()
+				same := rand.New(rand.NewPCG(seed, 1))
+				n := injectUnknown(reflect.ValueOf(&s), func() int64 { return int64(same.Uint64()) })
+				same = rand.New(rand.NewPCG(seed, 1))
+				injectUnknown(reflect.ValueOf(&twin), func() int64 { return int64(same.Uint64()) })
 				if n == 0 {
 					t.Fatalf("%s: no unknown field to inject", name)
 				}
@@ -94,6 +110,10 @@ func TestCapacityUnknownPayloadNeverChangesAResult(t *testing.T) {
 				if got := AggregateCapacity(s, filter, capacityNow); !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s filter %v round %d: an unknown payload changed the view\ngot  %+v\nwant %+v", name, filter, round, got, want)
 				}
+				if !reflect.DeepEqual(s, twin) {
+					t.Fatalf("%s round %d: the aggregation never writes into its input", name, round)
+				}
+				injectUnknown(reflect.ValueOf(&s), payload)
 				for i, p := range s.Pods {
 					base := build().Pods[i]
 					injectUnknown(reflect.ValueOf(&base), zero)
