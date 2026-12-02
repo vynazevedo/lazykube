@@ -130,3 +130,28 @@ func TestLynxRoutesKeepGapsAndStaleness(t *testing.T) {
 		}
 	})
 }
+
+func TestLynxPendingDoesNotHideCrash(t *testing.T) {
+	in := healthy()
+	in.Pods[0].Containers[0].WaitingReason = "CrashLoopBackOff"
+	in.Pods[1].Phase = podPending
+	in.Pods[2].Phase = podPending
+	l := link(t, analyze(t, in), LinkPods)
+	if l.State != StateBroken || l.Text != "Pods: 1/3 com CrashLoopBackOff; observado desde 12:00:00." {
+		t.Fatalf("confirmed crash disappears: %+v", l)
+	}
+	if !hasEvidence(l, "CrashLoopBackOff") || !hasEvidence(l, "Pending") || l.Evidence[0].Text != "CrashLoopBackOff" {
+		t.Fatalf("motivos preservados na ordem de gravidade: %+v", l.Evidence)
+	}
+}
+
+func TestEveryPodMotiveStaysInTheEvidence(t *testing.T) {
+	in := healthy()
+	in.Pods[0].Containers[0].WaitingReason = "ImagePullBackOff"
+	in.Pods[1].Containers[0].WaitingReason = "ImagePullBackOff"
+	in.Pods[2].Containers[0].WaitingReason = "CrashLoopBackOff"
+	l := link(t, analyze(t, in), LinkPods)
+	if l.State != StateBroken || !strings.Contains(l.Text, "2/3 com ImagePullBackOff") || !hasEvidence(l, "CrashLoopBackOff") {
+		t.Fatalf("%+v", l)
+	}
+}

@@ -301,9 +301,29 @@ func podsLink(f facts) Link {
 		}
 	}
 	motive := ""
-	for _, r := range append(slices.Clone(brokenPodReasons), podPending) {
+	for _, r := range brokenPodReasons {
 		if len(counts[r]) > len(counts[motive]) {
 			motive = r
+		}
+	}
+	if motive == "" && len(counts[podPending]) > 0 {
+		motive = podPending
+	}
+	var since time.Time
+	if motive != "" {
+		for _, p := range counts[motive] {
+			if !p.ObservedSince.IsZero() && (since.IsZero() || p.ObservedSince.Before(since)) {
+				since = p.ObservedSince
+			}
+			l.cite(podEvidence(p, "pods-motivo", motive))
+		}
+		for _, r := range append(slices.Clone(brokenPodReasons), podPending) {
+			if r == motive {
+				continue
+			}
+			for _, p := range counts[r] {
+				l.cite(podEvidence(p, "pods-motivo", r))
+			}
 		}
 	}
 	var lastExit string
@@ -317,13 +337,6 @@ func podsLink(f facts) Link {
 	}
 	if motive != "" {
 		affected := counts[motive]
-		since := affected[0].ObservedSince
-		for _, p := range affected {
-			if !p.ObservedSince.IsZero() && (since.IsZero() || p.ObservedSince.Before(since)) {
-				since = p.ObservedSince
-			}
-			l.cite(podEvidence(p, "pods-motivo", motive))
-		}
 		l.Affected = N(int64(len(affected)))
 		st := StateBroken
 		if motive == podPending {
