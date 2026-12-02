@@ -2,6 +2,7 @@ package data
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -348,5 +349,71 @@ func TestCapacityPodUsageNeedsEveryRunningContainer(t *testing.T) {
 	u := AggregateCapacity(s, nil, capacityNow).Namespaces[0].Totals[CapacityCPU].Usage
 	if u.State != ReadingPartial || u.Observed != 1 || u.Total != 2 || u.Text(CapacityCPU) != "250m parcial 1/2" {
 		t.Fatalf("a partially measured pod never completes its namespace: %+v", u)
+	}
+}
+
+func TestCapacityInventoryCoverageReachesEveryTotal(t *testing.T) {
+	type field struct {
+		name string
+		get  func(CapacityView) Reading
+	}
+	fields := []field{
+		{"cluster requests", func(v CapacityView) Reading { return v.Cluster[CapacityCPU].Requests }},
+		{"cluster limits", func(v CapacityView) Reading { return v.Cluster[CapacityCPU].Limits.Reading }},
+		{"node requests", func(v CapacityView) Reading { return v.Nodes[0].Totals[CapacityCPU].Requests }},
+		{"namespace usage", func(v CapacityView) Reading { return v.Namespaces[0].Totals[CapacityCPU].Usage }},
+		{"namespace requests", func(v CapacityView) Reading { return v.Namespaces[0].Totals[CapacityCPU].Requests }},
+		{"additional allocatable", func(v CapacityView) Reading { return v.AdditionalAllocatable[CapacityCPU] }},
+	}
+	for name, tc := range map[string]struct {
+		inventory Coverage
+		want      ReadingState
+		text      string
+	}{
+		"partial":     {Coverage{State: CoveragePartial, Evaluated: 4, Total: 5}, ReadingPartial, "parcial 4/5"},
+		"collecting":  {Coverage{State: CoverageCollecting, Evaluated: 1, Total: 5}, ReadingCollecting, "coletando 1/5"},
+		"stale":       {Coverage{State: CoverageStale, ObservedAt: capacityNow.Add(-2 * time.Minute)}, ReadingStale, "stale: 2m0s"},
+		"denied":      {Coverage{State: CoverageDenied}, ReadingDenied, "negado"},
+		"unavailable": {Coverage{State: CoverageUnavailable}, ReadingUnknown, "? desconhecido"},
+	} {
+		s := specFixture()
+		s.PodInventory = tc.inventory
+		v := AggregateCapacity(s, nil, capacityNow)
+		if v.Global || v.PodsComplete {
+			t.Errorf("%s: an incomplete pod inventory is never global", name)
+		}
+		for _, f := range fields {
+			got := f.get(v)
+			if f.name == "additional allocatable" && tc.want != ReadingDenied {
+				if got.State == ReadingMeasured {
+					t.Errorf("%s %s: %+v", name, f.name, got)
+				}
+				continue
+			}
+			if got.State != tc.want || !strings.Contains(got.Text(CapacityCPU), tc.text) {
+				t.Errorf("%s %s: %+v %q", name, f.name, got, got.Text(CapacityCPU))
+			}
+		}
+	}
+	s := specFixture()
+	s.Pods = nil
+	s.PodInventory = Coverage{State: CoverageDenied}
+	if r := AggregateCapacity(s, nil, capacityNow).Cluster[CapacityCPU].Requests; r.State != ReadingDenied || r.Text(CapacityCPU) != "negado" {
+		t.Fatalf("denied inventory without pods is denied, not 0m: %+v %q", r, r.Text(CapacityCPU))
+	}
+	s = specFixture()
+	s.Pods = nil
+	s.NodeInventory = Coverage{State: CoveragePartial, Evaluated: 2, Total: 3}
+	v := AggregateCapacity(s, nil, capacityNow)
+	if m := v.AdditionalAllocatable[CapacityCPU]; m.State != ReadingPartial || m.Text(CapacityCPU) != "4 cores parcial 2/3" {
+		t.Fatalf("a partial node inventory keeps the margin partial: %+v", m)
+	}
+	if a := v.Cluster[CapacityCPU].Allocatable; a.State != ReadingPartial || a.Observed != 2 || a.Total != 3 {
+		t.Fatalf("allocatable carries the node inventory counts: %+v", a)
+	}
+	s.NodeInventory = Coverage{State: CoverageDenied}
+	v = AggregateCapacity(s, nil, capacityNow)
+	if v.Cluster[CapacityCPU].Allocatable.State != ReadingDenied || v.Cluster[CapacityCPU].Usage.State != ReadingDenied || v.AdditionalAllocatable[CapacityCPU].State != ReadingDenied {
+		t.Fatal("denied node inventory stays denied")
 	}
 }

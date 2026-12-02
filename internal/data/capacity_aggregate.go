@@ -90,6 +90,7 @@ type CapacityView struct {
 	OrphanPods            int
 	RejectedSamples       int
 	DuplicateEntities     int
+	PodsComplete          bool
 }
 
 type readingSum struct {
@@ -270,7 +271,7 @@ func (r *reserveSum) add(res CapacityResource, p PodReservation) {
 	}
 }
 
-func (r reserveSum) totals(inventory bool) (Reading, LimitTotal, int) {
+func (r reserveSum) totals(inventory Coverage, now time.Time) (Reading, LimitTotal, int) {
 	req := r.requests.reading()
 	if r.requests.total == 0 {
 		req = Reading{State: ReadingMeasured, FreshnessKnown: true}
@@ -279,18 +280,33 @@ func (r reserveSum) totals(inventory bool) (Reading, LimitTotal, int) {
 	if r.limits.total == 0 {
 		lim = LimitTotal{Reading: Reading{State: ReadingMeasured, FreshnessKnown: true}, Complete: true}
 	}
-	if !inventory {
-		req = partialInventory(req)
-		lim.Reading = partialInventory(lim.Reading)
-	}
+	req = withInventory(req, inventory, now)
+	lim.Reading = withInventory(lim.Reading, inventory, now)
 	return req, lim, r.noRequest
 }
 
-func partialInventory(r Reading) Reading {
-	if r.State == ReadingMeasured {
-		r.State = ReadingPartial
+func withInventory(r Reading, c Coverage, now time.Time) Reading {
+	if c.State == CoverageComplete {
+		return r
 	}
-	return r
+	if c.State == CoverageDenied {
+		return Reading{State: ReadingDenied, Total: c.Total}
+	}
+	if r.State != ReadingMeasured && r.State != ReadingPartial {
+		return r
+	}
+	out := Reading{Value: r.Value, Observed: c.Evaluated, Total: c.Total, FreshnessKnown: r.FreshnessKnown}
+	switch c.State {
+	case CoverageCollecting:
+		out.State = ReadingCollecting
+	case CoveragePartial:
+		out.State = ReadingPartial
+	case CoverageStale:
+		out.State, out.Age = ReadingStale, max(0, now.Sub(c.ObservedAt))
+	default:
+		return Reading{State: ReadingUnknown, Total: c.Total}
+	}
+	return out
 }
 
 func ratio(num Reading, complete bool, den Reading, global bool) Ratio {
@@ -320,6 +336,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		Global: s.Scope.AllNamespaces && s.PodInventory.State == CoverageComplete && len(filter) == 0,
 	}
 	podsComplete := s.PodInventory.State == CoverageComplete
+	v.PodsComplete = podsComplete
 	nodes := make([]NodeCapacity, 0, len(s.Nodes))
 	byName := map[string]int{}
 	seenNodes := map[string]bool{}
@@ -415,7 +432,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			} else {
 				t.Allocatable = Reading{State: ReadingUnknown, Total: 1}
 			}
-			t.Requests, t.Limits, t.NoRequest = nodeReserve[i][res].totals(podsComplete)
+			t.Requests, t.Limits, t.NoRequest = nodeReserve[i][res].totals(s.PodInventory, now)
 			t.finish(v.Global)
 			clusterUsage[res].add(t.Usage)
 			clusterAlloc[res].add(t.Allocatable)
@@ -435,22 +452,19 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		t := &v.Cluster[res]
 		t.Usage = clusterUsage[res].reading()
 		t.Allocatable = clusterAlloc[res].reading()
-		if !nodesComplete && t.Allocatable.State == ReadingMeasured {
-			t.Allocatable.State = ReadingPartial
-		}
-		if !nodesComplete && t.Usage.State == ReadingMeasured {
-			t.Usage.State = ReadingPartial
-		}
-		t.Requests, t.Limits, t.NoRequest = clusterReserve[res].totals(podsComplete)
+		t.Allocatable = withInventory(t.Allocatable, s.NodeInventory, now)
+		t.Usage = withInventory(t.Usage, s.NodeInventory, now)
+		t.Requests, t.Limits, t.NoRequest = clusterReserve[res].totals(s.PodInventory, now)
 		t.finish(v.Global)
 		v.AdditionalAllocatable[res] = additional[res].reading()
 		if additional[res].total == 0 && nodesComplete {
 			v.AdditionalAllocatable[res] = Reading{State: ReadingMeasured, FreshnessKnown: true}
 		}
-		if !v.Global {
+		v.AdditionalAllocatable[res] = withInventory(withInventory(v.AdditionalAllocatable[res], s.NodeInventory, now), s.PodInventory, now)
+		if !v.Global && v.AdditionalAllocatable[res].State != ReadingDenied {
 			v.AdditionalAllocatable[res] = Reading{State: ReadingUnknown}
 		}
-		v.UnscheduledRequests[res], _, _ = unscheduled[res].totals(podsComplete)
+		v.UnscheduledRequests[res], _, _ = unscheduled[res].totals(s.PodInventory, now)
 	}
 	names := make([]string, 0, len(nsReserve))
 	for name := range nsReserve {
@@ -461,8 +475,8 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		nv := NamespaceView{Name: name, Pods: nsPods[name], Unscheduled: nsPending[name]}
 		for _, res := range CapacityResources {
 			t := &nv.Totals[res]
-			t.Usage = nsUsage[name][res].reading()
-			t.Requests, t.Limits, t.NoRequest = nsReserve[name][res].totals(podsComplete)
+			t.Usage = withInventory(nsUsage[name][res].reading(), s.PodInventory, now)
+			t.Requests, t.Limits, t.NoRequest = nsReserve[name][res].totals(s.PodInventory, now)
 			t.Allocatable = Reading{State: ReadingUnknown}
 			t.finish(false)
 		}
