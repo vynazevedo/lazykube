@@ -169,12 +169,20 @@ O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started`
 o stream e cancelado e novas acoes ficam bloqueadas.
 
 `Close` cancela os handles pelo contexto da sessao e espera por eles dentro do mesmo
-prazo de dois segundos. Handle que ainda nao terminou nesse prazo aparece em
-`Unfinished` e em `Dispatch` como enviado, `unknown` e nao registrado. Ele ainda pode
-gravar a fase final depois do `Close`, como um `Execute` preso; o escritor de arquivo
-trava o diretorio a cada linha, entao essa gravacao tardia nunca intercala com a de um
-executor novo: na disputa, uma das duas falha e bloqueia o seu executor. Quem fecha o
-executor deve ler `Unfinished` e o `Dispatch` desses IDs antes de descarta-lo. O limite
+prazo de dois segundos. O handle existe desde antes do `Open`, entao um handshake em
+voo conta no limite e e visto pelo `Close` sem depender de o transporte respeitar o
+cancelamento. Handle que ainda nao terminou no prazo aparece em `Unfinished` e em
+`Dispatch` como enviado, `unknown` e nao registrado. Fim e marcacao passam pelo mesmo
+lock: a marcacao nunca sobrescreve um fim ja gravado, e um fim gravado depois da
+marcacao substitui o `unknown` no `Dispatch`, mantendo o ID em `Unfinished`. Se o
+`Open` voltar com stream depois do `Close`, o executor grava `started`, acompanha o
+stream ja cancelado ate o fim (normalmente `unknown`) e devolve o handle com erro
+`canceled`; sem alegar fechamento. Falha tardia do `Open` grava `failed` ou `unknown`
+como antes. Essas gravacoes podem acontecer depois do `Close`, como um `Execute`
+preso; o escritor de arquivo trava o diretorio a cada linha, entao nunca intercalam com
+as de um executor novo, mas falha no executor antigo nao bloqueia o novo. Quem fecha o
+executor deve ler `Unfinished` e o `Dispatch` desses IDs e repassar a falha antes de
+descarta-lo: isso e dependencia da integracao antes de habilitar exec e port-forward. O limite
 de cinco acessos e por executor, nao por processo. O transporte WebSocket, o terminal e
 o port-forward ainda nao existem: sem `ActiveBackend` o executor recusa exec e
 port-forward.
