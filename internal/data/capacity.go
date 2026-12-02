@@ -132,6 +132,7 @@ type Reading struct {
 	Total          int
 	Age            time.Duration
 	FreshnessKnown bool
+	Skew           time.Duration
 }
 
 func (r Reading) Text(res CapacityResource) string {
@@ -149,6 +150,9 @@ func (r Reading) Text(res CapacityResource) string {
 		return fmt.Sprintf("%s parcial %d/%d", FormatAmount(res, r.Value), r.Observed, r.Total)
 	case ReadingStale:
 		return fmt.Sprintf("%s stale: %s", FormatAmount(res, r.Value), r.Age.Round(time.Second))
+	}
+	if r.Skew > 0 {
+		return fmt.Sprintf("? relogio adiantado %s", r.Skew.Round(time.Second))
 	}
 	return "? desconhecido"
 }

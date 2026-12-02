@@ -511,3 +511,34 @@ func TestCapacitySweepNeverCompletesWithMissingData(t *testing.T) {
 		t.Fatalf("unknown pressure is not False and a negative capacity is unknown: %+v", n)
 	}
 }
+
+func TestCapacityFutureSamplesNeverLookCurrent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ahead time.Duration
+		state ReadingState
+		text  string
+	}{
+		"within the clock tolerance": {capacityClockSkew, ReadingMeasured, "1 core"},
+		"just beyond the tolerance":  {capacityClockSkew + time.Second, ReadingUnknown, "? relogio adiantado 3s"},
+		"a day ahead":                {24 * time.Hour, ReadingUnknown, "? relogio adiantado 24h0m0s"},
+	} {
+		s := specFixture()
+		for i := range s.Nodes {
+			s.Nodes[i].Usage.Timestamp = capacityNow.Add(tc.ahead)
+		}
+		v := AggregateCapacity(s, nil, capacityNow)
+		n := v.Nodes[1].Totals[CapacityCPU]
+		if n.Usage.State != tc.state || n.Usage.Text(CapacityCPU) != tc.text || n.Usage.Skew != tc.ahead {
+			t.Errorf("%s: node usage %+v %q", name, n.Usage, n.Usage.Text(CapacityCPU))
+		}
+		if tc.state != ReadingMeasured && (n.UsageOfA.State == RatioComplete || v.Cluster[CapacityCPU].Usage.State == ReadingMeasured || v.Cluster[CapacityCPU].UsageOfA.State == RatioComplete || v.FutureSamples != 2) {
+			t.Errorf("%s: a future sample never completes usage: %+v %d", name, v.Cluster[CapacityCPU], v.FutureSamples)
+		}
+	}
+	s := specFixture()
+	s.Pods[1].Usage.Timestamp = capacityNow.Add(time.Hour)
+	v := AggregateCapacity(s, nil, capacityNow)
+	if u := v.Namespaces[0].Totals[CapacityCPU].Usage; u.State == ReadingMeasured || v.FutureSamples != 1 {
+		t.Fatalf("a future pod sample never completes its namespace: %+v", u)
+	}
+}

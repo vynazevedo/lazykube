@@ -11,6 +11,8 @@ import (
 
 const capacityStaleFloor = 30 * time.Second
 
+const capacityClockSkew = 2 * time.Second
+
 type RatioState string
 
 const (
@@ -93,6 +95,7 @@ type CapacityView struct {
 	RejectedSamples       int
 	DuplicateEntities     int
 	ConflictingEntities   int
+	FutureSamples         int
 	AmbiguousPods         int
 	PodsComplete          bool
 }
@@ -169,11 +172,15 @@ func sampleReading(value int64, ts, created time.Time, window time.Duration, now
 	if ts.IsZero() {
 		return Reading{State: ReadingMeasured, Value: value}, true
 	}
+	skew := max(0, ts.Sub(now))
+	if skew > capacityClockSkew {
+		return Reading{State: ReadingUnknown, Skew: skew}, true
+	}
 	age := max(0, now.Sub(ts))
 	if age > staleAfter(window) {
-		return Reading{State: ReadingStale, Value: value, Age: age, FreshnessKnown: true}, true
+		return Reading{State: ReadingStale, Value: value, Age: age, FreshnessKnown: true, Skew: skew}, true
 	}
-	return Reading{State: ReadingMeasured, Value: value, Age: age, FreshnessKnown: true}, true
+	return Reading{State: ReadingMeasured, Value: value, Age: age, FreshnessKnown: true, Skew: skew}, true
 }
 
 func nodeUsage(n NodeCapacity, ch MetricsChannel, now time.Time, res CapacityResource) (Reading, bool) {
@@ -450,14 +457,18 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		if nsReserve[p.Namespace] == nil {
 			nsReserve[p.Namespace], nsUsage[p.Namespace] = &[2]reserveSum{}, &[2]readingSum{}
 		}
-		rejected := false
+		rejected, future := false, false
 		for _, res := range CapacityResources {
 			u, valid := podUsage(p, s.PodMetrics, now, res)
 			rejected = rejected || !valid
+			future = future || u.Skew > capacityClockSkew
 			nsUsage[p.Namespace][res].add(u)
 		}
 		if rejected {
 			v.RejectedSamples++
+		}
+		if future {
+			v.FutureSamples++
 		}
 		if p.NodeName == "" {
 			v.UnscheduledPods++
@@ -494,7 +505,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			additional[res].add(Reading{State: ReadingUnknown})
 		}
 	}
-	nodeRejected := map[string]bool{}
+	nodeRejected, nodeFuture := map[string]bool{}, map[string]bool{}
 	for i, n := range nodes {
 		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
 		if nv.PodsCapacity.Known && nv.PodsCapacity.Value < 0 {
@@ -522,6 +533,9 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 			if !valid {
 				nodeRejected[n.UID] = true
 			}
+			if u.Skew > capacityClockSkew {
+				nodeFuture[n.UID] = true
+			}
 			t.Usage = u
 			nv.FreshnessKnown = nv.FreshnessKnown && (u.State != ReadingMeasured || u.FreshnessKnown)
 			if a := n.Allocatable.Get(res); a.Known && a.Value >= 0 {
@@ -548,6 +562,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 		v.Nodes = append(v.Nodes, nv)
 	}
 	v.RejectedSamples += len(nodeRejected)
+	v.FutureSamples += len(nodeFuture)
 	nodesComplete := s.NodeInventory.State == CoverageComplete
 	for _, res := range CapacityResources {
 		t := &v.Cluster[res]
