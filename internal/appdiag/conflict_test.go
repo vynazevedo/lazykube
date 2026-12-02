@@ -370,3 +370,77 @@ func TestIdenticalConditionsAndImagesCountOnce(t *testing.T) {
 		t.Fatal("imagem idêntica mudou o relatório")
 	}
 }
+
+func TestLynxR5ConflictBeforeAssociation(t *testing.T) {
+	cases := []struct {
+		name string
+		id   LinkID
+		in   func() Input
+	}{
+		{"pod com outro dono", LinkPods, func() Input {
+			in := healthy()
+			p := in.Pods[0]
+			p.OwnerUID = "other-owner"
+			in.Pods = append(in.Pods, p)
+			return in
+		}},
+		{"pod em outro namespace", LinkPods, func() Input {
+			in := healthy()
+			p := in.Pods[0]
+			p.Namespace = "other"
+			in.Pods = append(in.Pods, p)
+			return in
+		}},
+		{"hpa com outro alvo", LinkHPA, func() Input {
+			in := withHPA()
+			h := in.HPAs[0]
+			h.TargetName = "other-app"
+			in.HPAs = append(in.HPAs, h)
+			return in
+		}},
+		{"replicaset com outro dono", LinkRollout, func() Input {
+			in := healthy()
+			rs := in.ReplicaSets[0]
+			rs.OwnerUID = "other-controller"
+			in.ReplicaSets = append(in.ReplicaSets, rs)
+			return in
+		}},
+		{"job com outro dono", LinkRollout, func() Input {
+			in := cronWithJob()
+			j := in.Jobs[0]
+			j.OwnerUID = "other-cron"
+			in.Jobs = append(in.Jobs, j)
+			return in
+		}},
+		{"evento com outro envolvido", LinkProbes, func() Input {
+			in := withProbeEvent()
+			e := in.Events[0]
+			e.InvolvedUID = "uid-other"
+			in.Events = append(in.Events, e)
+			return in
+		}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := c.in()
+			r := analyze(t, in)
+			l := link(t, r, c.id)
+			if l.State == StateReady || l.Coverage == CoverageComplete || !hasEvidence(l, "cópia 2 de 2") {
+				t.Fatalf("associação divergente escondeu o conflito: %+v", l)
+			}
+			reverseAll(&in)
+			if !reflect.DeepEqual(r, analyze(t, in)) {
+				t.Fatal("ordem mudou o relatório")
+			}
+		})
+	}
+	in := healthy()
+	foreign := in.Pods[0]
+	foreign.UID, foreign.OwnerUID, foreign.Name = "uid-foreign", "other-owner", "foreign"
+	other := foreign
+	other.Ready = condFalse
+	in.Pods = append(in.Pods, foreign, other)
+	if r := analyze(t, in); strings.Contains(dumpOf(r), "foreign") {
+		t.Fatalf("conflito de objeto sem nenhuma cópia associada entrou no relatório: %q", r.Verdict)
+	}
+}

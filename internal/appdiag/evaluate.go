@@ -164,6 +164,14 @@ func normalize(in Input) Input {
 	return in
 }
 
+func (f facts) mine(p Pod) bool {
+	t := f.in.Target
+	if t.Kind == KindPod {
+		return p.UID != "" && p.UID == t.UID && p.Namespace == t.Namespace
+	}
+	return p.OwnerUID != "" && f.owners[p.OwnerUID] && p.Namespace == t.Namespace
+}
+
 func relate(ctx context.Context, in Input) (facts, error) {
 	f := facts{in: in, owners: map[string]bool{}, podCover: in.PodSource.Coverage, evCover: in.EventSource.Coverage}
 	t := in.Target
@@ -193,15 +201,17 @@ func relate(ctx context.Context, in Input) (facts, error) {
 			}
 		}
 	}
+	minePods := map[string]bool{}
 	for i, p := range in.Pods {
 		if i%batch == 0 && ctx.Err() != nil {
 			return facts{}, ctx.Err()
 		}
-		mine := t.Kind == KindPod && p.UID != "" && p.UID == t.UID && p.Namespace == t.Namespace
-		if t.Kind != KindPod {
-			mine = p.OwnerUID != "" && f.owners[p.OwnerUID] && p.Namespace == t.Namespace
+		if f.mine(p) {
+			minePods[podIdentity(p)] = true
 		}
-		if !mine {
+	}
+	for _, p := range in.Pods {
+		if !f.mine(p) && (podIdentity(p) == "" || !minePods[podIdentity(p)]) {
 			continue
 		}
 		if len(f.pods) == MaxPods {
@@ -218,11 +228,18 @@ func relate(ctx context.Context, in Input) (facts, error) {
 	for _, p := range f.pods {
 		involved[p.UID] = true
 	}
+	involvedEvents := map[string]bool{}
 	for i, e := range in.Events {
 		if i%batch == 0 && ctx.Err() != nil {
 			return facts{}, ctx.Err()
 		}
-		if e.InvolvedUID == "" || !involved[e.InvolvedUID] {
+		if e.UID != "" && e.InvolvedUID != "" && involved[e.InvolvedUID] {
+			involvedEvents[e.UID] = true
+		}
+	}
+	for _, e := range in.Events {
+		related := e.InvolvedUID != "" && involved[e.InvolvedUID]
+		if !related && (e.UID == "" || !involvedEvents[e.UID]) {
 			continue
 		}
 		if len(f.events) == MaxEvents {

@@ -168,16 +168,23 @@ func groups[T any](items []T, id func(T) string) [][]T {
 			continue
 		}
 		seen := map[string]bool{}
-		var distinct []T
+		var distinct []*keyed[T]
 		for _, it := range g {
-			if d := dumpOf(it); !seen[d] {
+			k := &keyed[T]{v: it}
+			if d := k.key(); !seen[d] {
 				seen[d] = true
-				distinct = append(distinct, it)
+				distinct = append(distinct, k)
 			}
 		}
-		if len(distinct) > 1 {
-			out = append(out, distinct)
+		if len(distinct) < 2 {
+			continue
 		}
+		slices.SortFunc(distinct, func(a, b *keyed[T]) int { return cmp.Compare(a.key(), b.key()) })
+		copies := make([]T, len(distinct))
+		for i, k := range distinct {
+			copies[i] = k.v
+		}
+		out = append(out, copies)
 	}
 	return out
 }
@@ -190,6 +197,49 @@ func detect[T any](items []T, id func(T) string, describe func([]T) conflict) []
 		out = append(out, c)
 	}
 	return out
+}
+
+func rsIdentity(r ReplicaSet) string       { return identity(r.UID, r.Namespace, r.Name) }
+func ctlIdentity(c Controller) string      { return identity(c.UID, c.Namespace, c.Name) }
+func hpaIdentity(h HPA) string             { return identity(h.UID, "", h.Name) }
+func pdbIdentity(b PDB) string             { return identity(b.UID, "", b.Name) }
+func quotaIdentity(q Quota) string         { return identity(q.UID, "", q.Name) }
+func limitIdentity(l LimitRange) string    { return identity(l.UID, "", l.Name) }
+func eventIdentity(e Event) string         { return identity(e.UID, "", "") }
+func containerIdentity(c Container) string { return c.Name }
+func routeIdentity(r netpath.Route) string { return r.Title }
+
+func anyRelated[T any](items []T, id func(T) string, related func(T) bool) []T {
+	ids := map[string]bool{}
+	for _, it := range items {
+		if related(it) && id(it) != "" {
+			ids[id(it)] = true
+		}
+	}
+	var out []T
+	for _, it := range items {
+		if related(it) || id(it) != "" && ids[id(it)] {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func controllerCopies(in Input) ([]Controller, []Controller) {
+	if in.Controller == nil {
+		return nil, in.Jobs
+	}
+	c := in.Controller
+	copies := []Controller{*c}
+	var others []Controller
+	for _, j := range in.Jobs {
+		if j.Kind == c.Kind && ctlIdentity(j) != "" && ctlIdentity(j) == ctlIdentity(*c) {
+			copies = append(copies, j)
+			continue
+		}
+		others = append(others, j)
+	}
+	return copies, others
 }
 
 func podIdentity(p Pod) string {
@@ -222,7 +272,7 @@ func detectConflicts(f facts) ([]conflict, podSet) {
 	})...)
 	seen := map[string]bool{}
 	for _, p := range f.pods {
-		for _, c := range detect(p.Containers, func(c Container) string { return c.Name }, func(g []Container) conflict {
+		for _, c := range detect(p.Containers, containerIdentity, func(g []Container) conflict {
 			return conflict{links: []LinkID{LinkPods, LinkProbes}, kind: "Container", ns: p.Namespace, name: p.Name + "/" + g[0].Name, uid: p.UID}
 		}) {
 			if key := fmt.Sprint(c); !seen[key] {
@@ -231,7 +281,7 @@ func detectConflicts(f facts) ([]conflict, podSet) {
 			}
 		}
 	}
-	out = append(out, detect(f.events, func(e Event) string { return identity(e.UID, "", "") }, func(g []Event) conflict {
+	out = append(out, detect(f.events, eventIdentity, func(g []Event) conflict {
 		var links []LinkID
 		for _, e := range g {
 			if l := eventLink(e.Reason); !slices.Contains(links, l) {
@@ -240,55 +290,41 @@ func detectConflicts(f facts) ([]conflict, podSet) {
 		}
 		return conflict{links: links, kind: "Event", name: g[0].Reason, uid: g[0].UID}
 	})...)
-	var rs []ReplicaSet
-	for _, r := range f.in.ReplicaSets {
-		if r.OwnerUID != "" && r.OwnerUID == t.UID && r.Namespace == t.Namespace {
-			rs = append(rs, r)
-		}
-	}
-	out = append(out, detect(rs, func(r ReplicaSet) string { return identity(r.UID, r.Namespace, r.Name) }, func(g []ReplicaSet) conflict {
+	rs := anyRelated(f.in.ReplicaSets, rsIdentity, func(r ReplicaSet) bool {
+		return r.OwnerUID != "" && r.OwnerUID == t.UID && r.Namespace == t.Namespace
+	})
+	out = append(out, detect(rs, rsIdentity, func(g []ReplicaSet) conflict {
 		return conflict{links: []LinkID{LinkRollout}, kind: "ReplicaSet", ns: g[0].Namespace, name: g[0].Name, uid: g[0].UID}
 	})...)
-	var jobs []Controller
-	for _, j := range f.in.Jobs {
-		if j.Kind == KindJob && j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace {
-			jobs = append(jobs, j)
-		}
-	}
-	out = append(out, detect(jobs, func(j Controller) string { return identity(j.UID, j.Namespace, j.Name) }, func(g []Controller) conflict {
+	ctlCopies, others := controllerCopies(f.in)
+	jobs := anyRelated(others, ctlIdentity, func(j Controller) bool {
+		return j.Kind == KindJob && j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace
+	})
+	out = append(out, detect(jobs, ctlIdentity, func(g []Controller) conflict {
 		return conflict{links: []LinkID{LinkRollout}, kind: string(KindJob), ns: g[0].Namespace, name: g[0].Name, uid: g[0].UID}
 	})...)
-	if c := f.ctl; c != nil {
-		copies := []Controller{*c}
-		for _, j := range f.in.Jobs {
-			if j.Kind == c.Kind && identity(j.UID, j.Namespace, j.Name) == identity(c.UID, c.Namespace, c.Name) {
-				copies = append(copies, j)
-			}
-		}
-		out = append(out, detect(copies, func(j Controller) string { return identity(j.UID, j.Namespace, j.Name) }, func(g []Controller) conflict {
-			return conflict{links: []LinkID{LinkRollout}, kind: string(c.Kind), ns: c.Namespace, name: c.Name, uid: c.UID}
+	if f.in.Controller != nil {
+		out = append(out, detect(ctlCopies, ctlIdentity, func(g []Controller) conflict {
+			return conflict{links: []LinkID{LinkRollout}, kind: string(g[0].Kind), ns: g[0].Namespace, name: g[0].Name, uid: g[0].UID}
 		})...)
 	}
-	var hpas []HPA
-	for _, h := range f.in.HPAs {
-		if h.TargetKind == string(t.Kind) && h.TargetName == t.Name {
-			hpas = append(hpas, h)
-		}
-	}
-	out = append(out, detect(hpas, func(h HPA) string { return identity(h.UID, "", h.Name) }, func(g []HPA) conflict {
+	hpas := anyRelated(f.in.HPAs, hpaIdentity, func(h HPA) bool {
+		return h.TargetKind == string(t.Kind) && h.TargetName == t.Name
+	})
+	out = append(out, detect(hpas, hpaIdentity, func(g []HPA) conflict {
 		return conflict{links: []LinkID{LinkHPA}, kind: "HorizontalPodAutoscaler", name: g[0].Name, uid: g[0].UID}
 	})...)
-	out = append(out, detect(f.in.PDBs, func(b PDB) string { return identity(b.UID, "", b.Name) }, func(g []PDB) conflict {
+	out = append(out, detect(f.in.PDBs, pdbIdentity, func(g []PDB) conflict {
 		return conflict{links: []LinkID{LinkPDB}, kind: "PodDisruptionBudget", name: g[0].Name, uid: g[0].UID}
 	})...)
-	out = append(out, detect(f.in.Quotas, func(q Quota) string { return identity(q.UID, "", q.Name) }, func(g []Quota) conflict {
+	out = append(out, detect(f.in.Quotas, quotaIdentity, func(g []Quota) conflict {
 		return conflict{links: []LinkID{LinkAdmission}, kind: "ResourceQuota", name: g[0].Name, uid: g[0].UID}
 	})...)
-	out = append(out, detect(f.in.Limits, func(l LimitRange) string { return identity(l.UID, "", l.Name) }, func(g []LimitRange) conflict {
+	out = append(out, detect(f.in.Limits, limitIdentity, func(g []LimitRange) conflict {
 		return conflict{links: []LinkID{LinkAdmission}, kind: "LimitRange", name: g[0].Name, uid: g[0].UID}
 	})...)
 	if f.in.Network != nil {
-		out = append(out, detect(f.in.Network.Routes, func(r netpath.Route) string { return r.Title }, func(g []netpath.Route) conflict {
+		out = append(out, detect(f.in.Network.Routes, routeIdentity, func(g []netpath.Route) conflict {
 			return conflict{links: []LinkID{LinkNetwork}, kind: "Rota", name: g[0].Title}
 		})...)
 	}
@@ -319,14 +355,6 @@ func qualify(l *Link, cs []conflict) {
 	}
 }
 
-func conflictingTitles(routes []netpath.Route) map[string]bool {
-	out := map[string]bool{}
-	for _, g := range groups(routes, func(r netpath.Route) string { return r.Title }) {
-		out[g[0].Title] = true
-	}
-	return out
-}
-
 func distinctBy[T any](items []T, id func(T) string) int {
 	seen := map[string]bool{}
 	for _, it := range items {
@@ -334,4 +362,12 @@ func distinctBy[T any](items []T, id func(T) string) int {
 		seen[k] = true
 	}
 	return len(seen)
+}
+
+func conflictingTitles(routes []netpath.Route) map[string]bool {
+	out := map[string]bool{}
+	for _, g := range groups(routes, func(r netpath.Route) string { return r.Title }) {
+		out[g[0].Title] = true
+	}
+	return out
 }
