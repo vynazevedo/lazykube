@@ -1,6 +1,7 @@
 package appdiag
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -778,6 +779,14 @@ func networkVerdict(r netpath.Route) (string, string) {
 	return "Rede: " + v, ". Tráfego não testado."
 }
 
+func routeKey(r netpath.Route) string {
+	var b strings.Builder
+	for _, st := range r.Steps {
+		fmt.Fprintf(&b, "%q %d %q;", st.Kind, st.Status, st.Evidence)
+	}
+	return b.String()
+}
+
 func firstStep(r netpath.Route) int {
 	for _, want := range []netpath.Status{netpath.StatusBroken, netpath.StatusDraining, netpath.StatusAttention, netpath.StatusUnknown} {
 		for i, st := range r.Steps {
@@ -824,7 +833,9 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 		return l, nil, false
 	}
 	routes := slices.Clone(f.in.Network.Routes)
-	slices.SortStableFunc(routes, func(a, b netpath.Route) int { return strings.Compare(a.Title, b.Title) })
+	slices.SortFunc(routes, func(a, b netpath.Route) int {
+		return cmp.Or(strings.Compare(a.Title, b.Title), strings.Compare(routeKey(a), routeKey(b)))
+	})
 	cut := len(routes) > MaxRoutes
 	if cut {
 		routes = routes[:MaxRoutes]
@@ -832,9 +843,10 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	if cut || f.in.Network.Truncated {
 		l.Coverage = worst(l.Coverage, CoveragePartial)
 	}
+	source := l.Coverage
 	out := make([]RouteVerdict, 0, len(routes))
 	for _, r := range routes {
-		rv := routeVerdict(r, l.Coverage)
+		rv := routeVerdict(r, source)
 		for _, g := range rv.Gaps {
 			l.cite(Evidence{Kind: "Rota", Name: rv.Title, Source: "netpath", Rule: rule("rede-lacuna"), Text: safe("lacuna anterior ou paralela: " + g)})
 		}

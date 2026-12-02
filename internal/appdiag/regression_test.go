@@ -423,3 +423,32 @@ func TestOlderJobFailureStaysAsEvidence(t *testing.T) {
 		t.Fatalf("%+v", l)
 	}
 }
+
+func TestLynxR2RouteOrderAndCoverage(t *testing.T) {
+	good := okRoute("same")
+	gap := okRoute("same")
+	gap.Steps = append([]netpath.Step{{Kind: netpath.StepClass, Status: netpath.StatusUnknown, Evidence: "class unavailable"}}, gap.Steps...)
+	gap.Steps = append(gap.Steps, netpath.Step{Kind: netpath.StepEndpoints, Status: netpath.StatusBroken, Evidence: "no endpoints"})
+	in := healthy()
+	in.Network = &netpath.Report{Routes: []netpath.Route{good, gap}}
+	a := analyze(t, in)
+	in.Network = &netpath.Report{Routes: []netpath.Route{gap, good}}
+	b := analyze(t, in)
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("títulos iguais mudam o relatório: %+v x %+v", a.Routes, b.Routes)
+	}
+	gap.Title, good.Title = "a-gap", "z-good"
+	in.Network = &netpath.Report{Routes: []netpath.Route{gap, good}}
+	c := analyze(t, in)
+	for _, r := range c.Routes {
+		if r.Title == "z-good" && (r.State != StateReady || r.Coverage != CoverageComplete || len(r.Gaps) != 0) {
+			t.Fatalf("rota alheia herdou a lacuna: %+v", r)
+		}
+		if r.Title == "a-gap" && (r.State != StateBroken || r.Coverage != CoveragePartial) {
+			t.Fatalf("rota com lacuna: %+v", r)
+		}
+	}
+	if l := link(t, c, LinkNetwork); l.Coverage != CoveragePartial || !c.Partial {
+		t.Fatalf("o elo agrega a lacuna: %+v", l)
+	}
+}
