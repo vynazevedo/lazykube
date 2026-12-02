@@ -561,7 +561,7 @@ func AggregateCapacity(s CapacitySnapshot, filter []string, now time.Time) Capac
 	nodeRejected, nodeFuture := map[string]bool{}, map[string]bool{}
 	for i, n := range nodes {
 		nv := NodeView{UID: n.UID, Name: n.Name, Ready: n.Ready, Cordoned: n.Unschedulable, Taints: slices.Clone(n.Taints), Pods: nodePods[i], PodsCapacity: n.PodsCapacity, FreshnessKnown: true}
-		if !nv.PodsCapacity.Known || nv.PodsCapacity.Value < 0 {
+		if nv.PodsCapacity.Known && nv.PodsCapacity.Value < 0 {
 			nv.PodsCapacity = Amount{}
 		}
 		for name, c := range map[string]NodeCondition{"Memory": n.MemoryPressure, "Disk": n.DiskPressure, "PID": n.PIDPressure} {
