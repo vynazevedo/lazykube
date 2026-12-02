@@ -853,14 +853,6 @@ func networkVerdict(r netpath.Route) (string, string) {
 	return "Rede: " + v, ". Tráfego não testado."
 }
 
-func routeKey(r netpath.Route) string {
-	var b strings.Builder
-	for _, st := range r.Steps {
-		fmt.Fprintf(&b, "%q %d %q;", st.Kind, st.Status, st.Evidence)
-	}
-	return b.String()
-}
-
 func firstStep(r netpath.Route) int {
 	for _, want := range []netpath.Status{netpath.StatusBroken, netpath.StatusDraining, netpath.StatusAttention, netpath.StatusUnknown} {
 		for i, st := range r.Steps {

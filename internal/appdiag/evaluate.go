@@ -63,13 +63,8 @@ func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	return r, nil
 }
 
-func byName[T any](name func(T) string, uid func(T) string, key func(T) string) func(a, b T) int {
-	return func(a, b T) int {
-		if c := cmp.Or(cmp.Compare(name(a), name(b)), cmp.Compare(uid(a), uid(b))); c != 0 {
-			return c
-		}
-		return cmp.Compare(key(a), key(b))
-	}
+func byName[T any](name func(T) string, uid func(T) string) func(a, b T) int {
+	return func(a, b T) int { return cmp.Or(cmp.Compare(name(a), name(b)), cmp.Compare(uid(a), uid(b))) }
 }
 
 func sortConditions(cs []Condition) []Condition {
@@ -128,69 +123,42 @@ func normalize(in Input) Input {
 		for k := range cs {
 			cs[k] = validContainer(cs[k])
 		}
-		slices.SortFunc(cs, func(a, b Container) int {
-			if c := cmp.Compare(a.Name, b.Name); c != 0 {
-				return c
-			}
-			return cmp.Compare(dumpOf(a), dumpOf(b))
-		})
-		in.Pods[i].Containers = compact(cs, func(c Container) string { return c.Name })
+		in.Pods[i].Containers = sortCompact(cs, func(a, b Container) int { return cmp.Compare(a.Name, b.Name) }, func(c Container) string { return c.Name })
 	}
-	slices.SortFunc(in.Pods, func(a, b Pod) int {
-		if c := cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID)); c != 0 {
-			return c
-		}
-		return cmp.Compare(dumpOf(a), dumpOf(b))
-	})
-	in.Pods = compact(in.Pods, podIdentity)
-	in.Events = slices.Clone(in.Events)
-	slices.SortFunc(in.Events, func(a, b Event) int {
-		if c := cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.UID, b.UID), cmp.Compare(a.InvolvedUID, b.InvolvedUID), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), cmp.Compare(a.FieldPath, b.FieldPath)); c != 0 {
-			return c
-		}
-		return cmp.Compare(dumpOf(a), dumpOf(b))
-	})
-	in.Events = compact(in.Events, func(e Event) string { return e.UID })
+	in.Pods = sortCompact(in.Pods, func(a, b Pod) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID))
+	}, podIdentity)
+	in.Events = sortCompact(in.Events, func(a, b Event) int {
+		return cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.UID, b.UID), cmp.Compare(a.InvolvedUID, b.InvolvedUID), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), cmp.Compare(a.FieldPath, b.FieldPath))
+	}, func(e Event) string { return e.UID })
 	in.ReplicaSets = slices.Clone(in.ReplicaSets)
 	for i := range in.ReplicaSets {
 		validAll(&in.ReplicaSets[i].Replicas, &in.ReplicaSets[i].Ready)
 	}
-	slices.SortFunc(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }, dumpOf[ReplicaSet]))
-	in.ReplicaSets = compact(in.ReplicaSets, func(r ReplicaSet) string { return r.Name + "/" + r.UID })
+	in.ReplicaSets = sortCompact(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }), func(x ReplicaSet) string { return x.Name + "/" + x.UID })
 	in.Jobs = slices.Clone(in.Jobs)
 	for i := range in.Jobs {
 		in.Jobs[i] = *normalController(&in.Jobs[i])
 	}
-	slices.SortFunc(in.Jobs, byName(func(x Controller) string { return x.Name }, func(x Controller) string { return x.UID }, dumpOf[Controller]))
-	in.Jobs = compact(in.Jobs, func(j Controller) string { return j.Name + "/" + j.UID })
+	in.Jobs = sortCompact(in.Jobs, byName(func(x Controller) string { return x.Name }, func(x Controller) string { return x.UID }), func(x Controller) string { return x.Name + "/" + x.UID })
 	in.HPAs = slices.Clone(in.HPAs)
 	for i := range in.HPAs {
 		h := &in.HPAs[i]
 		h.Conditions = sortConditions(h.Conditions)
 		validAll(&h.Min, &h.Max, &h.Current, &h.Desired)
 	}
-	slices.SortFunc(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }, dumpOf[HPA]))
-	in.HPAs = compact(in.HPAs, func(h HPA) string { return h.Name + "/" + h.UID })
+	in.HPAs = sortCompact(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }), func(x HPA) string { return x.Name + "/" + x.UID })
 	in.PDBs = slices.Clone(in.PDBs)
 	for i := range in.PDBs {
 		b := &in.PDBs[i]
 		validAll(&b.DisruptionsAllowed, &b.CurrentHealthy, &b.DesiredHealthy, &b.Expected)
 	}
-	slices.SortFunc(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }, dumpOf[PDB]))
-	in.PDBs = compact(in.PDBs, func(b PDB) string { return b.Name + "/" + b.UID })
-	in.Quotas = slices.Clone(in.Quotas)
-	slices.SortFunc(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }, dumpOf[Quota]))
-	in.Quotas = compact(in.Quotas, func(q Quota) string { return q.Name + "/" + q.UID })
-	in.Limits = slices.Clone(in.Limits)
-	slices.SortFunc(in.Limits, byName(func(x LimitRange) string { return x.Name }, func(x LimitRange) string { return x.UID }, dumpOf[LimitRange]))
-	in.Limits = compact(in.Limits, func(l LimitRange) string { return l.Name + "/" + l.UID })
+	in.PDBs = sortCompact(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }), func(x PDB) string { return x.Name + "/" + x.UID })
+	in.Quotas = sortCompact(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }), func(x Quota) string { return x.Name + "/" + x.UID })
+	in.Limits = sortCompact(in.Limits, byName(func(x LimitRange) string { return x.Name }, func(x LimitRange) string { return x.UID }), func(x LimitRange) string { return x.Name + "/" + x.UID })
 	if in.Network != nil {
 		net := *in.Network
-		net.Routes = slices.Clone(net.Routes)
-		slices.SortFunc(net.Routes, func(a, b netpath.Route) int {
-			return cmp.Or(cmp.Compare(a.Title, b.Title), cmp.Compare(routeKey(a), routeKey(b)))
-		})
-		net.Routes = compact(net.Routes, func(r netpath.Route) string { return r.Title })
+		net.Routes = sortCompact(net.Routes, func(a, b netpath.Route) int { return cmp.Compare(a.Title, b.Title) }, func(r netpath.Route) string { return r.Title })
 		in.Network = &net
 	}
 	return in

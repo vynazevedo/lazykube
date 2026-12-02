@@ -70,6 +70,40 @@ func compact[T any](items []T, key func(T) string) []T {
 	return slices.CompactFunc(items, func(a, b T) bool { return key(a) == key(b) && dumpOf(a) == dumpOf(b) })
 }
 
+type keyed[T any] struct {
+	v    T
+	dump string
+	done bool
+}
+
+func (k *keyed[T]) key() string {
+	if !k.done {
+		k.dump, k.done = dumpOf(k.v), true
+	}
+	return k.dump
+}
+
+func sortCompact[T any](items []T, primary func(a, b T) int, id func(T) string) []T {
+	es := make([]*keyed[T], len(items))
+	for i := range items {
+		es[i] = &keyed[T]{v: items[i]}
+	}
+	slices.SortFunc(es, func(a, b *keyed[T]) int {
+		if c := primary(a.v, b.v); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key(), b.key())
+	})
+	out := make([]T, 0, len(es))
+	for i, e := range es {
+		if i > 0 && id(e.v) == id(es[i-1].v) && e.key() == es[i-1].key() {
+			continue
+		}
+		out = append(out, e.v)
+	}
+	return out
+}
+
 func identity(uid, ns, name string) string {
 	switch {
 	case uid != "":
@@ -82,24 +116,30 @@ func identity(uid, ns, name string) string {
 
 func versions[T any](copies []T) []string {
 	t := reflect.TypeFor[T]()
+	dumps := make([][]string, len(copies))
+	for k, c := range copies {
+		v := reflect.ValueOf(c)
+		dumps[k] = make([]string, t.NumField())
+		for i := range t.NumField() {
+			if t.Field(i).IsExported() {
+				dumps[k][i] = dump(v.Field(i))
+			}
+		}
+	}
 	var fields []int
 	for i := range t.NumField() {
-		if !t.Field(i).IsExported() {
-			continue
-		}
-		first := dump(reflect.ValueOf(copies[0]).Field(i))
-		for _, c := range copies[1:] {
-			if dump(reflect.ValueOf(c).Field(i)) != first {
+		for k := range copies[1:] {
+			if dumps[k+1][i] != dumps[0][i] {
 				fields = append(fields, i)
 				break
 			}
 		}
 	}
 	out := make([]string, len(copies))
-	for k, c := range copies {
+	for k := range copies {
 		parts := make([]string, 0, len(fields))
 		for _, i := range fields {
-			parts = append(parts, t.Field(i).Name+"="+dump(reflect.ValueOf(c).Field(i)))
+			parts = append(parts, t.Field(i).Name+"="+dumps[k][i])
 		}
 		out[k] = fmt.Sprintf("cópia %d de %d: %s", k+1, len(copies), strings.Join(parts, ", "))
 	}
@@ -108,7 +148,7 @@ func versions[T any](copies []T) []string {
 
 func groups[T any](items []T, id func(T) string) [][]T {
 	index := map[string]int{}
-	var out [][]T
+	var all [][]T
 	for _, it := range items {
 		k := id(it)
 		if k == "" {
@@ -116,15 +156,30 @@ func groups[T any](items []T, id func(T) string) [][]T {
 		}
 		i, ok := index[k]
 		if !ok {
-			i = len(out)
+			i = len(all)
 			index[k] = i
-			out = append(out, nil)
+			all = append(all, nil)
 		}
-		if !slices.ContainsFunc(out[i], func(o T) bool { return dumpOf(o) == dumpOf(it) }) {
-			out[i] = append(out[i], it)
+		all[i] = append(all[i], it)
+	}
+	var out [][]T
+	for _, g := range all {
+		if len(g) < 2 {
+			continue
+		}
+		seen := map[string]bool{}
+		var distinct []T
+		for _, it := range g {
+			if d := dumpOf(it); !seen[d] {
+				seen[d] = true
+				distinct = append(distinct, it)
+			}
+		}
+		if len(distinct) > 1 {
+			out = append(out, distinct)
 		}
 	}
-	return slices.DeleteFunc(out, func(g []T) bool { return len(g) < 2 })
+	return out
 }
 
 func detect[T any](items []T, id func(T) string, describe func([]T) conflict) []conflict {
