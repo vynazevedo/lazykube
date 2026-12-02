@@ -21,7 +21,6 @@ type facts struct {
 	events    []Event
 	evCover   Coverage
 	truncated bool
-	conflicts []conflict
 	mixed     podSet
 }
 
@@ -34,29 +33,10 @@ func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	f.conflicts, f.mixed = detectConflicts(f)
-	r := Report{Target: safeTarget(in.Target), Truncated: f.truncated}
-	for _, step := range []func(facts) Link{admission, scheduling, podsLink, probes, rollout} {
-		r.Path = append(r.Path, step(f))
-		if err := ctx.Err(); err != nil {
-			return Report{}, err
-		}
+	r, err := assemble(ctx, in, f, now)
+	if err != nil {
+		return Report{}, err
 	}
-	network, routes, cut := networkLink(f)
-	r.Path = append(r.Path, network)
-	r.Routes = routes
-	r.Truncated = r.Truncated || cut
-	r.Conditions = []Link{hpaLink(f), pdbLink(f)}
-	for i := range r.Path {
-		qualify(&r.Path[i], f.conflicts)
-	}
-	for i := range r.Conditions {
-		qualify(&r.Conditions[i], f.conflicts)
-	}
-	r.Timeline, cut = timeline(f, now)
-	shown := capEvidence(&r) || cut
-	r.Truncated = r.Truncated || shown
-	conclude(&r, shown)
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}

@@ -45,7 +45,7 @@ func entry(kind EntryKind, uid, id string, server, observed time.Time, text stri
 	return Entry{Kind: kind, UID: safe(uid), ID: safe(id), ServerAt: server, ObservedAt: observed, Text: safe(text)}
 }
 
-func timeline(f facts, now time.Time) ([]Entry, bool) {
+func entries(f facts) []Entry {
 	var out []Entry
 	if c := f.ctl; c != nil {
 		if prev := f.in.Previous; prev != nil && prev.UID == c.UID && prev.Namespace == c.Namespace {
@@ -87,7 +87,7 @@ func timeline(f facts, now time.Time) ([]Entry, bool) {
 		w.Preexisting = !f.in.Opened.IsZero() && e.Last.Before(f.in.Opened)
 		out = append(out, w)
 	}
-	return window(out, now)
+	return out
 }
 
 func window(all []Entry, now time.Time) ([]Entry, bool) {

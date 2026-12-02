@@ -408,9 +408,6 @@ func podsLink(f facts) Link {
 			continue
 		}
 		running.add(p)
-		if f.mixed[podID(p)] {
-			continue
-		}
 		switch p.Ready {
 		case condTrue:
 		case condFalse:
@@ -437,10 +434,7 @@ func podsLink(f facts) Link {
 	switch {
 	case len(notReady) > 0:
 		l.Affected = N(int64(len(notReady)))
-		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready.", len(notReady), len(running)))
-		return l
-	case len(f.mixed) > 0:
-		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready conflitante entre cópias em %d pods.", len(f.mixed)))
+		l.set(StateAttention, "pods-ready", fmt.Sprintf("Pods: %d/%d não Ready%s.", len(notReady), len(running), mixedSuffix(f)))
 		return l
 	case len(unread) > 0:
 		l.set(StateUnknown, "pods-ready", fmt.Sprintf("Pods: condição Ready não lida em %d pods.", len(unread)))
@@ -899,7 +893,6 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 		return l, nil, false
 	}
 	routes := f.in.Network.Routes
-	conflicting := conflictingTitles(routes)
 	cut := len(routes) > MaxRoutes
 	if cut {
 		routes = routes[:MaxRoutes]
@@ -911,14 +904,6 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	out := make([]RouteVerdict, 0, len(routes))
 	for _, r := range routes {
 		rv := routeVerdict(r, source)
-		if conflicting[r.Title] {
-			rv.Gaps = append(rv.Gaps, "cópias conflitantes da mesma rota")
-			rv.Coverage = worst(rv.Coverage, CoveragePartial)
-			if rv.State == StateReady {
-				rv.State, rv.Verdict = StateUnknown, "Rede: rota com cópias conflitantes; indeterminado."
-				rv.head, rv.tail = rv.Verdict, ""
-			}
-		}
 		for _, g := range rv.Gaps {
 			l.cite(Evidence{Kind: "Rota", Name: rv.Title, Source: "netpath", Rule: rule("rede-lacuna"), Text: safe("lacuna anterior ou paralela: " + g)})
 		}

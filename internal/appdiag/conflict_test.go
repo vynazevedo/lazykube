@@ -291,7 +291,7 @@ func TestLynxR4ConflictingPodCannotCountFullyReady(t *testing.T) {
 			if l.Text != "Readiness falhou segundo evento em 1 pods; prontidão atual 0/1 Ready, 1 com Ready conflitante entre cópias." || l.Affected != N(1) || l.Observed != N(1) {
 				t.Fatalf("%+v", l)
 			}
-			if pl := link(t, r, LinkPods); pl.State != StateUnknown || pl.Text != "Pods: condição Ready conflitante entre cópias em 1 pods." {
+			if pl := link(t, r, LinkPods); pl.State != StateAttention || pl.Text != "Pods: 1/1 não Ready, 1 com Ready conflitante entre cópias." {
 				t.Fatalf("%+v", pl)
 			}
 		}

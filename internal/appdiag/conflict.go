@@ -363,11 +363,3 @@ func distinctBy[T any](items []T, id func(T) string) int {
 	}
 	return len(seen)
 }
-
-func conflictingTitles(routes []netpath.Route) map[string]bool {
-	out := map[string]bool{}
-	for _, g := range groups(routes, func(r netpath.Route) string { return r.Title }) {
-		out[g[0].Title] = true
-	}
-	return out
-}
