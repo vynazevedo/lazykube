@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"math"
 	"reflect"
 	"unicode"
@@ -29,9 +30,21 @@ const (
 	maxConditions    = 32
 )
 
-type projector struct{ key [32]byte }
+type projector struct {
+	key     [32]byte
+	mac     hash.Hash
+	scratch [maxImageBytes]byte
+	sum     [sha256.Size]byte
+	scan    templateScan
+}
 
-func (p projector) project(obj any) (projection, error) {
+func (p *projector) ready() {
+	if p.mac == nil {
+		p.mac = hmac.New(sha256.New, p.key[:])
+	}
+}
+
+func (p *projector) project(obj any) (projection, error) {
 	switch o := obj.(type) {
 	case *corev1.Secret:
 		return projection{}, ErrForbidden
@@ -86,10 +99,7 @@ func identity(kind Kind, o metav1.Object) (projection, error) {
 	out := projection{kind: kind, uid: uid}
 	name, namespace := o.GetName(), o.GetNamespace()
 	if safeToken(name, 253) && (namespace == "" || safeToken(namespace, 63)) {
-		out.name = name
-		if namespace != "" {
-			out.name = namespace + "/" + name
-		}
+		out.namespace, out.name = namespace, name
 	}
 	if len(o.GetLabels()) > 0 {
 		out.omitted |= OmitLabels
@@ -112,7 +122,7 @@ func safeToken(s string, limit int) bool {
 	return true
 }
 
-func (p projector) pod(o *corev1.Pod) (projection, error) {
+func (p *projector) pod(o *corev1.Pod) (projection, error) {
 	out, err := identity(KindPod, o)
 	if err != nil {
 		return out, err
@@ -227,8 +237,10 @@ func entryLess(a, b imageEntry) bool {
 	return a.image < b.image
 }
 
-func (p projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omission) {
-	t := templateScan{omitted: omitted}
+func (p *projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omission) {
+	p.scan = templateScan{omitted: omitted}
+	t := &p.scan
+	defer clear(t.entries[:])
 	scan := func() {
 		for i := range spec.InitContainers {
 			c := &spec.InitContainers[i]
@@ -267,21 +279,22 @@ func (p projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omi
 			entries[k], entries[k-1] = entries[k-1], entries[k]
 		}
 	}
-	mac := hmac.New(sha256.New, p.key[:])
-	var size [8]byte
+	p.ready()
+	p.mac.Reset()
 	for _, e := range entries {
-		mac.Write([]byte{e.group})
+		p.scratch[0] = e.group
+		p.mac.Write(p.scratch[:1])
 		for _, text := range [2]string{e.name, e.image} {
-			binary.BigEndian.PutUint64(size[:], uint64(len(text)))
-			mac.Write(size[:])
-			mac.Write([]byte(text))
+			binary.BigEndian.PutUint64(p.scratch[:8], uint64(len(text)))
+			p.mac.Write(p.scratch[:8])
+			p.mac.Write(p.scratch[:copy(p.scratch[:], text)])
 		}
 	}
-	copy(out[:], mac.Sum(nil))
+	copy(out[:], p.mac.Sum(p.sum[:0]))
 	return out, t.omitted
 }
 
-func (p projector) workload(kind Kind, o metav1.Object, replicas *int32, selector *metav1.LabelSelector, spec corev1.PodSpec, observed int64) (projection, error) {
+func (p *projector) workload(kind Kind, o metav1.Object, replicas *int32, selector *metav1.LabelSelector, spec corev1.PodSpec, observed int64) (projection, error) {
 	out, err := identity(kind, o)
 	if err != nil {
 		return out, err
@@ -298,7 +311,7 @@ func (p projector) workload(kind Kind, o metav1.Object, replicas *int32, selecto
 	return out, nil
 }
 
-func (p projector) deployment(o *appsv1.Deployment) (projection, error) {
+func (p *projector) deployment(o *appsv1.Deployment) (projection, error) {
 	out, err := p.workload(KindDeployment, o, o.Spec.Replicas, o.Spec.Selector, o.Spec.Template.Spec, o.Status.ObservedGeneration)
 	if err != nil {
 		return out, err
@@ -320,7 +333,7 @@ func (p projector) deployment(o *appsv1.Deployment) (projection, error) {
 	return out, nil
 }
 
-func (p projector) statefulSet(o *appsv1.StatefulSet) (projection, error) {
+func (p *projector) statefulSet(o *appsv1.StatefulSet) (projection, error) {
 	out, err := p.workload(KindStatefulSet, o, o.Spec.Replicas, o.Spec.Selector, o.Spec.Template.Spec, o.Status.ObservedGeneration)
 	if err != nil {
 		return out, err
@@ -333,7 +346,7 @@ func (p projector) statefulSet(o *appsv1.StatefulSet) (projection, error) {
 	return out, nil
 }
 
-func (p projector) daemonSet(o *appsv1.DaemonSet) (projection, error) {
+func (p *projector) daemonSet(o *appsv1.DaemonSet) (projection, error) {
 	desired := o.Status.DesiredNumberScheduled
 	out, err := p.workload(KindDaemonSet, o, &desired, o.Spec.Selector, o.Spec.Template.Spec, o.Status.ObservedGeneration)
 	if err != nil {
@@ -359,7 +372,7 @@ func updateStrategy(s string) Strategy {
 	return StrategyUnrecognized
 }
 
-func (p projector) node(o *corev1.Node) (projection, error) {
+func (p *projector) node(o *corev1.Node) (projection, error) {
 	out, err := identity(KindNode, o)
 	if err != nil {
 		return out, err
@@ -399,7 +412,7 @@ func (p projector) node(o *corev1.Node) (projection, error) {
 	return out, nil
 }
 
-func (p projector) namespace(o *corev1.Namespace) (projection, error) {
+func (p *projector) namespace(o *corev1.Namespace) (projection, error) {
 	out, err := identity(KindNamespace, o)
 	if err != nil {
 		return out, err

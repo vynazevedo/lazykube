@@ -26,9 +26,21 @@ func fixedClock() Clock {
 	return ClockFunc(func() time.Time { return time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC) })
 }
 
+func openUsed(j *Journal) int64 {
+	n, _ := openCost(j.ledger.limit).sum()
+	return n + workCost
+}
+
 func newTestJournal(t *testing.T, budget int64) *Journal {
 	t.Helper()
-	j, err := NewJournal(fixedClock(), Options{Budget: budget})
+	if budget == 0 {
+		budget = DefaultBudget
+	}
+	l, err := newLedger(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +193,7 @@ func TestSecretIsRefusedBeforeAnything(t *testing.T) {
 				t.Fatalf("%T: %v", o, err)
 			}
 		}
-		if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Used != readReserve || u.Forbidden != 2 || len(j.ids) != 0 {
+		if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Used != openUsed(j) || u.Forbidden != 2 || j.ids.live != 0 {
 			t.Fatalf("%T: %+v", o, u)
 		}
 	}
