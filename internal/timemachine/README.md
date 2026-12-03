@@ -238,9 +238,16 @@ e amostrada nos dois processos; uma amostra ausente, de tipo errado, fora da fai
 valor inicial, ou um numero de passos e pontos diferente do esperado, e falha de gate, nunca
 inconclusivo. Cada tentativa (resultado, motivo, ruido dos controles e margens de cada
 historico) e gravada, com ou sem `-v`, numa linha JSON em `$LAZYKUBE_TM_EVIDENCE/<teste>.jsonl`
-(sem a variavel, num diretorio temporario do teste); se a evidencia nao puder ser gravada, a
-rodada falha e nao se repete. No CI a medicao roda com `-json`, e a saida e os arquivos de
-evidencia sao publicados como artifact por SHA, por 30 dias, mesmo quando o passo falha. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
+(sem a variavel, num diretorio temporario do teste). Toda falha dentro da tentativa (filho que
+sai com erro, saida sem medicao, com duas, JSON invalido ou truncado, passos ou pontos
+divergentes entre historico e controle) vira falha de gate com motivo, e a linha e gravada
+antes de o teste falhar; uma tentativa interrompida por `t.Fatal` ou panic tambem deixa sua
+linha, gravada num `defer`, e o panic segue depois. Se a propria evidencia nao puder ser
+gravada, a falha sai pela saida do teste (`-json` no CI), a rodada falha e nao se repete. No CI a medicao roda com `-json`, e a saida e os arquivos de
+evidencia sao publicados como artifact com o SHA do commit revisado (em pull request, o head
+do PR, nao o merge), por 30 dias, mesmo quando o passo falha; antes,
+um passo confere que existem a saida `-json` e um `.jsonl` por teto, cada linha com tentativa e
+resultado, e falha se faltar algum. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
 Upsert, uma copia temporaria da tabela no rehash, ou 96 KiB fora do livro vivos de um passo ao
 seguinte a cada 64 passos (que o gate anterior, contra o pico global do controle, deixava
 passar), a medicao falha. Os pontos e as amostras sao amostras: provam a memoria naqueles

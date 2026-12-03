@@ -342,6 +342,24 @@ func TestMeasureChild(t *testing.T) {
 	if mode == "" {
 		t.Skip("runs only as a measurement subprocess")
 	}
+	switch mode {
+	case "fake-exit":
+		t.Fatal("measurement child failed on purpose")
+	case "fake-none":
+		fmt.Println("no marker here")
+		return
+	case "fake-invalid":
+		fmt.Println(measureMarker + "{not json")
+		return
+	case "fake-truncated":
+		raw, _ := json.Marshal(measureResult{Steps: 3, Points: []int64{1, 2}})
+		fmt.Println(measureMarker + string(raw[:len(raw)/2]))
+		return
+	case "fake-two":
+		fmt.Println(measureMarker + "{}")
+		fmt.Println(measureMarker + "{}")
+		return
+	}
 	limit, err := strconv.ParseInt(os.Getenv(measureLimit), 10, 64)
 	if err != nil {
 		t.Fatal(err)
@@ -358,26 +376,58 @@ func TestMeasureChild(t *testing.T) {
 	fmt.Println(measureMarker + string(raw))
 }
 
-func child(t *testing.T, mode string, limit int64, steps int) measureResult {
-	t.Helper()
+type childRunner func(mode string, limit int64, steps int) (measureResult, error)
+
+func tail(out string) string {
+	const keep = 4096
+	if len(out) > keep {
+		return "..." + out[len(out)-keep:]
+	}
+	return out
+}
+
+func child(mode string, limit int64, steps int) (measureResult, error) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestMeasureChild$", "-test.count=1", "-test.v")
 	cmd.Env = append(os.Environ(), measureMode+"="+mode, measureLimit+"="+strconv.FormatInt(limit, 10), measureSteps+"="+strconv.Itoa(steps), "GOGC="+measureGOGC, "GOMEMLIMIT=off", "KUBECONFIG=/dev/null")
 	var out strings.Builder
 	cmd.Stdout, cmd.Stderr = &out, &out
 	if err := cmd.Run(); err != nil {
-		t.Fatalf("%s %d: %v\n%s", mode, limit, err, out.String())
+		return measureResult{}, fmt.Errorf("the %s child for %d failed: %w\n%s", mode, limit, err, tail(out.String()))
 	}
+	var found []string
 	for line := range strings.Lines(out.String()) {
 		if raw, ok := strings.CutPrefix(strings.TrimSpace(line), measureMarker); ok {
-			var res measureResult
-			if err := json.Unmarshal([]byte(raw), &res); err != nil {
-				t.Fatal(err)
-			}
-			return res
+			found = append(found, raw)
 		}
 	}
-	t.Fatalf("no measurement in\n%s", out.String())
-	return measureResult{}
+	if len(found) != 1 {
+		return measureResult{}, fmt.Errorf("the %s child for %d printed %d measurements, one expected\n%s", mode, limit, len(found), tail(out.String()))
+	}
+	var res measureResult
+	if err := json.Unmarshal([]byte(found[0]), &res); err != nil {
+		return measureResult{}, fmt.Errorf("the %s child for %d printed an unreadable measurement: %w", mode, limit, err)
+	}
+	return res, nil
+}
+
+func measureRound(limit int64, run childRunner, logf func(string, ...any)) verdict {
+	var runs, controlRuns []measureResult
+	for i := range measureRepeats {
+		h, err := run("history", limit, 0)
+		if err != nil {
+			return gateFailed("repetition %d: %v", i, err)
+		}
+		c, err := run("control", limit, h.Steps)
+		if err != nil {
+			return gateFailed("repetition %d: %v", i, err)
+		}
+		if c.Steps != h.Steps || len(c.Points) != len(h.Points) {
+			return gateFailed("repetition %d: the control ran %d steps and %d points, the history %d and %d", i, c.Steps, len(c.Points), h.Steps, len(h.Points))
+		}
+		runs = append(runs, h)
+		controlRuns = append(controlRuns, c)
+	}
+	return judgeRound(limit, runs, controlRuns, logf)
 }
 
 func spread(xs []int64) (mean, lo, hi int64, sd float64) {
@@ -594,12 +644,36 @@ func measureWithEvidence(t *testing.T, round func(attempt int) verdict) verdict 
 	path := evidenceFile(t)
 	t.Logf("evidencia de cada tentativa em %s", path)
 	return repeatInconclusive(measureRounds, func(attempt int) verdict {
-		v := round(attempt)
-		if err := writeEvidence(path, attemptEvidence{Test: t.Name(), Attempt: attempt, Rounds: measureRounds, Outcome: v.kind.String(), Reason: v.reason, Evidence: v.evidence}); err != nil {
-			return gateFailed("the evidence of attempt %d could not be written, so the round proves nothing: %v", attempt, err)
-		}
-		return v
+		return attemptWithEvidence(t, path, attempt, round)
 	}, t.Logf)
+}
+
+func attemptWithEvidence(t *testing.T, path string, attempt int, round func(attempt int) verdict) (v verdict) {
+	t.Helper()
+	written := false
+	defer func() {
+		if written {
+			return
+		}
+		cause := recover()
+		reason := fmt.Sprintf("attempt %d ended without a verdict (t.FailNow or runtime.Goexit)", attempt)
+		if cause != nil {
+			reason = fmt.Sprintf("attempt %d panicked: %v", attempt, cause)
+		}
+		if err := writeEvidence(path, attemptEvidence{Test: t.Name(), Attempt: attempt, Rounds: measureRounds, Outcome: verdictGate.String(), Reason: reason}); err != nil {
+			t.Errorf("%s, and its evidence could not be written either: %v", reason, err)
+		}
+		if cause != nil {
+			panic(cause)
+		}
+	}()
+	v = round(attempt)
+	written = true
+	if err := writeEvidence(path, attemptEvidence{Test: t.Name(), Attempt: attempt, Rounds: measureRounds, Outcome: v.kind.String(), Reason: v.reason, Evidence: v.evidence}); err != nil {
+		t.Errorf("the evidence of attempt %d could not be written: %v", attempt, err)
+		return gateFailed("the evidence of attempt %d could not be written, so the round proves nothing: %v", attempt, err)
+	}
+	return v
 }
 
 func gateFailed(format string, args ...any) verdict {
@@ -733,17 +807,7 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 		t.Run(strconv.FormatInt(limit>>20, 10)+"MiB", func(t *testing.T) {
 			v := measureWithEvidence(t, func(attempt int) verdict {
 				t.Logf("rodada %d", attempt)
-				var runs, controlRuns []measureResult
-				for range measureRepeats {
-					h := child(t, "history", limit, 0)
-					c := child(t, "control", limit, h.Steps)
-					if c.Steps != h.Steps || len(c.Points) != len(h.Points) {
-						t.Fatalf("the control ran %d steps and %d points, the history %d and %d", c.Steps, len(c.Points), h.Steps, len(h.Points))
-					}
-					runs = append(runs, h)
-					controlRuns = append(controlRuns, c)
-				}
-				return judgeRound(limit, runs, controlRuns, t.Logf)
+				return measureRound(limit, child, t.Logf)
 			})
 			if v.kind != verdictPass {
 				t.Fatal(v.reason)
@@ -997,6 +1061,31 @@ func TestEvidenceChild(t *testing.T) {
 	if os.Getenv(evidenceChild) == "" {
 		t.Skip("runs only as the subprocess of TestEvidenceOfEveryAttemptSurvivesWithoutVerbose")
 	}
+	switch os.Getenv(evidenceChild) {
+	case "fatal":
+		measureWithEvidence(t, func(int) verdict {
+			t.Fatal("tentativa interrompida por t.Fatal")
+			return verdict{}
+		})
+		return
+	case "panic":
+		measureWithEvidence(t, func(int) verdict {
+			panic("tentativa interrompida por panic")
+		})
+		return
+	case "unwritable":
+		dir := os.Getenv(measureEvidence)
+		if err := os.Mkdir(filepath.Join(dir, "TestEvidenceChild.jsonl"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		calls := 0
+		v := measureWithEvidence(t, func(int) verdict {
+			calls++
+			return verdict{kind: verdictInconclusive, reason: "ruido"}
+		})
+		t.Logf("chamadas=%d veredito=%s", calls, v.kind)
+		return
+	}
 	noisy := verdict{kind: verdictInconclusive, reason: "fail closed: controles variaram alem da verba", evidence: roundEvidence{Control: controlEvidence{PairedNoise: MeasureAllowance + 1, Allowance: MeasureAllowance}, Runs: []runEvidence{{ObjExcess: -100, LiveExcess: -200, Steps: 7}}}}
 	clean := verdict{evidence: roundEvidence{Control: controlEvidence{PairedNoise: 1, Allowance: MeasureAllowance}, Runs: []runEvidence{{ObjExcess: -300, LiveExcess: -400, Steps: 7}}}}
 	if v := measureWithEvidence(t, func(attempt int) verdict {
@@ -1051,18 +1140,130 @@ func TestEvidenceOfEveryAttemptSurvivesWithoutVerbose(t *testing.T) {
 	}
 }
 
-func TestEvidenceThatCannotBeWrittenFailsTheRound(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv(measureEvidence, dir)
-	if err := os.Mkdir(filepath.Join(dir, "TestEvidenceThatCannotBeWrittenFailsTheRound.jsonl"), 0o750); err != nil {
+func evidenceLines(t *testing.T, path string) []attemptEvidence {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		t.Fatal(err)
 	}
-	calls := 0
-	v := measureWithEvidence(t, func(int) verdict {
-		calls++
-		return verdict{kind: verdictInconclusive, reason: "ruido"}
-	})
-	if v.kind != verdictGate || calls != 1 || !strings.Contains(v.reason, "could not be written") {
-		t.Fatalf("lost evidence is a failure and never repeated: %+v after %d calls", v, calls)
+	var got []attemptEvidence
+	for line := range strings.Lines(string(raw)) {
+		var e attemptEvidence
+		if err := json.Unmarshal([]byte(line), &e); err != nil {
+			t.Fatalf("%v: %q", err, line)
+		}
+		got = append(got, e)
+	}
+	return got
+}
+
+func TestInterruptedAttemptsStillLeaveTheirLine(t *testing.T) {
+	if os.Getenv(evidenceChild) != "" || os.Getenv(measureMode) != "" {
+		t.Skip("inside a subprocess")
+	}
+	for mode, want := range map[string]string{
+		"fatal":      "ended without a verdict",
+		"panic":      "panicked: tentativa interrompida por panic",
+		"unwritable": "could not be written",
+	} {
+		dir := t.TempDir()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestEvidenceChild$", "-test.count=1")
+		cmd.Env = append(os.Environ(), evidenceChild+"="+mode, measureEvidence+"="+dir, "KUBECONFIG=/dev/null")
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("%s: the interrupted attempt still fails the test\n%s", mode, out)
+		}
+		if mode == "unwritable" {
+			if !strings.Contains(string(out), want) || !strings.Contains(string(out), "chamadas=1 veredito=falha de gate") {
+				t.Fatalf("a failed write is reported in the test output and ends the round as a failure, never repeated:\n%s", out)
+			}
+			continue
+		}
+		got := evidenceLines(t, filepath.Join(dir, "TestEvidenceChild.jsonl"))
+		if len(got) != 1 || got[0].Attempt != 1 || got[0].Outcome != "falha de gate" || !strings.Contains(got[0].Reason, want) {
+			t.Fatalf("%s: the attempt left its line before the test failed: %+v\n%s", mode, got, out)
+		}
+		if mode == "panic" && !strings.Contains(string(out), "tentativa interrompida por panic") {
+			t.Fatalf("the panic goes on after the line is written:\n%s", out)
+		}
+	}
+}
+
+func TestChildFailuresAreErrorsNotFatals(t *testing.T) {
+	if raceBuild || os.Getenv(measureMode) != "" {
+		t.Skip("measurement children run in the normal build")
+	}
+	for mode, want := range map[string]string{
+		"fake-exit":      "child for 8388608 failed",
+		"fake-none":      "printed 0 measurements",
+		"fake-two":       "printed 2 measurements",
+		"fake-invalid":   "unreadable measurement",
+		"fake-truncated": "unreadable measurement",
+	} {
+		if _, err := child(mode, 8<<20, 0); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("%s: %v", mode, err)
+		}
+	}
+}
+
+func TestEveryFailedRoundLeavesItsLine(t *testing.T) {
+	if raceBuild || os.Getenv(measureMode) != "" {
+		t.Skip("measurement children run in the normal build")
+	}
+	good := complete(0, 0)
+	cases := map[string]struct {
+		run  childRunner
+		want string
+	}{
+		"history child exits": {func(mode string, limit int64, steps int) (measureResult, error) {
+			if mode == "control" {
+				return good, nil
+			}
+			return child("fake-exit", limit, steps)
+		}, "child for 8388608 failed"},
+		"control child prints nothing": {func(mode string, limit int64, steps int) (measureResult, error) {
+			if mode == "history" {
+				return good, nil
+			}
+			return child("fake-none", limit, steps)
+		}, "printed 0 measurements"},
+		"invalid json": {func(mode string, limit int64, steps int) (measureResult, error) {
+			return child("fake-invalid", limit, steps)
+		}, "unreadable"},
+		"truncated json": {func(mode string, limit int64, steps int) (measureResult, error) {
+			return child("fake-truncated", limit, steps)
+		}, "unreadable"},
+		"steps diverge": {func(mode string, limit int64, steps int) (measureResult, error) {
+			r := complete(0, 0)
+			if mode == "control" {
+				r.Steps++
+			}
+			return r, nil
+		}, "the control ran 3 steps"},
+		"points diverge": {func(mode string, limit int64, steps int) (measureResult, error) {
+			r := complete(0, 0)
+			if mode == "control" {
+				r.Points = append(r.Points, 0)
+			}
+			return r, nil
+		}, "3 points, the history 2 and 2"},
+	}
+	for name, c := range cases {
+		t.Run(strings.ReplaceAll(name, " ", "_"), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(measureEvidence, dir)
+			calls := 0
+			v := measureWithEvidence(t, func(int) verdict {
+				calls++
+				return measureRound(8<<20, c.run, func(string, ...any) {})
+			})
+			if v.kind != verdictGate || calls != 1 || !strings.Contains(v.reason, c.want) {
+				t.Fatalf("a failed round is a gate failure, never repeated: %+v after %d", v, calls)
+			}
+			got := evidenceLines(t, evidenceFile(t))
+			if len(got) != 1 || got[0].Outcome != "falha de gate" || !strings.Contains(got[0].Reason, c.want) {
+				t.Fatalf("the failed attempt left its line with the reason: %+v", got)
+			}
+		})
 	}
 }
