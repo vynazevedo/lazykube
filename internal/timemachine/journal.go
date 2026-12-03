@@ -173,6 +173,7 @@ type Journal struct {
 	retained  int
 	session   uint64
 	slots     [readSlots]*slot
+	consumers [maxConsumers]*Consumer
 	dropped   [kindSlots]uint64
 	refused   [3]uint64
 }
@@ -502,12 +503,19 @@ func (j *Journal) Close(ctx context.Context) error {
 			leases = append(leases, s.owner)
 		}
 	}
+	consumers := j.consumers
+	j.consumers = [maxConsumers]*Consumer{}
 	j.retained = len(leases) + 1
 	j.mu.Unlock()
 	var retention error
 	for _, l := range leases {
 		if err := l.Close(ctx); err != nil {
 			retention = ErrRetention
+		}
+	}
+	for _, c := range consumers {
+		if c != nil {
+			c.drop()
 		}
 	}
 	j.settleClose()

@@ -109,9 +109,9 @@ retomada. `Usage` traz saldo por classe, pico, aviso a partir de 80 por cento e 
 encerramento.
 
 `Close` encerra a sessao: espera se outra sessao do mesmo livro ainda esta encerrando (uma por
-vez), para de gravar, fecha os emprestimos com prazo de 5 s, espera ate 1 s o coletor
-liberar degraus velhos da tabela e devolve tudo ao livro; um degrau que o coletor ainda nao
-liberou segue cobrado ate ser liberado. Um
+vez), para de gravar, fecha os emprestimos com prazo de 5 s, derruba os consumidores
+registrados, espera ate 1 s o coletor liberar degraus velhos da tabela e devolve tudo ao livro;
+um degrau que o coletor ainda nao liberou segue cobrado ate ser liberado. Um
 leitor preso alem do prazo faz `Close` responder `ErrRetention` e a memoria continua cobrada
 ate ele terminar; ai a devolucao acontece sozinha. Uma sessao nova sem espaco para as
 reservas fixas comeca pausada, aguardando.
@@ -119,8 +119,8 @@ reservas fixas comeca pausada, aguardando.
 ## Leitura por emprestimo
 
 Nao ha API que devolva fatia, ponteiro ou string apontando para o journal. Um consumidor
-registrado (`Journal.Register`, com linhas, largura e serializacao maximas, cobradas no
-registro) abre um emprestimo (`Consumer.Open`) num dos 2 slots da sessao; sem slot livre,
+registrado (`Journal.Register`, no maximo 4 por sessao, com linhas, largura e serializacao
+maximas, cobradas no registro) abre um emprestimo (`Consumer.Open`) num dos 2 slots da sessao; sem slot livre,
 `ErrReaders`, sem alocar. `ReadLease.Read(ctx, req, fn)` preenche as paginas A e B do slot
 (no maximo 64 linhas cada, da mais nova para a mais antiga, antes do cursor) e chama `fn`
 com uma `View` valida so durante a funcao. Cada linha (`Row`) e um valor de tamanho fixo sem

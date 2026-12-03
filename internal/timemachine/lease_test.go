@@ -404,3 +404,52 @@ func TestWaitingSessionHasNoReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestConsumersAreBoundedAndDroppedByClose(t *testing.T) {
+	j := newTestJournal(t, 0)
+	spec := ConsumerSpec{Lines: 1, Width: 1}
+	var all []*Consumer
+	for range maxConsumers {
+		c, err := j.Register(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, c)
+	}
+	before := j.Usage().Classes[ClassConsumers]
+	if _, err := j.Register(spec); !errors.Is(err, ErrConsumers) || j.Usage().Classes[ClassConsumers] != before {
+		t.Fatal("a consumer past the limit is refused without charging", err)
+	}
+	if err := all[0].Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	again, err := j.Register(spec)
+	if err != nil {
+		t.Fatal("a closed consumer frees its place", err)
+	}
+	all[0] = again
+	all[1].Post(Message{Generation: 1})
+	if err := j.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range all {
+		c.mu.Lock()
+		kept := c.buf != nil
+		c.mu.Unlock()
+		if kept || c.Buffer() != nil {
+			t.Fatalf("consumer %d keeps its render buffer after the journal closed", i)
+		}
+		if _, ok := c.Take(); ok {
+			t.Fatalf("consumer %d keeps a message after the journal closed", i)
+		}
+		if _, err := c.Open(); !errors.Is(err, ErrConsumerClosed) {
+			t.Fatalf("consumer %d opens after the journal closed: %v", i, err)
+		}
+		if err := c.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := j.ledger.Usage().Used; got != MeasureAllowance {
+		t.Fatalf("every consumer is given back by the journal close: %d", got)
+	}
+}

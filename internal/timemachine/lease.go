@@ -3,6 +3,7 @@ package timemachine
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,10 +16,12 @@ var (
 	ErrRetention      = errors.New("timemachine: retencao atrasada: leitor ativo")
 	ErrConsumerClosed = errors.New("timemachine: consumidor encerrado")
 	ErrRenderSize     = errors.New("timemachine: buffer de render fora dos limites")
+	ErrConsumers      = errors.New("timemachine: consumidores demais registrados")
 )
 
 const (
 	readSlots       = 2
+	maxConsumers    = 4
 	leaseWait       = 5 * time.Second
 	maxRenderLines  = 512
 	maxRenderWidth  = 1024
@@ -142,6 +145,10 @@ func (j *Journal) Register(spec ConsumerSpec) (*Consumer, error) {
 	if j.closed {
 		return nil, ErrClosed
 	}
+	free := slices.Index(j.consumers[:], nil)
+	if free < 0 {
+		return nil, ErrConsumers
+	}
 	charge := spec.charge()
 	r, err := j.account.Reserve(Cost{ClassConsumers: charge})
 	if err != nil {
@@ -150,6 +157,7 @@ func (j *Journal) Register(spec ConsumerSpec) (*Consumer, error) {
 	defer r.Rollback()
 	c := &Consumer{j: j, cost: charge, buf: make([]byte, cost), leases: make([]*ReadLease, 0, readSlots)}
 	r.Commit()
+	j.consumers[free] = c
 	return c, nil
 }
 
@@ -228,11 +236,23 @@ func (c *Consumer) Close(ctx context.Context) error {
 	}
 	c.j.mu.Lock()
 	defer c.j.mu.Unlock()
+	c.mu.Lock()
 	c.buf = nil
+	c.mu.Unlock()
+	if i := slices.Index(c.j.consumers[:], c); i >= 0 {
+		c.j.consumers[i] = nil
+	}
 	if !c.j.closed {
 		err = errors.Join(err, c.j.account.Release(Cost{ClassConsumers: c.cost}))
 	}
 	return err
+}
+
+func (c *Consumer) drop() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed, c.buf, c.leases = true, nil, nil
+	c.pending, c.posted = Message{}, false
 }
 
 type ReadLease struct {
