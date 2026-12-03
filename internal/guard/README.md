@@ -171,11 +171,20 @@ porque o fim de outro stream foi gravado (e falhou) entre o envio e o registro. 
 O mutex e liberado tambem quando `Send`, `Open` ou o `Auditor` entram em panic e o
 chamador recupera: auditoria, checagens e fim de streams seguem. Liberar o mutex nao
 torna conhecido o resultado da tentativa interrompida. Em `Execute` ela continua sem
-registro final. Em `StartActive`, se o panic vem depois da admissao (no `Open` ou no
-registro de `started`), o handle e cancelado, sai das vagas, termina e recebe o registro
-final `unknown`, porque o envio pode ter acontecido; o panic original segue para o
-chamador. Se esse proprio registro tambem entrar em panic, o segundo panic e contido e o
-audit fica bloqueado.
+registro final. Panic dentro do proprio `Auditor` (`Record` ou `Check`), antes ou depois de
+gravar, deixa a persistencia incerta: o audit fica bloqueado como num `AuditFailed`, e as
+proximas acoes e aberturas sao recusadas sem envio; o panic original segue para o chamador.
+Panic do transporte ou do relogio nao bloqueia o audit.
+
+Em `StartActive`, se o panic vem depois da admissao e antes de existir stream (no `Open`),
+o handle e cancelado, sai das vagas, termina e recebe o registro final `unknown`, porque o
+envio pode ter acontecido; o que o `Open` interrompido deixou aberto e responsabilidade do
+backend. Se o `Open` ja devolveu o stream (panic no registro de `started`), cancelar nao
+prova que ele fechou: o handle continua ocupando a vaga e acompanhado pelo `Wait` do
+transporte, o fim e auditado quando acontecer (se o audit nao estiver bloqueado), e o
+`Close` espera por ele no prazo de sempre e o relata em `Unfinished` se nao terminou. Em
+qualquer caso o panic original segue para o chamador; se o registro `unknown` tambem
+entrar em panic, esse segundo panic e contido e o audit fica bloqueado.
 
 Alcance e limites dessa garantia:
 
