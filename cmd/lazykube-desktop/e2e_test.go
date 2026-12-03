@@ -761,7 +761,7 @@ func assertFrameCodeNeverRuns(t *testing.T, s *session, r map[string]any) {
 		}
 		return out
 	}
-	for _, want := range []string{"main:executou", "main:ponte-200", "main:runtime-200", "main:nativo-presente"} {
+	for _, want := range []string{"main:executou", "main:ponte-200", "main:topologia-200", "main:runtime-200", "main:nativo-presente"} {
 		if !slices.Contains(marks, want) {
 			t.Fatalf("positive control: the marker did not record %q in the main document, so its silence in frames proves nothing: %v", want, marks)
 		}
