@@ -152,7 +152,7 @@ func (r *Row) Summary() string {
 
 func (j *Journal) fillRow(i int32, row *Row, cutoff int64) {
 	r := j.record(i)
-	*row = Row{Seq: r.Seq, At: r.At, Object: r.Object, Kind: r.Kind, Op: r.Op, Omitted: r.Omitted}
+	*row = Row{Seq: r.Seq + j.seqBase, At: r.At, Object: r.Object, Kind: r.Kind, Op: r.Op, Omitted: r.Omitted}
 	if r.ref >= 0 {
 		o := j.object(r.ref)
 		if o.nameLen > 0 {

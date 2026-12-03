@@ -72,12 +72,12 @@ func TestRetainedViewExpires(t *testing.T) {
 	l := lease(t, consumer(t, j))
 	s := l.s.Load()
 	var kept View
-	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 3}, B: Page{Limit: 2, Before: 3}}, func(v View) error {
+	err := l.Read(context.Background(), relative(j, ReadRequest{A: Page{Limit: 3}, B: Page{Limit: 2, Before: 3}}), func(v View) error {
 		kept = v
 		if !v.Valid() || v.Session() != j.session || v.Len(SideA) != 3 || v.Len(SideB) != 2 || v.Len(Side(9)) != 0 {
 			t.Fatal(v.Len(SideA), v.Len(SideB))
 		}
-		if r, ok := v.Row(SideB, 0); !ok || r.Seq != 2 || r.Label() != "ns/p1" {
+		if r, ok := v.Row(SideB, 0); !ok || r.Seq != j.seqBase+2 || r.Label() != "ns/p1" {
 			t.Fatal(r.Seq, r.Label())
 		}
 		for _, bad := range []int{-1, 2, MaxPage} {

@@ -169,6 +169,20 @@ uma linha nao revele se o valor mudou. Uma linha ja copiada pelo consumidor ante
 pode ser revogada. O horizonte esconde, nao libera: a memoria continua cobrada ate o
 encerramento.
 
+O horizonte esconde tambem os agregados. `Usage.Records` e `Usage.Objects` contam so os
+registros dentro das 24 h e os objetos com algum registro nelas, pela mesma regra da leitura;
+as recusas (`Forbidden`, `Unsupported`, `Invalid`) e as perdas (`Dropped`, `DroppedBy`) sao
+contadas por hora, em 25 caixas, e so entram as horas que comecaram dentro do horizonte, entao
+o rodape mostra eventos das ultimas 23 a 24 h e nunca alem; um evento sob relogio recuado cai
+na hora mais nova ja vista, nunca numa hora expirada. O numero de sequencia (`Row.Seq`, usado
+como cursor em `Page.Before`) e opaco: cada sessao sorteia uma origem entre 2^32 e 2^62, entao
+a sequencia mantem a ordem e a diferenca entre linhas visiveis, mas nao revela quantos registros
+vieram antes da primeira linha visivel. A contagem visivel e refeita, sob o lock do journal,
+so quando chega registro novo ou quando o registro mais antigo visivel expira; o custo e linear
+nos registros visiveis e nos objetos. Os numeros de memoria (`Used`, `Peak`, o rodape
+"Memoria X de Y") continuam incluindo registros alem do horizonte, porque o horizonte nao
+libera memoria nesta fase: mostram volume, nao contagem nem valores.
+
 A garantia cobre a API do pacote e os consumidores registrados. Codigo do mesmo processo
 ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
 

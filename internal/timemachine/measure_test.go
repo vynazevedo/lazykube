@@ -278,7 +278,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 					_ = l.Read(context.Background(), ReadRequest{A: Page{Limit: MaxPage}, B: Page{Before: cursor, Limit: MaxPage}}, func(v View) error {
 						s.sample()
 						if r, ok := v.Row(SideA, 0); ok {
-							cursor = r.Seq / 2
+							cursor = r.Seq - (r.Seq-j.seqBase)/2
 						}
 						consumers[i].Post(Message{Generation: uint64(step), Cursor: cursor})
 						return nil

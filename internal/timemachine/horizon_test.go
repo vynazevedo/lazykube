@@ -2,10 +2,14 @@ package timemachine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type manualClock struct {
@@ -41,7 +45,7 @@ func visible(t *testing.T, l *ReadLease) []uint64 {
 	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: MaxPage}}, func(v View) error {
 		for i := range v.Len(SideA) {
 			r, _ := v.Row(SideA, i)
-			seqs = append(seqs, r.Seq)
+			seqs = append(seqs, r.Seq-l.j.seqBase)
 		}
 		return nil
 	})
@@ -79,8 +83,8 @@ func TestRecordsOlderThanTheHorizonAreNotRead(t *testing.T) {
 	if got := visible(t, l); len(got) != 0 {
 		t.Fatalf("a clock moved back does not bring expired records back: %v", got)
 	}
-	if j.Usage().Used != used || j.Usage().Records != 2 {
-		t.Fatal("the horizon hides records; it frees nothing in G1")
+	if u := j.Usage(); u.Used != used || j.count != 2 || u.Records != 0 || u.Objects != 0 {
+		t.Fatal("the horizon hides records and their counts; it frees nothing in G1", u.Records, u.Objects)
 	}
 }
 
@@ -121,7 +125,7 @@ func TestStuckReaderLosesRowsAsTheyPassTheHorizon(t *testing.T) {
 		if _, ok := v.Row(SideA, 1); ok {
 			t.Fatal("expired row")
 		}
-		if r, ok := v.Row(SideA, 0); !ok || r.Seq != 2 {
+		if r, ok := v.Row(SideA, 0); !ok || r.Seq != j.seqBase+2 {
 			t.Fatal(r.Seq)
 		}
 		clock.set(start.Add(QueryHorizon + 3*time.Hour))
@@ -174,7 +178,7 @@ func TestDiffNeverReadsAPredecessorPastTheHorizon(t *testing.T) {
 	}
 	clock.set(start.Add(25 * time.Hour))
 	rows := rowsOf(t, l)
-	if len(rows) != 1 || rows[0].Seq != 2 {
+	if len(rows) != 1 || rows[0].Seq != j.seqBase+2 {
 		t.Fatal(rows)
 	}
 	noPastValue(t, rows[0])
@@ -223,7 +227,7 @@ func TestAfterTheHorizonEveryObservationIsRecorded(t *testing.T) {
 		clock.set(start.Add(25 * time.Hour))
 		mustUpsert(t, j, testPod("p", "uid-p", restarts))
 		rows := rowsOf(t, lease(t, consumer(t, j)))
-		if len(rows) != 1 || j.Usage().Records != 2 {
+		if len(rows) != 1 || j.count != 2 || j.Usage().Records != 1 {
 			t.Fatalf("restarts %d: an equal value would be skipped and its absence would reveal the expired one: %d rows", restarts, len(rows))
 		}
 		noPastValue(t, rows[0])
@@ -297,5 +301,113 @@ func TestPredecessorExactlyAtTheHorizonStillDiffs(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCountsShowOnlyWhatIsInsideTheHorizon(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &manualClock{now: start}
+	j := horizonJournal(t, clock)
+	mustUpsert(t, j, testPod("a", "uid-a", 0), testPod("a", "uid-a", 1), testPod("b", "uid-b", 0))
+	clock.set(start.Add(23 * time.Hour))
+	mustUpsert(t, j, testPod("a", "uid-a", 2))
+	if u := j.Usage(); u.Records != 4 || u.Objects != 2 {
+		t.Fatal(u.Records, u.Objects)
+	}
+	clock.set(start.Add(24*time.Hour + time.Nanosecond))
+	if u := j.Usage(); u.Records != 1 || u.Objects != 1 {
+		t.Fatalf("only the record and the object seen in the last 24 h are counted: %d records, %d objects", u.Records, u.Objects)
+	}
+	clock.set(start.Add(time.Hour))
+	if u := j.Usage(); u.Records != 1 || u.Objects != 1 {
+		t.Fatal("a clock moved back does not bring the counts back", u.Records, u.Objects)
+	}
+	clock.set(start.Add(48 * time.Hour))
+	if u := j.Usage(); u.Records != 0 || u.Objects != 0 {
+		t.Fatal(u.Records, u.Objects)
+	}
+	mustUpsert(t, j, testPod("a", "uid-a", 3))
+	if u := j.Usage(); u.Records != 1 || u.Objects != 1 {
+		t.Fatal("a new record is counted at once", u.Records, u.Objects)
+	}
+}
+
+func TestRefusalAndLossCountsExpireWithTheHorizon(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 30, 0, 0, time.UTC)
+	clock := &manualClock{now: start}
+	j := horizonJournal(t, clock)
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", UID: "u"}}
+	if err := j.Upsert(secret); !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+	j.mu.Lock()
+	j.paused = true
+	j.mu.Unlock()
+	_ = j.Upsert(testPod("a", "uid-a", 0))
+	if u := j.Usage(); u.Forbidden != 1 || u.Dropped != 1 || u.DroppedBy[KindPod] != 1 {
+		t.Fatalf("%+v", u)
+	}
+	hourStart := start.Truncate(time.Hour)
+	clock.set(hourStart.Add(QueryHorizon))
+	if u := j.Usage(); u.Forbidden != 1 || u.Dropped != 1 {
+		t.Fatal("counted by the hour: the hour that began 24 h ago is still inside", u.Forbidden, u.Dropped)
+	}
+	clock.set(hourStart.Add(QueryHorizon + time.Nanosecond))
+	if u := j.Usage(); u.Forbidden != 0 || u.Dropped != 0 || u.DroppedBy != ([kindSlots]uint64{}) {
+		t.Fatalf("an hour that began more than 24 h ago is never counted, even if part of it is newer: %+v", u)
+	}
+	clock.set(start)
+	if u := j.Usage(); u.Forbidden != 0 || u.Dropped != 0 {
+		t.Fatal("a clock moved back does not bring the counts back")
+	}
+	if err := j.Upsert(secret); !errors.Is(err, ErrForbidden) {
+		t.Fatal(err)
+	}
+	if u := j.Usage(); u.Forbidden != 1 {
+		t.Fatal("an event under a clock moved back is counted in the newest hour seen, never in an expired one", u.Forbidden)
+	}
+}
+
+func TestTalliesCoverTheHorizonWithoutWrapping(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := &manualClock{now: start}
+	j := horizonJournal(t, clock)
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", UID: "u"}}
+	for h := range 30 {
+		clock.set(start.Add(time.Duration(h) * time.Hour))
+		_ = j.Upsert(secret)
+	}
+	if u := j.Usage(); u.Forbidden != 25 {
+		t.Fatalf("on the hour, the 25 hours that began at or after the cutoff are counted and no more: %d", u.Forbidden)
+	}
+	clock.set(start.Add(29*time.Hour + time.Minute))
+	if u := j.Usage(); u.Forbidden != 24 {
+		t.Fatalf("inside an hour, only the 24 hours that began after the cutoff: %d", u.Forbidden)
+	}
+}
+
+func TestSequenceIsOpaque(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	seen := map[uint64]bool{}
+	for range 8 {
+		clock := &manualClock{now: start}
+		j := horizonJournal(t, clock)
+		mustUpsert(t, j, testPod("a", "uid-a", 0), testPod("a", "uid-a", 1))
+		rows := rowsOf(t, lease(t, consumer(t, j)))
+		if len(rows) != 2 || rows[0].Seq != rows[1].Seq+1 || rows[1].Seq <= seqFloor || rows[1].Seq > seqFloor+seqSpread {
+			t.Fatalf("rows keep their order but the first one is not numbered from 1: %d %d", rows[0].Seq, rows[1].Seq)
+		}
+		seen[rows[1].Seq] = true
+		older, err := readRows(j, ReadRequest{A: Page{Before: rows[0].Seq - j.seqBase, Limit: 1}})
+		if err != nil || len(older[0]) != 1 || older[0][0].Seq != rows[1].Seq-j.seqBase {
+			t.Fatal("the opaque sequence still works as a cursor", older, err)
+		}
+		below, err := readRows(j, ReadRequest{A: Page{Before: 1, Limit: 1}})
+		if err != nil || len(below[0]) != 0 {
+			t.Fatal(below, err)
+		}
+	}
+	if len(seen) < 8 {
+		t.Fatal("each session draws its own origin", seen)
 	}
 }

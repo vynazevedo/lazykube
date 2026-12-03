@@ -76,9 +76,10 @@ func TestLossCountersSaturate(t *testing.T) {
 	j := newTestJournal(t, MinBudget())
 	j.mu.Lock()
 	j.paused = true
-	j.dropped[KindPod] = math.MaxUint64 - 1
-	j.dropped[KindNode] = 5
-	j.refused[0] = math.MaxUint64
+	t0 := j.tally()
+	t0.dropped[KindPod] = math.MaxUint64 - 1
+	t0.dropped[KindNode] = 5
+	t0.refused[0] = math.MaxUint64
 	j.mu.Unlock()
 	for range 3 {
 		_ = j.Upsert(testPod("a", "uid-a", 0))
@@ -92,7 +93,7 @@ func TestLossCountersSaturate(t *testing.T) {
 		t.Fatal("saturate")
 	}
 	j.drop(Kind(200))
-	if j.dropped[KindUnknown] != 1 {
+	if j.tally().dropped[KindUnknown] != 1 {
 		t.Fatal("an unknown kind is counted as other, never by its value")
 	}
 }

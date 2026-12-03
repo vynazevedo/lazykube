@@ -175,9 +175,32 @@ type Journal struct {
 	session   uint64
 	slots     [readSlots]*slot
 	consumers [maxConsumers]*Consumer
-	dropped   [kindSlots]uint64
-	refused   [3]uint64
 	horizon   int64
+	seqBase   uint64
+	tallies   [tallyHours]tally
+	seen      shown
+}
+
+const (
+	tallyHours = 25
+	hourNanos  = int64(time.Hour)
+	seqSpread  = 1 << 62
+	seqFloor   = 1 << 32
+)
+
+type tally struct {
+	hour    int64
+	set     bool
+	dropped [kindSlots]uint64
+	refused [3]uint64
+}
+
+type shown struct {
+	valid   bool
+	count   int
+	oldest  int64
+	records int
+	objects int
 }
 
 var (
@@ -257,6 +280,11 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 		return nil, err
 	}
 	key := sipKey{binary.LittleEndian.Uint64(sip[:8]), binary.LittleEndian.Uint64(sip[8:])}
+	var origin [8]byte
+	if _, err := rand.Read(origin[:]); err != nil {
+		return nil, err
+	}
+	j.seqBase = binary.LittleEndian.Uint64(origin[:])%seqSpread + seqFloor
 	var session [8]byte
 	if _, err := rand.Read(session[:]); err != nil {
 		return nil, err
@@ -356,13 +384,41 @@ func hasMetadata(obj any) bool {
 func (j *Journal) refuse(err error) error {
 	switch {
 	case errors.Is(err, ErrForbidden):
-		j.refused[0] = saturate(j.refused[0])
+		t := j.tally()
+		t.refused[0] = saturate(t.refused[0])
 	case errors.Is(err, ErrUnsupported):
-		j.refused[1] = saturate(j.refused[1])
+		t := j.tally()
+		t.refused[1] = saturate(t.refused[1])
 	default:
-		j.refused[2] = saturate(j.refused[2])
+		t := j.tally()
+		t.refused[2] = saturate(t.refused[2])
 	}
 	return err
+}
+
+func (j *Journal) tally() *tally {
+	cutoff := j.cutoffLocked()
+	hour := max(floorHour(j.clock.Now().UnixNano()), floorHour(cutoff-1)+1)
+	t := &j.tallies[(hour%tallyHours+tallyHours)%tallyHours]
+	if !t.set || t.hour != hour {
+		*t = tally{hour: hour, set: true}
+	}
+	return t
+}
+
+func floorHour(ns int64) int64 {
+	hour := ns / hourNanos
+	if ns < 0 && ns%hourNanos != 0 {
+		hour--
+	}
+	return hour
+}
+
+func add(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
 }
 
 func saturate(n uint64) uint64 {
@@ -389,7 +445,8 @@ func (j *Journal) drop(kind Kind) {
 	if i >= kindSlots {
 		i = int(KindUnknown)
 	}
-	j.dropped[i] = saturate(j.dropped[i])
+	t := j.tally()
+	t.dropped[i] = saturate(t.dropped[i])
 }
 
 func (j *Journal) observe(op Op, p projection) error {
@@ -539,6 +596,7 @@ func (j *Journal) Close(ctx context.Context) error {
 	j.pausedAt = j.clock.Now()
 	j.chunks, j.objects, j.ids.entries = nil, nil, nil
 	j.count, j.nobjects, j.ids.live, j.ids.dead = 0, 0, 0, 0
+	j.seen = shown{}
 	var leases []*ReadLease
 	for _, s := range j.slots {
 		if s != nil && s.owner != nil {
@@ -616,7 +674,10 @@ func (j *Journal) fill(s *slot, req ReadRequest) uint64 {
 		limit := min(max(page.Limit, 0), MaxPage)
 		top := j.count
 		if page.Before > 0 {
-			top = int(min(page.Before-1, uint64(j.count)))
+			top = 0
+			if page.Before > j.seqBase {
+				top = int(min(page.Before-j.seqBase-1, uint64(j.count)))
+			}
 		}
 		n := 0
 		for i := top - 1; i >= 0 && n < limit; i-- {
@@ -636,14 +697,41 @@ func (j *Journal) Usage() Usage {
 	defer j.mu.Unlock()
 	classes, used, peak := j.account.snapshot()
 	budget := j.ledger.limit - MeasureAllowance
-	u := Usage{Budget: budget, Used: used, Peak: peak, Classes: classes, Warning: used >= budget/5*4, Records: j.count, Objects: j.nobjects, Synthetic: j.synthetic,
-		Paused: j.paused, PausedAt: j.pausedAt, Reason: j.reason, Retaining: j.closed && j.retained > 0, DroppedBy: j.dropped, Forbidden: j.refused[0], Unsupported: j.refused[1], Invalid: j.refused[2]}
-	for _, n := range j.dropped {
-		if u.Dropped > math.MaxUint64-n {
-			u.Dropped = math.MaxUint64
-			break
+	cutoff := j.cutoffLocked()
+	records, objects := j.visibleLocked(cutoff)
+	u := Usage{Budget: budget, Used: used, Peak: peak, Classes: classes, Warning: used >= budget/5*4, Records: records, Objects: objects, Synthetic: j.synthetic,
+		Paused: j.paused, PausedAt: j.pausedAt, Reason: j.reason, Retaining: j.closed && j.retained > 0}
+	for _, t := range j.tallies {
+		if !t.set || t.hour*hourNanos < cutoff {
+			continue
 		}
-		u.Dropped += n
+		for k, n := range t.dropped {
+			u.DroppedBy[k] = add(u.DroppedBy[k], n)
+			u.Dropped = add(u.Dropped, n)
+		}
+		u.Forbidden, u.Unsupported, u.Invalid = add(u.Forbidden, t.refused[0]), add(u.Unsupported, t.refused[1]), add(u.Invalid, t.refused[2])
 	}
 	return u
+}
+
+func (j *Journal) visibleLocked(cutoff int64) (records, objects int) {
+	if j.seen.valid && j.seen.count == j.count && cutoff <= j.seen.oldest {
+		return j.seen.records, j.seen.objects
+	}
+	from, oldest := j.count, int64(math.MaxInt64)
+	for from > 0 {
+		at := j.slot(from - 1).At
+		if at < cutoff {
+			break
+		}
+		oldest = min(oldest, at)
+		from--
+	}
+	for ref := range j.nobjects {
+		if int(j.object(int32(ref)).last) >= from {
+			objects++
+		}
+	}
+	j.seen = shown{valid: true, count: j.count, oldest: oldest, records: j.count - from, objects: objects}
+	return j.seen.records, j.seen.objects
 }
