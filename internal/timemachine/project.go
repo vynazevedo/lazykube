@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"reflect"
 	"unicode"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -64,6 +65,9 @@ func (p projector) project(obj any) (projection, error) {
 		}
 		return p.namespace(o)
 	case runtime.Object:
+		if v := reflect.ValueOf(o); v.Kind() == reflect.Pointer && v.IsNil() {
+			return projection{}, ErrInvalid
+		}
 		if o != nil {
 			if gvk := o.GetObjectKind().GroupVersionKind(); gvk.Group == "" && gvk.Kind == "Secret" {
 				return projection{}, ErrForbidden

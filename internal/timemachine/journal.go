@@ -8,6 +8,7 @@ import (
 	"time"
 	"unsafe"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -151,10 +152,17 @@ func (j *Journal) Delete(obj any) error {
 	switch {
 	case err == nil:
 		return j.observe(OpDelete, p)
-	case tombstone && !errors.Is(err, ErrForbidden):
+	case tombstone && errors.Is(err, ErrInvalid):
+		return j.gap()
+	case tombstone && errors.Is(err, ErrUnsupported) && !hasMetadata(obj):
 		return j.gap()
 	}
 	return j.refuse(err)
+}
+
+func hasMetadata(obj any) bool {
+	_, ok := obj.(metav1.Object)
+	return ok
 }
 
 func (j *Journal) refuse(err error) error {
