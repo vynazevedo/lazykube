@@ -35,13 +35,21 @@ Antes de qualquer outro trabalho, `Build` filtra cada lista pelo namespace do al
 e IngressClasses nao tem namespace) e valida a identidade de cada item: nome nao
 vazio, ate 253 bytes (namespace ate 63), UID ate 128 bytes, sem espaco, controle,
 formatacao Unicode, `/` ou `:` (o que tambem o mantem igual ao texto sanitizado). Item fora do
-contrato e descartado e conta como lacuna; o grafo fica `Partial`. Toda lista que
+contrato e descartado e conta como lacuna; o grafo fica `Partial` e a fonte daquele
+tipo cai para parcial, entao nada e dado como ausente por causa de um item
+descartado (ConfigMap, Secret, PVC e node ausentes viram indeterminados, nao
+quebrados). Linha de rede descartada vira uma linha sem conteudo no conjunto do
+netpath, que assim tambem deixa de afirmar ausencia; ela nao vira no. Nome de
+referencia de pod fora do contrato rebaixa a fonte do tipo para parcial. Toda lista que
 entra em appdiag ou netpath passa por aqui, inclusive eventos, Jobs, quotas e
 LimitRanges.
 
 Tamanho tambem faz parte do contrato. Cada item e medido por uma caminhada limitada
-(strings, slices e mapas aninhados) que para ao passar de `MaxItemBytes` (64 KiB);
-item maior e descartado sem ser serializado. A soma dos itens admitidos tem teto de
+que calcula um teto do JSON que `encoding/json` produziria: cada rune de string conta
+o seu escape (controle, `<`, `>`, `&`, U+2028, U+2029 e byte invalido valem 6; aspas e
+barra valem 2), mais nomes de campo, separadores, numeros e `time.Time`. A caminhada
+para ao passar de `MaxItemBytes` (64 KiB) e devolve "infinito"; item assim e
+descartado sem ser serializado. A soma dos itens admitidos tem teto de
 `MaxInputBytes` (64 MiB); lista com mais de `MaxInputRows` itens no namespace ou que
 estoura a soma nao e lida: a fonte vira desconhecida e o grafo fica `Partial` e
 `Truncated`. Cobertura fora do enum, revisao de fonte fora do contrato e estado de
@@ -58,7 +66,7 @@ para desenhar e ligar arestas, nao para autorizar acao.
 Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado
 antes de crescer: pares seletor e pod de Services e PDBs (cobrados por grupo de
 copias, antes de avaliar qualquer copia), referencias de pod, bytes serializados para
-comparar copias (`maxDumpBytes`, 8 MiB, medidos antes de serializar e gastos em ordem
+comparar copias (`maxDumpBytes`, 8 MiB, cobrados pelo teto do JSON antes de serializar e gastos em ordem
 de identidade, nunca de chegada), copias por identidade
 (`maxCopies`), nos e arestas intermediarios (16 vezes os limites de saida). Ao
 esgotar, a fase para de forma deterministica e o grafo fica `Partial` e `Truncated`
