@@ -183,8 +183,10 @@ type Journal struct {
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
 	objectChunkCost = int64(unsafe.Sizeof([chunkObjects]object{}))
-	workCost        = allocCost(int64(unsafe.Sizeof(Journal{}))) + macCost + allocCost(int64(unsafe.Sizeof(Account{}))) + closureCost
-	lossCost        = recordChunkCost
+	recordCharge    = recordChunkCost + cleanupCost
+	objectCharge    = objectChunkCost + cleanupCost
+	workCost        = allocCost(int64(unsafe.Sizeof(Journal{}))) + macCost + allocCost(int64(unsafe.Sizeof(Account{}))) + closureCost + 2*cleanupCost
+	lossCost        = recordCharge
 )
 
 func allocCost(n int64) int64 {
@@ -204,8 +206,8 @@ func indexes(limit int64) (int, int) {
 func openCost(limit int64) Cost {
 	records, objects := indexes(limit)
 	return Cost{
-		ClassRecords: allocCost(int64(records) * pointerCost),
-		ClassObjects: allocCost(int64(objects) * pointerCost),
+		ClassRecords: allocCost(int64(records)*pointerCost) + cleanupCost,
+		ClassObjects: allocCost(int64(objects)*pointerCost) + cleanupCost,
 		ClassRead:    readSlots * slotCost,
 		ClassLoss:    lossCost,
 	}
@@ -213,7 +215,7 @@ func openCost(limit int64) Cost {
 
 func firstUseCost() int64 {
 	step, _ := stepCost(firstStep)
-	return recordChunkCost + objectChunkCost + step
+	return recordCharge + objectCharge + step
 }
 
 func MinBudget() int64 {
@@ -263,7 +265,7 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 	j.ids = idTable{hash: func(s string) uint64 { return siphash(key, s) }, match: j.matches}
 	j.proj.ready()
 	work.Commit()
-	if err := hold(account, j, Cost{ClassWork: workCost}); err != nil {
+	if err := hold(account, j, ClassWork, workCost); err != nil {
 		return nil, err
 	}
 	runtime.AddCleanup(j, closeAbandoned, account)
@@ -282,11 +284,11 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 	}
 	r.Commit()
 	held := []error{
-		hold(account, unsafe.SliceData(j.chunks), Cost{ClassRecords: open[ClassRecords]}),
-		hold(account, unsafe.SliceData(j.objects), Cost{ClassObjects: open[ClassObjects]}),
+		hold(account, unsafe.SliceData(j.chunks), ClassRecords, open[ClassRecords]),
+		hold(account, unsafe.SliceData(j.objects), ClassObjects, open[ClassObjects]),
 	}
 	for _, s := range j.slots {
-		held = append(held, hold(account, s, Cost{ClassRead: slotCost}))
+		held = append(held, hold(account, s, ClassRead, slotCost))
 	}
 	if err := errors.Join(held...); err != nil {
 		return nil, err
@@ -300,9 +302,7 @@ func closeAbandoned(a *Account) {
 
 func (j *Journal) keep(chunk *[chunkRecords]Record, class Class) error {
 	j.chunks = append(j.chunks, chunk)
-	var c Cost
-	c[class] = recordChunkCost
-	return hold(j.account, chunk, c)
+	return hold(j.account, chunk, class, recordCharge)
 }
 
 func (j *Journal) matches(ref int32, uid string) bool {
@@ -407,10 +407,10 @@ func (j *Journal) observe(op Op, p projection) error {
 	}
 	var cost Cost
 	if !known && j.nobjects%chunkObjects == 0 {
-		cost[ClassObjects] = objectChunkCost
+		cost[ClassObjects] = objectCharge
 	}
 	if j.count%chunkRecords == 0 {
-		cost[ClassRecords] = recordChunkCost
+		cost[ClassRecords] = recordCharge
 	}
 	if (cost[ClassObjects] > 0 && len(j.objects) == cap(j.objects)) || (cost[ClassRecords] > 0 && len(j.chunks) == cap(j.chunks)) {
 		return j.pause(PauseBudget, p.kind)
@@ -436,7 +436,7 @@ func (j *Journal) observe(op Op, p projection) error {
 			chunk := new([chunkObjects]object)
 			j.objects = append(j.objects, chunk)
 			r.Commit()
-			if err := hold(j.account, chunk, Cost{ClassObjects: objectChunkCost}); err != nil {
+			if err := hold(j.account, chunk, ClassObjects, objectCharge); err != nil {
 				return j.pause(PauseBudget, p.kind)
 			}
 		}
@@ -470,7 +470,7 @@ func (j *Journal) gap() error {
 		if len(j.chunks) == cap(j.chunks) {
 			return j.pause(PauseBudget, KindUnknown)
 		}
-		cost[ClassRecords] = recordChunkCost
+		cost[ClassRecords] = recordCharge
 	}
 	r, err := j.account.Reserve(cost)
 	if err != nil {

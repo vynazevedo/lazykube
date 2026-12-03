@@ -109,7 +109,8 @@ Nada volta ao livro antes de o coletor liberar a memoria. Cada alocacao que pode
 uma chamada (blocos de registros e de objetos, indices, degraus da tabela, slots, o journal,
 cada consumidor, seu buffer e cada emprestimo) fica presa a um `runtime.AddCleanup` desde que
 e criada e so e descontada quando o coletor a libera, mesmo depois do `Close` da sessao ou do
-consumidor. Quem guarda um buffer, um consumidor ou um emprestimo mantem a cobranca e, se
+consumidor. O proprio `AddCleanup` aloca no heap (cerca de 40 bytes, medidos por teste); cada
+alocacao presa e cobrada com mais 64 bytes por isso. Quem guarda um buffer, um consumidor ou um emprestimo mantem a cobranca e, se
 insistir, esgota o livro; um journal abandonado sem `Close` devolve tudo quando e coletado. O
 buffer tem no minimo 16 bytes para nao cair no alocador de objetos minusculos, onde o cleanup
 nao tem prazo. A projecao no escritor nao aloca

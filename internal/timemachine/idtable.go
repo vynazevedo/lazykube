@@ -35,7 +35,7 @@ func stepCost(capacity int) (int64, bool) {
 	if capacity <= 0 || capacity > lastStep || int64(capacity) > math.MaxInt64/entryCost {
 		return 0, false
 	}
-	return int64(capacity) * entryCost, true
+	return int64(capacity)*entryCost + cleanupCost, true
 }
 
 type idTable struct {
@@ -168,7 +168,7 @@ func (t *idTable) grow(a *Account, probed bool) error {
 		}
 		entries := make([]tableEntry, capacity)
 		r.Commit()
-		if err := hold(a, &entries[0], Cost{ClassIdentity: cost}); err != nil {
+		if err := hold(a, &entries[0], ClassIdentity, cost); err != nil {
 			return err
 		}
 		if t.rehash(entries) {

@@ -227,7 +227,7 @@ func TestStepCostIsChecked(t *testing.T) {
 			t.Fatal(n)
 		}
 	}
-	if c, ok := stepCost(lastStep); !ok || c != int64(lastStep)*entryCost {
+	if c, ok := stepCost(lastStep); !ok || c != int64(lastStep)*entryCost+cleanupCost {
 		t.Fatal(c)
 	}
 	full := &idTable{hash: keyed, entries: make([]tableEntry, lastStep)}

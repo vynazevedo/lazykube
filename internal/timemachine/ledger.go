@@ -204,22 +204,32 @@ func (a *Account) Release(c Cost) error {
 	return nil
 }
 
+const cleanupCost = 64
+
 var historyClasses = []Class{ClassRecords, ClassObjects, ClassIdentity, ClassRead, ClassLoss}
 
 type held struct {
 	account *Account
-	cost    Cost
+	amount  int64
+	class   Class
 }
 
 func releaseHeld(h held) {
-	h.account.collected(h.cost)
+	var c Cost
+	c[h.class] = h.amount
+	h.account.collected(c)
 }
 
-func hold[T any](a *Account, p *T, c Cost) error {
+func hold[T any](a *Account, p *T, class Class, amount int64) error {
+	if class >= ClassMeasure {
+		return ErrCost
+	}
+	var c Cost
+	c[class] = amount
 	if err := a.await(c); err != nil {
 		return err
 	}
-	runtime.AddCleanup(p, releaseHeld, held{a, c})
+	runtime.AddCleanup(p, releaseHeld, held{a, amount, class})
 	return nil
 }
 

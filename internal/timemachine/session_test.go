@@ -122,7 +122,7 @@ func TestCollidingIdentitiesPauseWithoutLosingHistory(t *testing.T) {
 			if n != probeLimit || j.ids.capacity() != lastStep {
 				t.Fatal(n, j.ids.capacity())
 			}
-			identitySettles(t, j.account, int64(lastStep)*entryCost)
+			identitySettles(t, j.account, int64(lastStep)*entryCost+cleanupCost)
 		}
 		for i := range n {
 			if _, ok := j.ids.lookup(fmt.Sprintf("uid-%d", i)); !ok {
@@ -253,7 +253,7 @@ func TestChunksAreChargedWhatTheAllocatorGives(t *testing.T) {
 	}{
 		"records":  {recordChunkCost, func() any { return new([chunkRecords]Record) }},
 		"objects":  {objectChunkCost, func() any { return new([chunkObjects]object) }},
-		"step":     {mustStepCost(firstStep * 4), func() any { return &make([]tableEntry, firstStep*4)[0] }},
+		"step":     {mustStepCost(firstStep*4) - cleanupCost, func() any { return &make([]tableEntry, firstStep*4)[0] }},
 		"slot":     {allocCost(int64(unsafe.Sizeof(slot{}))), func() any { return &slot{} }},
 		"consumer": {allocCost(4096), func() any { return &make([]byte, 4096)[0] }},
 	} {
@@ -261,6 +261,22 @@ func TestChunksAreChargedWhatTheAllocatorGives(t *testing.T) {
 			t.Errorf("%s: the allocator gives %d bytes, the ledger charges %d", name, got, tc.cost)
 		}
 	}
+	targets := make([]*[64]byte, 256)
+	for i := range targets {
+		targets[i] = new([64]byte)
+	}
+	a := testLedger(t, 8<<20).open()
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for _, p := range targets {
+		runtime.AddCleanup(p, releaseHeld, held{a, 1, ClassRecords})
+	}
+	runtime.ReadMemStats(&after)
+	if got := int64(after.HeapAlloc-before.HeapAlloc) / int64(len(targets)); got > cleanupCost {
+		t.Errorf("each cleanup allocates %d bytes on the heap, the ledger charges %d", got, cleanupCost)
+	}
+	runtime.KeepAlive(targets)
 	for _, n := range []int64{1, 8, 9, 4000, 32768, 32769, 40000} {
 		if c := allocCost(n); c < n || (n > smallAlloc && c%allocPage != 0) {
 			t.Fatal(n, c)

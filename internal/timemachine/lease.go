@@ -63,9 +63,9 @@ type slot struct {
 }
 
 var (
-	slotCost   = allocCost(int64(unsafe.Sizeof(slot{}))) + chanCost
-	leaseCost  = allocCost(int64(unsafe.Sizeof(ReadLease{})))
-	handleCost = allocCost(int64(unsafe.Sizeof(Consumer{}))) + allocCost(readSlots*pointerCost)
+	slotCost   = allocCost(int64(unsafe.Sizeof(slot{}))) + chanCost + cleanupCost
+	leaseCost  = allocCost(int64(unsafe.Sizeof(ReadLease{}))) + cleanupCost
+	handleCost = allocCost(int64(unsafe.Sizeof(Consumer{}))) + allocCost(readSlots*pointerCost) + cleanupCost
 )
 
 const minBuffer = 16
@@ -157,7 +157,7 @@ func (s ConsumerSpec) cost() (int64, bool) {
 
 func (s ConsumerSpec) bufferCost() int64 {
 	n, _ := s.cost()
-	return allocCost(max(n, minBuffer))
+	return allocCost(max(n, minBuffer)) + cleanupCost
 }
 
 func (s ConsumerSpec) charge() int64 {
@@ -195,10 +195,10 @@ func (j *Journal) Register(spec ConsumerSpec) (*Consumer, error) {
 	defer r.Rollback()
 	c := &Consumer{j: j, buf: make([]byte, cost, max(cost, minBuffer)), leases: make([]*ReadLease, 0, readSlots)}
 	r.Commit()
-	if err := hold(j.account, c, Cost{ClassConsumers: handleCost}); err != nil {
+	if err := hold(j.account, c, ClassConsumers, handleCost); err != nil {
 		return nil, err
 	}
-	if err := hold(j.account, unsafe.SliceData(c.buf), Cost{ClassConsumers: spec.bufferCost()}); err != nil {
+	if err := hold(j.account, unsafe.SliceData(c.buf), ClassConsumers, spec.bufferCost()); err != nil {
 		return nil, err
 	}
 	j.consumers[free] = c
@@ -252,7 +252,7 @@ func (c *Consumer) Open() (*ReadLease, error) {
 			l := &ReadLease{j: j, c: c}
 			l.s.Store(s)
 			r.Commit()
-			if err := hold(j.account, l, Cost{ClassConsumers: leaseCost}); err != nil {
+			if err := hold(j.account, l, ClassConsumers, leaseCost); err != nil {
 				return nil, err
 			}
 			s.owner = l
