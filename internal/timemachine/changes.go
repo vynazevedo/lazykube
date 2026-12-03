@@ -33,10 +33,11 @@ func (f Field) String() string {
 }
 
 type FieldChange struct {
-	Field  Field
-	Before string
-	After  string
-	Hidden bool
+	Field         Field
+	Before        string
+	After         string
+	Hidden        bool
+	Indeterminate bool
 }
 
 type Change struct {
@@ -64,6 +65,10 @@ func (c Change) Summary() string {
 	}
 	parts := make([]string, 0, len(c.Fields))
 	for _, f := range c.Fields {
+		if f.Indeterminate {
+			parts = append(parts, f.Field.String()+": mudanca nao determinada (alem do limite de projecao)")
+			continue
+		}
 		if f.Hidden {
 			parts = append(parts, f.Field.String()+" mudou (valor omitido)")
 			continue
@@ -91,7 +96,8 @@ func (j *Journal) Changes(limit int) []Change {
 			if r.prev < 0 || j.record(r.prev).Op == OpDelete {
 				c.First = true
 			} else {
-				c.Fields = diff(r.Kind, j.record(r.prev).Facts, r.Facts)
+				prev := j.record(r.prev)
+				c.Fields = diff(r.Kind, prev.Facts, r.Facts, (prev.Omitted|r.Omitted)&OmitTruncated != 0)
 			}
 		}
 		out = append(out, c)
@@ -99,7 +105,7 @@ func (j *Journal) Changes(limit int) []Change {
 	return out
 }
 
-func diff(k Kind, a, b Facts) []FieldChange {
+func diff(k Kind, a, b Facts, truncated bool) []FieldChange {
 	var out []FieldChange
 	add := func(f Field, before, after string) {
 		if before != after {
@@ -136,7 +142,11 @@ func diff(k Kind, a, b Facts) []FieldChange {
 	case KindNamespace:
 		add(FieldPhase, a.Phase.String(), b.Phase.String())
 	}
-	if k != KindNode && k != KindNamespace && a.Image != b.Image {
+	switch {
+	case k == KindNode || k == KindNamespace:
+	case truncated:
+		out = append(out, FieldChange{Field: FieldImage, Hidden: true, Indeterminate: true})
+	case a.Image != b.Image:
 		out = append(out, FieldChange{Field: FieldImage, Hidden: true})
 	}
 	return out

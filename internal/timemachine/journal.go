@@ -179,7 +179,7 @@ func (j *Journal) observe(op Op, p projection) error {
 	if known {
 		o = j.objects[id]
 		last := j.record(o.last)
-		if last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind {
+		if last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind && p.omitted&OmitTruncated == 0 {
 			if p.name != "" && p.name != o.name {
 				o.name = strings.Clone(p.name)
 			}

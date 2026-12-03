@@ -329,7 +329,7 @@ func TestLargeInputIsNotCopied(t *testing.T) {
 	}
 	var p projector
 	got, err := p.project(big)
-	if err != nil || got.facts.Containers != 5000 || got.facts.Restarts != 5000 || got.omitted&OmitTruncated == 0 {
+	if err != nil || got.facts.Containers != 5000 || got.facts.Restarts != -1 || got.facts.ReadyCount != -1 || got.omitted&OmitTruncated == 0 {
 		t.Fatal(got, err)
 	}
 	small := &corev1.Pod{ObjectMeta: dirtyMeta("small", "uid-small"), Spec: corev1.PodSpec{Containers: big.Spec.Containers[:maxImages]}}

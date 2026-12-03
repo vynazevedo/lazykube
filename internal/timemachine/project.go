@@ -20,7 +20,12 @@ var (
 	ErrInvalid     = errors.New("timemachine: identidade invalida")
 )
 
-const maxImages = 64
+const (
+	maxImages     = 64
+	maxImageBytes = 4096
+	maxContainers = 256
+	maxConditions = 32
+)
 
 type projector struct{ key [32]byte }
 
@@ -108,7 +113,11 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 		return out, err
 	}
 	out.facts.Phase = podPhase(o.Status.Phase)
-	for _, c := range o.Status.Conditions {
+	for i, c := range o.Status.Conditions {
+		if i == maxConditions {
+			out.omitted |= OmitTruncated
+			break
+		}
 		if c.Type == corev1.PodReady {
 			out.facts.Ready = condition(c.Status)
 		}
@@ -118,7 +127,13 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 	}
 	out.facts.Containers = count(len(o.Spec.Containers))
 	var restarts int64
-	for _, s := range o.Status.ContainerStatuses {
+	statuses := o.Status.ContainerStatuses
+	for i := range statuses {
+		if i == maxContainers {
+			out.omitted |= OmitTruncated
+			break
+		}
+		s := &statuses[i]
 		if s.Ready {
 			out.facts.ReadyCount++
 		}
@@ -128,6 +143,9 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 		}
 	}
 	out.facts.Restarts = int32(min(max(restarts, 0), math.MaxInt32))
+	if len(statuses) > maxContainers {
+		out.facts.ReadyCount, out.facts.Restarts = -1, -1
+	}
 	if o.Status.Message != "" || o.Status.Reason != "" {
 		out.omitted |= OmitMessages
 	}
@@ -143,9 +161,14 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 
 func (p projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omission) {
 	mac := hmac.New(sha256.New, p.key[:])
-	images := 0
+	images, scanned := 0, 0
 	for _, group := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
 		for i := range group {
+			if scanned == maxContainers {
+				omitted |= OmitTruncated
+				break
+			}
+			scanned++
 			c := &group[i]
 			if len(c.Env) > 0 || len(c.EnvFrom) > 0 {
 				omitted |= OmitEnv
@@ -163,7 +186,7 @@ func (p projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omi
 				continue
 			}
 			omitted |= OmitImage
-			if images == maxImages {
+			if images == maxImages || len(c.Image) > maxImageBytes {
 				omitted |= OmitTruncated
 				continue
 			}
@@ -268,7 +291,11 @@ func (p projector) node(o *corev1.Node) (projection, error) {
 		return out, err
 	}
 	out.facts.Unschedulable = o.Spec.Unschedulable
-	for _, c := range o.Status.Conditions {
+	for i, c := range o.Status.Conditions {
+		if i == maxConditions {
+			out.omitted |= OmitTruncated
+			break
+		}
 		if c.Message != "" || c.Reason != "" {
 			out.omitted |= OmitMessages
 		}
