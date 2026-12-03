@@ -475,6 +475,93 @@ func pairedExcess(h measureResult, controls []measureResult, m int) stepGap {
 	return worst
 }
 
+type verdictKind int
+
+const (
+	verdictPass verdictKind = iota
+	verdictGate
+	verdictInconclusive
+)
+
+const measureRounds = 3
+
+type verdict struct {
+	kind   verdictKind
+	reason string
+}
+
+func gateFailed(format string, args ...any) verdict {
+	return verdict{kind: verdictGate, reason: fmt.Sprintf(format, args...)}
+}
+
+func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string, ...any)) verdict {
+	var controls []int64
+	for _, c := range controlRuns {
+		controls = append(controls, c.Live)
+	}
+	cMean, cLo, cHi, cSD := spread(controls)
+	noise := pointNoise(controlRuns)
+	objLo, objSpread := peakNoise(controlRuns, objectsPeak)
+	liveLo, liveSpread := peakNoise(controlRuns, livePeak)
+	logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
+	var measured []int64
+	var pairedNoise int64
+	failed := verdict{}
+	for i, r := range runs {
+		inc := r.Live - cMean
+		measured = append(measured, inc)
+		reserved := r.LedgerUsed - MeasureAllowance
+		worst, pointPeak := worstPoint(r, controlRuns)
+		objGap, liveGap := pairedExcess(r, controlRuns, metricObjects), pairedExcess(r, controlRuns, metricCollector)
+		pairedNoise = max(pairedNoise, objGap.noise, liveGap.noise)
+		logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico de objetos %d e do vivo do coletor %d sobre a base, maior excesso sobre o livro do instante no mesmo ponto do controle %d em objetos (fase %d, indice %d, ruido %d) e %d no vivo do coletor (fase %d, indice %d, ruido %d), registros %d, objetos %d, passos %d, RSS %d, HWM %d",
+			i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objectsPeak(r), livePeak(r), objGap.excess, objGap.phase, objGap.at, objGap.noise, liveGap.excess, liveGap.phase, liveGap.at, liveGap.noise, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
+		if failed.kind == verdictGate {
+			continue
+		}
+		switch {
+		case r.Over:
+			failed = gateFailed("the ledger passed %d", limit)
+		case !r.Paused:
+			failed = gateFailed("the load never reached the cap")
+		case inc > limit:
+			failed = gateFailed("the live history heap %d passed the %d cap", inc, limit)
+		case inc-reserved > MeasureAllowance:
+			failed = gateFailed("the live heap %d exceeds the ledger %d by more than the %d allowance", inc, reserved, MeasureAllowance)
+		case pointPeak > limit:
+			failed = gateFailed("the live history heap reached %d at a sampled point, past the %d cap", pointPeak, limit)
+		case worst.inc-worst.reserved > MeasureAllowance:
+			failed = gateFailed("at point %d the live heap %d exceeds the ledger %d by more than the %d allowance", worst.at, worst.inc, worst.reserved, MeasureAllowance)
+		case objGap.excess > 0:
+			failed = gateFailed("at phase %d index %d the objects heap of the history, less the lowest control at that point, was %d above the ledger of that instant", objGap.phase, objGap.at, objGap.excess)
+		case liveGap.excess > 0:
+			failed = gateFailed("at phase %d index %d the collector live heap of the history, less the lowest control at that point, was %d above the ledger of that instant", liveGap.phase, liveGap.at, liveGap.excess)
+		}
+	}
+	if failed.kind == verdictGate {
+		return failed
+	}
+	if cHi-cLo > MeasureAllowance || noise > MeasureAllowance || pairedNoise > MeasureAllowance {
+		return verdict{kind: verdictInconclusive, reason: fmt.Sprintf("fail closed: the controls vary %d bytes at the end, %d at one point after the collector and %d at one sampled point, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, pairedNoise, MeasureAllowance)}
+	}
+	mean, _, hi, sd := spread(measured)
+	logf("incremental: media %d, max %d, desvio %.0f", mean, hi, sd)
+	return verdict{}
+}
+
+func repeatInconclusive(rounds int, round func(attempt int) verdict, logf func(string, ...any)) verdict {
+	var v verdict
+	for attempt := 1; attempt <= rounds; attempt++ {
+		v = round(attempt)
+		if v.kind != verdictInconclusive {
+			return v
+		}
+		logf("rodada %d de %d inconclusiva, a rodada inteira se repete se houver outra: %s", attempt, rounds, v.reason)
+	}
+	v.reason = fmt.Sprintf("%d rodadas inconclusivas seguidas: %s", rounds, v.reason)
+	return v
+}
+
 func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	if raceBuild {
 		t.Skip("the measurement runs in the normal build; -race inflates memory and proves nothing about it")
@@ -484,62 +571,83 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	}
 	for _, limit := range []int64{8 << 20, 64 << 20} {
 		t.Run(strconv.FormatInt(limit>>20, 10)+"MiB", func(t *testing.T) {
-			var controls []int64
-			var runs, controlRuns []measureResult
-			for range measureRepeats {
-				h := child(t, "history", limit, 0)
-				c := child(t, "control", limit, h.Steps)
-				if c.Steps != h.Steps || len(c.Points) != len(h.Points) {
-					t.Fatalf("the control ran %d steps and %d points, the history %d and %d", c.Steps, len(c.Points), h.Steps, len(h.Points))
+			v := repeatInconclusive(measureRounds, func(attempt int) verdict {
+				t.Logf("rodada %d", attempt)
+				var runs, controlRuns []measureResult
+				for range measureRepeats {
+					h := child(t, "history", limit, 0)
+					c := child(t, "control", limit, h.Steps)
+					if c.Steps != h.Steps || len(c.Points) != len(h.Points) {
+						t.Fatalf("the control ran %d steps and %d points, the history %d and %d", c.Steps, len(c.Points), h.Steps, len(h.Points))
+					}
+					runs = append(runs, h)
+					controlRuns = append(controlRuns, c)
 				}
-				runs = append(runs, h)
-				controlRuns = append(controlRuns, c)
-				controls = append(controls, c.Live)
+				return judgeRound(limit, runs, controlRuns, t.Logf)
+			}, t.Logf)
+			if v.kind != verdictPass {
+				t.Fatal(v.reason)
 			}
-			cMean, cLo, cHi, cSD := spread(controls)
-			noise := pointNoise(controlRuns)
-			objLo, objSpread := peakNoise(controlRuns, objectsPeak)
-			liveLo, liveSpread := peakNoise(controlRuns, livePeak)
-			t.Logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
-			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance {
-				t.Fatalf("fail closed: the control varies %d bytes at the end and %d at one point, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, MeasureAllowance)
-			}
-			var measured []int64
-			for i, r := range runs {
-				inc := r.Live - cMean
-				measured = append(measured, inc)
-				reserved := r.LedgerUsed - MeasureAllowance
-				worst, pointPeak := worstPoint(r, controlRuns)
-				objGap, liveGap := pairedExcess(r, controlRuns, metricObjects), pairedExcess(r, controlRuns, metricCollector)
-				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico de objetos %d e do vivo do coletor %d sobre a base, maior excesso sobre o livro do instante no mesmo ponto do controle %d em objetos (fase %d, indice %d, ruido %d) e %d no vivo do coletor (fase %d, indice %d, ruido %d), registros %d, objetos %d, passos %d, RSS %d, HWM %d",
-					i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objectsPeak(r), livePeak(r), objGap.excess, objGap.phase, objGap.at, objGap.noise, liveGap.excess, liveGap.phase, liveGap.at, liveGap.noise, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
-				switch {
-				case r.Over:
-					t.Fatalf("the ledger passed %d", limit)
-				case !r.Paused:
-					t.Fatal("the load never reached the cap")
-				case inc > limit:
-					t.Fatalf("the live history heap %d passed the %d cap", inc, limit)
-				case inc-reserved > MeasureAllowance:
-					t.Fatalf("the live heap %d exceeds the ledger %d by more than the %d allowance", inc, reserved, MeasureAllowance)
-				case pointPeak > limit:
-					t.Fatalf("the live history heap reached %d at a sampled point, past the %d cap", pointPeak, limit)
-				case worst.inc-worst.reserved > MeasureAllowance:
-					t.Fatalf("at point %d the live heap %d exceeds the ledger %d by more than the %d allowance", worst.at, worst.inc, worst.reserved, MeasureAllowance)
-				case objGap.noise > MeasureAllowance || liveGap.noise > MeasureAllowance:
-					t.Fatalf("fail closed: the controls differ %d bytes in objects and %d in the collector live heap at one point, more than the %d allowance", objGap.noise, liveGap.noise, MeasureAllowance)
-				case objGap.excess > 0:
-					t.Fatalf("at phase %d index %d the objects heap of the history, less the lowest control at that point, was %d above the ledger of that instant", objGap.phase, objGap.at, objGap.excess)
-				case liveGap.excess > 0:
-					t.Fatalf("at phase %d index %d the collector live heap of the history, less the lowest control at that point, was %d above the ledger of that instant", liveGap.phase, liveGap.at, liveGap.excess)
-				}
-			}
-			mean, _, hi, sd := spread(measured)
-			t.Logf("incremental: media %d, max %d, desvio %.0f", mean, hi, sd)
 			if runtime.GOOS != "linux" {
 				t.Log("RSS nao medido nesta plataforma: lacuna declarada, sem gate de RSS")
 			}
 		})
+	}
+}
+
+func TestOnlyInconclusiveRoundsRepeat(t *testing.T) {
+	gate := verdict{kind: verdictGate, reason: "gate"}
+	unsure := verdict{kind: verdictInconclusive, reason: "ruido"}
+	for _, c := range []struct {
+		name   string
+		rounds []verdict
+		calls  int
+		logs   int
+		want   verdictKind
+	}{
+		{"a gate failure never repeats", []verdict{gate, {}, {}}, 1, 0, verdictGate},
+		{"three inconclusive rounds in a row fail", []verdict{unsure, unsure, unsure, {}}, 3, 3, verdictInconclusive},
+		{"an inconclusive round repeats and may pass", []verdict{unsure, {}}, 2, 1, verdictPass},
+		{"a gate failure after an inconclusive round stops", []verdict{unsure, gate, {}}, 2, 1, verdictGate},
+		{"a passing round ends at once", []verdict{{}, gate}, 1, 0, verdictPass},
+	} {
+		calls, logs := 0, 0
+		v := repeatInconclusive(measureRounds, func(attempt int) verdict {
+			calls++
+			if attempt != calls {
+				t.Fatal(attempt, calls)
+			}
+			return c.rounds[attempt-1]
+		}, func(string, ...any) { logs++ })
+		if calls != c.calls || logs != c.logs || v.kind != c.want {
+			t.Fatalf("%s: %d rounds, %d logged repeats, verdict %d", c.name, calls, logs, v.kind)
+		}
+		if c.want == verdictInconclusive && !strings.Contains(v.reason, "3 rodadas inconclusivas") {
+			t.Fatal(v.reason)
+		}
+	}
+}
+
+func TestAGateFailureInANoisyRoundIsNotInconclusive(t *testing.T) {
+	quiet := func(live int64) measureResult { return measureResult{Live: live} }
+	history := measureResult{Live: 1 << 20, LedgerUsed: MeasureAllowance, Paused: true}
+	noisy := []measureResult{quiet(0), quiet(2*MeasureAllowance + 2)}
+	logf := func(string, ...any) {}
+	if v := judgeRound(64<<20, []measureResult{history}, noisy, logf); v.kind != verdictInconclusive {
+		t.Fatalf("noisy controls with no gate failure are inconclusive: %+v", v)
+	}
+	if v := judgeRound(64<<20, []measureResult{history}, []measureResult{quiet(1 << 20), quiet(1 << 20)}, logf); v.kind != verdictPass {
+		t.Fatalf("%+v", v)
+	}
+	over := history
+	over.Over = true
+	if v := judgeRound(64<<20, []measureResult{history, over}, noisy, logf); v.kind != verdictGate {
+		t.Fatalf("a gate failure stands even when the controls are noisy, so it is never repeated away: %+v", v)
+	}
+	stalled := history
+	stalled.Paused = false
+	if v := judgeRound(64<<20, []measureResult{over, stalled}, noisy, logf); v.kind != verdictGate || !strings.Contains(v.reason, "the ledger passed") {
+		t.Fatalf("the first gate failure is the one reported: %+v", v)
 	}
 }
 
