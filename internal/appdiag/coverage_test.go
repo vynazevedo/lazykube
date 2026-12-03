@@ -21,6 +21,7 @@ func TestDeniedNotServedPartialAndEmptyStayDistinct(t *testing.T) {
 		{CoverageCollecting, StateUnknown, "HPA: indeterminado, cobertura coletando."},
 		{CoverageStale, StateUnknown, "HPA: indeterminado, cobertura desatualizada."},
 		{CoverageUnknown, StateUnknown, "HPA: indeterminado, cobertura desconhecida."},
+		{CoverageDisabled, StateUnknown, "HPA: indeterminado, cobertura desligada."},
 		{CoverageComplete, StateNotApplicable, "HPA: nenhum aplicável observado."},
 	}
 	seen := map[string]bool{}
@@ -198,7 +199,7 @@ func TestEvidenceIsCappedAcrossLinks(t *testing.T) {
 }
 
 func TestReadyAlwaysRequiresCompleteCoverage(t *testing.T) {
-	covs := []Coverage{CoverageComplete, CoverageComplete, CoveragePartial, CoverageCollecting, CoverageStale, CoverageNotServed, CoverageDenied, CoverageUnknown}
+	covs := []Coverage{CoverageComplete, CoverageComplete, CoveragePartial, CoverageCollecting, CoverageStale, CoverageNotServed, CoverageDenied, CoverageUnknown, CoverageDisabled}
 	rng := rand.New(rand.NewPCG(3, 5))
 	pick := func() Source { return Source{Coverage: covs[rng.IntN(len(covs))]} }
 	for i := range 2000 {

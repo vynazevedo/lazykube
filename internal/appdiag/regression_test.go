@@ -30,7 +30,7 @@ func TestLynxPartialConditionCannotYieldReady(t *testing.T) {
 				in.PDBs = []PDB{{Name: "api", UID: "b", Selector: &Selector{}, DisruptionsAllowed: N(0)}}
 				in.PDBSource.Coverage = CoverageStale
 			},
-			verdict: "Indeterminado: fonte PDB com cobertura desatualizada.",
+			verdict: "Indeterminado: fonte PDB não foi avaliada.",
 		},
 	}
 	for name, tc := range cases {
@@ -120,18 +120,19 @@ func TestLynxRoutesKeepGapsAndStaleness(t *testing.T) {
 	t.Run("rotas desatualizadas", func(t *testing.T) {
 		in := healthy()
 		in.NetworkSource.Coverage = CoverageStale
-		rv := analyze(t, in).Routes[0]
-		if rv.State == StateReady || rv.Coverage != CoverageStale || rv.Verdict != "Rede: indeterminado, cobertura desatualizada." {
-			t.Fatalf("stale route exposed ready: %+v", rv)
+		r := analyze(t, in)
+		l := link(t, r, LinkNetwork)
+		if len(r.Routes) != 0 || l.State != StateUnknown || l.Text != "Rede: indeterminado, cobertura desatualizada." || !hasEvidence(l, "não autoritativa") {
+			t.Fatalf("rota desatualizada usada: %+v %+v", r.Routes, l)
 		}
 	})
-	t.Run("rota quebrada mantem o estado com fonte desatualizada", func(t *testing.T) {
+	t.Run("rota quebrada de fonte desatualizada nao vira causa", func(t *testing.T) {
 		in := healthy()
 		in.NetworkSource.Coverage = CoverageStale
 		in.Network.Routes = []netpath.Route{route("r", netpath.StatusBroken, netpath.StepService, "x")}
-		rv := analyze(t, in).Routes[0]
-		if rv.State != StateBroken || rv.Coverage != CoverageStale {
-			t.Fatalf("%+v", rv)
+		r := analyze(t, in)
+		if l := link(t, r, LinkNetwork); len(r.Routes) != 0 || l.State != StateUnknown || !strings.HasPrefix(r.Verdict, "Indeterminado") {
+			t.Fatalf("rota quebrada retida virou causa: %+v %+v", r.Routes, l)
 		}
 	})
 }

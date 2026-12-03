@@ -237,11 +237,11 @@ func qualifyRoutes(routes []RouteVerdict, cs []conflict) {
 	}
 }
 
-func assemble(ctx context.Context, in Input, f facts, now time.Time) (Report, error) {
+func assemble(ctx context.Context, in Input, f facts, now time.Time, hs []held) (Report, error) {
 	cs, mixed := detectConflicts(f)
 	var parts []part
 	for _, v := range views(in, cs) {
-		fv, err := relate(ctx, v)
+		fv, err := relate(ctx, v, hs)
 		if err != nil {
 			return Report{}, err
 		}
@@ -274,6 +274,7 @@ func assemble(ctx context.Context, in Input, f facts, now time.Time) (Report, er
 		timed = union(all...)
 	}
 	r.Timeline, cut = window(timed, now)
+	markHeld(&r, hs)
 	shown := capEvidence(&r) || cut
 	r.Truncated = r.Truncated || shown
 	conclude(&r, shown)

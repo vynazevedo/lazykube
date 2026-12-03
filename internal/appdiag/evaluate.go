@@ -22,18 +22,19 @@ type facts struct {
 	evCover   Coverage
 	truncated bool
 	mixed     podSet
+	dropped   map[string]bool
 }
 
 func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
-	in = normalize(in)
+	in, hs := quarantine(normalize(in))
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
-	f, err := relate(ctx, in)
+	f, err := relate(ctx, in, hs)
 	if err != nil {
 		return Report{}, err
 	}
-	r, err := assemble(ctx, in, f, now)
+	r, err := assemble(ctx, in, f, now, hs)
 	if err != nil {
 		return Report{}, err
 	}
@@ -152,8 +153,8 @@ func (f facts) mine(p Pod) bool {
 	return p.OwnerUID != "" && f.owners[p.OwnerUID] && p.Namespace == t.Namespace
 }
 
-func relate(ctx context.Context, in Input) (facts, error) {
-	f := facts{in: in, owners: map[string]bool{}, podCover: in.PodSource.Coverage, evCover: in.EventSource.Coverage}
+func relate(ctx context.Context, in Input, hs []held) (facts, error) {
+	f := facts{in: in, dropped: droppedSources(hs), owners: map[string]bool{}, podCover: worst(in.PodSource.Coverage, ownersCoverage(in)), evCover: in.EventSource.Coverage}
 	t := in.Target
 	switch {
 	case t.Kind == KindPod:
@@ -232,7 +233,7 @@ func relate(ctx context.Context, in Input) (facts, error) {
 	return f, nil
 }
 
-var coverageRank = map[Coverage]int{CoverageComplete: 0, CoveragePartial: 1, CoverageCollecting: 2, CoverageStale: 3, CoverageUnknown: 4, CoverageNotServed: 5, CoverageDenied: 6}
+var coverageRank = map[Coverage]int{CoverageComplete: 0, CoveragePartial: 1, CoverageCollecting: 2, CoverageStale: 3, CoverageDisabled: 4, CoverageUnknown: 5, CoverageNotServed: 6, CoverageDenied: 7}
 
 func worst(cs ...Coverage) Coverage {
 	out := CoverageComplete
