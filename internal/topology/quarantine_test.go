@@ -2,11 +2,13 @@ package topology
 
 import (
 	"fmt"
+	"github.com/vynazevedo/lazykube/internal/liveinput"
 	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
 	"github.com/vynazevedo/lazykube/internal/data"
@@ -479,6 +481,25 @@ func TestLynxOversizedRowOfAnyNonCurrentSetIsNeverInspected(t *testing.T) {
 			if !held(g) {
 				t.Fatalf("conjunto %d estado %v: descarte sem lacuna: %v", k, st, g.Gaps)
 			}
+		}
+	}
+}
+
+func TestVigiaExpiredTruncatedListOnlyServiceNeverEntersTheGraph(t *testing.T) {
+	at := time.Now()
+	for name, c := range map[string]struct {
+		listed time.Time
+		kept   bool
+	}{"vencida": {at.Add(-2 * time.Minute), false}, "recente": {at.Add(-time.Second), true}} {
+		in := healthy()
+		o := liveinput.Observation{Subscribed: true, Generation: 7, Coverage: data.Coverage{State: data.CoverageListOnly}, ListedAt: c.listed, Truncated: true}
+		in.Network.Services = liveinput.Classify(o, 7, at).NetworkSet(in.Network.Services.Rows)
+		g := build(t, in)
+		if got := kinds(g, KindService) > 0; got != c.kept {
+			t.Fatalf("%s: Service no grafo=%v %v", name, got, names(g))
+		}
+		if appdiag.Current(sourceOf(g, KindService).Coverage) && !c.kept {
+			t.Fatalf("%s: fonte de leitura vencida atual: %+v", name, g.Sources)
 		}
 	}
 }

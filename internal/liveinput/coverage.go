@@ -91,7 +91,7 @@ func Classify(o Observation, generation uint64, now time.Time) Verdict {
 		return Verdict{Coverage: appdiag.CoverageStale, Set: netpath.SetUnknown, Reason: ReasonGeneration}
 	}
 	if r := incomplete(o); r != ReasonNone {
-		return cut(o, r)
+		return cut(o, r, now)
 	}
 	if !o.Subscribed {
 		switch o.Availability {
@@ -125,14 +125,20 @@ func Classify(o Observation, generation uint64, now time.Time) Verdict {
 	return unknown(ReasonUnknown)
 }
 
-func cut(o Observation, r Reason) Verdict {
-	if o.Subscribed {
-		switch o.Coverage.State {
-		case data.CoverageComplete, data.CoverageListOnly, data.CoveragePartial:
-			return Verdict{Coverage: appdiag.CoveragePartial, Set: netpath.SetUnknown, Reason: r}
-		}
+func cut(o Observation, r Reason, now time.Time) Verdict {
+	if !o.Subscribed {
+		return unknown(r)
 	}
-	return unknown(r)
+	switch o.Coverage.State {
+	case data.CoverageListOnly:
+		if v := listOnly(o.ListedAt, now); !appdiag.Current(v.Coverage) {
+			return v
+		}
+	case data.CoverageComplete, data.CoveragePartial:
+	default:
+		return unknown(r)
+	}
+	return Verdict{Coverage: appdiag.CoveragePartial, Set: netpath.SetUnknown, Reason: r}
 }
 
 func incomplete(o Observation) Reason {
