@@ -1,7 +1,8 @@
 # timemachine
 
 Journal local das mudancas observadas, primeira parte (T1) da maquina do tempo descrita em
-`.local/docs/specs/maquina-do-tempo.md`. Pacote puro: sem disco, sem rede, sem goroutines e
+`.local/docs/specs/maquina-do-tempo.md`, com a primeira fase (G1) do limite global de memoria
+de `.local/docs/specs/limite-global-tempo.md`. Pacote puro: sem disco, sem rede, sem goroutines e
 sem ligacao com as assinaturas. O hook nos informers e a cobertura por assinatura sao T2;
 checkpoint e replay sao T3; disco e T4.
 
@@ -51,7 +52,14 @@ em vez de "sem alteracao". Recusas so incrementam contadores em `Usage`.
 
 ## Identidade e ordem
 
-A identidade e o UID: cada UID recebe um `ObjectID` aleatorio de 16 bytes. Mesmo nome com
+A identidade e o UID: cada UID recebe um `ObjectID` aleatorio de 16 bytes. A tabela UID para
+objeto e propria, com enderecamento aberto em degraus de capacidade (256 ate 1M entradas) e
+hash SipHash-2-4 com chave aleatoria por sessao, para que colisoes nao possam ser escolhidas
+por quem controla o UID. Cada insercao sonda no maximo 32 posicoes; passar disso conta
+colisao e forca o degrau seguinte. Crescer reserva o degrau novo inteiro enquanto o velho
+ainda existe e so devolve o velho depois da troca; remocao deixa marcador, e uma tabela com
+menos da metade viva refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
+nao entra e a gravacao pausa. Mesmo nome com
 UID novo e outro objeto; o mesmo UID visto de novo depois do delete recomeca como primeira
 observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID para
 `ObjectID` e o nome `namespace/nome` ficam so em memoria, fora dos registros, e sao
@@ -63,33 +71,91 @@ objeto, nil tipado, sem metadados ou com UID invalido) gera `OpGap`, nunca um de
 inferido. Tombstone de tipo fora da allowlist com metadados e descartado e contado em
 `Unsupported`, como qualquer tipo sem projecao.
 
-## Orcamento
+## Livro de memoria
 
-O orcamento padrao e 64 MiB e e um orcamento logico interno do journal. Ele cobra uma
-reserva fixa de leitura desde a criacao (uma pagina de `Changes` no pior caso), um custo
-fixo por objeto (UID e nome no tamanho maximo e folga de mapa) e blocos de 256 registros,
-cobrados inteiros antes de alocar. Se o proximo custo passar do orcamento, a gravacao
-pausa: nada e apagado ou sobrescrito, `Usage.Paused` guarda o horario e `Dropped` conta o
-que foi descartado dali em diante. `Used` nunca passa de `Budget`, e um teste mede o heap
-real com UID e nome no tamanho maximo ate a pausa e confirma que ele fica abaixo do
-orcamento.
+Toda memoria do historico e reservada antes de alocar num livro por processo (`Ledger`,
+64 MiB por padrao) com um sub-livro por sessao (`Account`); a soma das sessoes nunca passa do
+teto. Ate 1 MiB do teto fica reservado desde a criacao como verba de medicao: nao e
+tolerancia acima do teto, e o que as classes podem reservar e o restante. `Reserve` devolve
+uma reserva que `Commit` efetiva e `Rollback` desfaz; a reserva de varias classes e atomica,
+e custo negativo, soma com overflow ou acima do que resta e recusada sem mudar o livro. As
+classes da G1 sao registros, objetos, identidade, leitura, consumidores, trabalho, perda e
+medicao.
 
-Leituras sao paginadas: `Records(from, limit)` e `Changes(limit)` devolvem no maximo 64
-itens, copiados sob o mutex, uma leitura por vez. A copia entregue pertence ao chamador e
-nao e cobrada: quem guardar varias paginas responde por elas. Por isso este orcamento nao
-e o limite global de 64 MiB da spec (fila, indices e replay): a integracao com dados reais
-(T2) fica bloqueada ate existir esse limite global medido (T7).
+O que entra:
+
+| Classe | Conteudo | Quando |
+| --- | --- | --- |
+| registros | blocos de 256 `Record` e o indice de blocos | bloco inteiro antes de alocar; indice na abertura |
+| objetos | blocos de 64 objetos de tamanho fixo (UID e nome em arrays, sem string) e o indice | bloco inteiro antes de alocar |
+| identidade | degrau da tabela, os dois durante o rehash | antes de crescer |
+| leitura | os 2 slots de leitura com as visoes A e B | na abertura |
+| consumidores | buffer de render e de serializacao de cada consumidor | no registro |
+| trabalho | o escritor unico: estado do journal, rascunho da projecao e HMAC reutilizado | na abertura |
+| perda | bloco reservado para o registro de pausa | na abertura |
+
+O custo cobrado e o que o alocador entrega: os blocos tem tamanho exato de uma classe do
+alocador (registro de 128 bytes, objeto de 512) e o resto e arredondado para a classe ou a
+pagina. Um teste compara o cobrado com o alocado de fato. A projecao no escritor nao aloca
+(teste com `AllocsPerRun`), so le a origem e nunca guarda referencia a ela.
+
+No teto a observacao nao entra e nada e apagado ou compactado: a sessao pausa com horario e
+motivo (orcamento, tabela de identidade no limite, aguardando liberar o historico anterior,
+encerrada), grava um registro de pausa no bloco reservado para perda e conta o que descarta
+por tipo em contadores saturantes de classe fixa. Pausado fica pausado: na G1 nao ha
+retomada. `Usage` traz saldo por classe, pico, aviso a partir de 80 por cento e o estado de
+encerramento.
+
+`Close` encerra a sessao: espera se outra sessao do mesmo livro ainda esta encerrando (uma por
+vez), para de gravar, fecha os emprestimos com prazo de 5 s e devolve tudo ao livro. Um
+leitor preso alem do prazo faz `Close` responder `ErrRetention` e a memoria continua cobrada
+ate ele terminar; ai a devolucao acontece sozinha. Uma sessao nova sem espaco para as
+reservas fixas comeca pausada, aguardando.
+
+## Leitura por emprestimo
+
+Nao ha API que devolva fatia, ponteiro ou string apontando para o journal. Um consumidor
+registrado (`Journal.Register`, com linhas, largura e serializacao maximas, cobradas no
+registro) abre um emprestimo (`Consumer.Open`) num dos 2 slots da sessao; sem slot livre,
+`ErrReaders`, sem alocar. `ReadLease.Read(ctx, req, fn)` preenche as paginas A e B do slot
+(no maximo 64 linhas cada, da mais nova para a mais antiga, antes do cursor) e chama `fn`
+com uma `View` valida so durante a funcao. Cada linha (`Row`) e um valor de tamanho fixo sem
+ponteiros: horario em nanossegundos, enums, valores tipados do diff e o rotulo copiado para
+um array. Copiar uma linha nao prende nada do journal, e um nome alterado depois nao a muda.
+A geracao do slot muda no inicio e no fim de cada emprestimo, e uma `View` guardada depois
+disso responde vazia, inclusive lida de outra goroutine; em teste o slot e envenenado ao fim
+de cada emprestimo. `Close` do emprestimo e idempotente, espera a leitura em curso e limpa o
+slot antes de devolve-lo. O consumidor tem no maximo uma mensagem em voo (geracao e cursor),
+e a mais nova substitui a anterior. O texto do diff e gerado no desenho, a partir dos valores
+tipados.
+
+A garantia cobre a API do pacote e os consumidores registrados. Codigo do mesmo processo
+ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
+
+## Medicao
+
+`TestHistoryMemoryStaysWithinTheLedger` roda, no build normal, dois subprocessos do binario de
+teste por repeticao (5 repeticoes, tetos de 8 e 64 MiB, `GOGC=1` so neles): controle com a
+mesma carga e a mesma projecao mas sem historico, e historico com os 2 slots ocupados e dois
+consumidores. A carga e deterministica, com UID, namespace e nome no tamanho maximo, pods com
+64 imagens de 4 KiB e 32 condicoes, atualizacoes, delete e recriacao, ate a pausa e mais
+4096 passos depois dela. Falha se o livro passar do teto, se o heap vivo incremental
+(historico menos controle) passar do teto, se ele passar do livro em mais que a verba de
+medicao, se o pico amostrado em `runtime/metrics` passar do pico reservado, ou, fechado, se o
+controle variar mais que a verba. RSS (`VmRSS`, `VmHWM`) e so registrado no Linux; nao ha gate
+de RSS e nao ha medida de RSS em Darwin e Windows. Sob `-race` a medicao e pulada: o detector
+muda tamanhos e memoria, e os testes de concorrencia rodam la.
 
 ## Demo e lista de mudancas
 
-`Journal.Changes(n)` devolve as ultimas mudancas, da mais nova para a mais antiga, com o
-diff apenas dos campos do tipo. A mudanca e decidida pelos valores exatos, nunca pelo texto
+A leitura devolve as ultimas mudancas, da mais nova para a mais antiga, com o diff apenas
+dos campos do tipo. A mudanca e decidida pelos valores exatos, nunca pelo texto
 formatado, e os formatos nao perdem informacao: memoria na maior unidade binaria que divide o
 valor (`8193Mi`, `8Gi`, ou bytes), CPU em cores ou millicores, contagens inteiras, e
 "sem valor" so para o -1 de ausencia. Um byte ou um millicore de diferenca aparece. `NewDemo` monta um journal sintetico com horarios fixos:
 escala, troca de imagem, restarts, pressao de no, delete e recriacao com o mesmo nome,
 fase fora do enum, tombstone sem identidade e uma Secret recusada. `ui.RecentChanges`
-desenha essa lista; ela ainda nao esta ligada a nenhuma tela.
+desenha essas linhas; ela ainda nao esta ligada a nenhuma tela.
 
 ## Limites
 
@@ -99,3 +165,10 @@ sensivel. Em 2026-12-02 o usuario decidiu permitir esses metadados, inclusive no
 imagens, nunca Secret; a decisao nao amplia a allowlist acima. Nada aqui grava em disco,
 assina informers, calcula topologia ou faz replay; disco privado com ACL por plataforma,
 retencao de 24h e apagar ou desligar continuam nas fases seguintes.
+
+O limite global ainda nao libera dados reais: a G1 nao tem hook, fila nem trabalhadores do
+hook (G2), e os consumidores sao simulados; a TUI e o desktop reais precisam se registrar e
+ser medidos na mesma carga antes da T2. Nao existe estado de replay por slot (o diff usa o
+registro anterior do proprio journal; a classe entra com o replay na G3), nem expiracao de
+24 h, checkpoint ou retomada depois da pausa. O teto e de heap incremental do historico, nao
+de RSS nem do processo.
