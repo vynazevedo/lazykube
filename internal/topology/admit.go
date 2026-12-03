@@ -412,7 +412,7 @@ func (a *admission) network(g netpath.Graph, namespace string) netpath.Graph {
 func anything[T any](T) bool { return true }
 
 func (a *admission) normalSource(label string, s *appdiag.Source) {
-	if s.Coverage < appdiag.CoverageUnknown || s.Coverage > appdiag.CoverageDenied || !validVersion(s.Revision) {
+	if s.Coverage < appdiag.CoverageUnknown || s.Coverage > appdiag.CoverageDisabled || !validVersion(s.Revision) {
 		a.rejected["fontes de "+label]++
 		*s = appdiag.Source{Coverage: appdiag.CoverageUnknown, ObservedAt: s.ObservedAt}
 	}

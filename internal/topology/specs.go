@@ -182,7 +182,7 @@ func (b *builder) addNode(name string, rows []data.ResourceRow) string {
 	src := setCoverage(set)
 	var id string
 	if len(rows) == 0 {
-		v := version{src: "ausente", state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "node não lido"}
+		v := version{src: "ausente", state: appdiag.StateUnknown, coverage: unread(src), text: "node não lido"}
 		if src == appdiag.CoverageComplete {
 			v.state, v.coverage, v.text = appdiag.StateBroken, src, "node não encontrado na lista lida"
 		}
@@ -195,6 +195,13 @@ func (b *builder) addNode(name string, rows []data.ResourceRow) string {
 		}
 	}
 	return id
+}
+
+func unread(src appdiag.Coverage) appdiag.Coverage {
+	if appdiag.Current(src) {
+		return appdiag.WorstCoverage(src, appdiag.CoverageUnknown)
+	}
+	return src
 }
 
 func claimState(phase string) (appdiag.State, string) {
@@ -246,7 +253,7 @@ func (b *builder) addObject(k Kind, name string, objs []Object, claims []Claim, 
 	}
 	var id string
 	if len(hits) == 0 {
-		v := version{src: "ausente", state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "não lido"}
+		v := version{src: "ausente", state: appdiag.StateUnknown, coverage: unread(src), text: "não lido"}
 		if src == appdiag.CoverageComplete {
 			v.state, v.coverage, v.text = appdiag.StateBroken, src, "não encontrado no namespace"
 		}
