@@ -221,9 +221,6 @@ func (t *templateScan) container(group uint8, c *corev1.Container) bool {
 }
 
 func entryLess(a, b imageEntry) bool {
-	if a.group != b.group {
-		return a.group < b.group
-	}
 	if a.name != b.name {
 		return a.name < b.name
 	}
