@@ -55,10 +55,11 @@ em vez de "sem alteracao". Recusas so incrementam contadores em `Usage`.
 A identidade e o UID: cada UID recebe um `ObjectID` aleatorio de 16 bytes. A tabela UID para
 objeto e propria, com enderecamento aberto em degraus de capacidade (256 ate 1M entradas) e
 hash SipHash-2-4 com chave aleatoria por sessao, para que colisoes nao possam ser escolhidas
-por quem controla o UID. Cada insercao sonda no maximo 32 posicoes; passar disso conta
-colisao e forca o degrau seguinte. Crescer reserva o degrau novo inteiro enquanto o velho
-ainda existe e so devolve o velho depois da troca; remocao deixa marcador, e uma tabela com
-menos da metade viva refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
+por quem controla o UID. A tabela cresce ao passar de meia carga, contando os marcadores de
+remocao; cada insercao sonda no maximo 64 posicoes (a meia carga a sonda medida fica abaixo
+de 30), e passar disso conta colisao e forca o degrau seguinte. Crescer reserva o degrau novo
+inteiro enquanto o velho ainda existe e so devolve o velho depois da troca; uma tabela com
+menos de um quarto viva refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
 nao entra e a gravacao pausa. Mesmo nome com
 UID novo e outro objeto; o mesmo UID visto de novo depois do delete recomeca como primeira
 observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID para

@@ -14,7 +14,7 @@ var (
 const (
 	firstStep  = 256
 	lastStep   = 1 << 20
-	probeLimit = 32
+	probeLimit = 64
 )
 
 const (
@@ -74,7 +74,7 @@ func (t *idTable) next(probed bool) (int, bool) {
 		return firstStep, true
 	case n >= lastStep:
 		return 0, false
-	case !probed && t.live*2 < n:
+	case !probed && t.live*4 < n:
 		return n, true
 	}
 	return n * 2, true
@@ -82,7 +82,7 @@ func (t *idTable) next(probed bool) (int, bool) {
 
 func (t *idTable) crowded() bool {
 	n := t.capacity()
-	return n == 0 || (t.live+t.dead+1)*4 > n*3
+	return n == 0 || (t.live+t.dead+1)*2 > n
 }
 
 func (t *idTable) insert(uid string, ref int32) error {

@@ -96,7 +96,7 @@ func TestFailedStepReservationDoesNotGrow(t *testing.T) {
 			break
 		}
 	}
-	if !errors.Is(failed, ErrLedgerFull) || f.t.capacity() != firstStep || n != firstStep*3/4 {
+	if !errors.Is(failed, ErrLedgerFull) || f.t.capacity() != firstStep || n != firstStep/2 {
 		t.Fatalf("stopped at %d with %v, capacity %d", n, failed, f.t.capacity())
 	}
 	if identityHeld(f) != mustStep(t, firstStep) {
@@ -219,12 +219,24 @@ func TestStepCostIsChecked(t *testing.T) {
 }
 
 func TestTombstonesCountTowardsTheRehashTrigger(t *testing.T) {
-	tab := &idTable{hash: keyed, entries: make([]tableEntry, firstStep), live: 10, dead: firstStep*3/4 - 10}
+	tab := &idTable{hash: keyed, entries: make([]tableEntry, firstStep), live: 10, dead: firstStep/2 - 10}
 	if !tab.crowded() {
 		t.Fatal("a table full of tombstones probes as if it were full")
 	}
 	tab.dead--
 	if tab.crowded() {
-		t.Fatal("below three quarters")
+		t.Fatal("at most half")
+	}
+}
+
+func TestProbeLimitFitsTheClusterOfAHalfFullTable(t *testing.T) {
+	f := newTableFixture(t, 1<<30, func(string) uint64 { return 7 })
+	for i := range 60 {
+		if err := f.add(fmt.Sprintf("same-%d", i)); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if f.t.capacity() != firstStep {
+		t.Fatalf("a cluster within the probe limit stays at the first step: %d", f.t.capacity())
 	}
 }
