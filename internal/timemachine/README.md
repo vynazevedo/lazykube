@@ -236,7 +236,11 @@ nunca se repete, e se a mesma rodada tiver falha de gate e ruido, vale a falha d
 fase de cada ponto (passo, antes e depois do GC forcado, inclusive o primeiro e o ultimo ponto)
 e amostrada nos dois processos; uma amostra ausente, de tipo errado, fora da faixa ou deixada no
 valor inicial, ou um numero de passos e pontos diferente do esperado, e falha de gate, nunca
-inconclusivo. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
+inconclusivo. Cada tentativa (resultado, motivo, ruido dos controles e margens de cada
+historico) e gravada, com ou sem `-v`, numa linha JSON em `$LAZYKUBE_TM_EVIDENCE/<teste>.jsonl`
+(sem a variavel, num diretorio temporario do teste); se a evidencia nao puder ser gravada, a
+rodada falha e nao se repete. No CI a medicao roda com `-json`, e a saida e os arquivos de
+evidencia sao publicados como artifact por SHA, por 30 dias, mesmo quando o passo falha. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
 Upsert, uma copia temporaria da tabela no rehash, ou 96 KiB fora do livro vivos de um passo ao
 seguinte a cada 64 passos (que o gate anterior, contra o pico global do controle, deixava
 passar), a medicao falha. Os pontos e as amostras sao amostras: provam a memoria naqueles

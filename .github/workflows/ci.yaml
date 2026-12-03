@@ -52,7 +52,20 @@ jobs:
         run: GOOS=darwin go vet ./...
       - run: go test -race -count=1 ./...
       - name: Medicao de memoria da maquina do tempo (build normal)
-        run: go test -count=1 -run 'TestHistoryMemoryStaysWithinTheLedger|TestChunksAreChargedWhatTheAllocatorGives|TestWorstCaseProjectionAllocatesNothing|TestMacStateFitsItsWorkBudget' ./internal/timemachine/
+        env:
+          LAZYKUBE_TM_EVIDENCE: ${{ runner.temp }}/medicao-memoria
+        run: |
+          set -euo pipefail
+          mkdir -p "$LAZYKUBE_TM_EVIDENCE"
+          go test -count=1 -json -run 'TestHistoryMemoryStaysWithinTheLedger|TestChunksAreChargedWhatTheAllocatorGives|TestWorstCaseProjectionAllocatesNothing|TestMacStateFitsItsWorkBudget|TestEvidenceOfEveryAttemptSurvivesWithoutVerbose' ./internal/timemachine/ | tee "$LAZYKUBE_TM_EVIDENCE/go-test.json"
+      - name: Publicar evidencia da medicao
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: medicao-memoria-${{ github.sha }}-go-${{ matrix.go }}
+          path: ${{ runner.temp }}/medicao-memoria
+          retention-days: 30
+          if-no-files-found: error
 
   windows:
     name: Windows

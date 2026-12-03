@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
@@ -498,8 +499,107 @@ const (
 const measureRounds = 3
 
 type verdict struct {
-	kind   verdictKind
-	reason string
+	kind     verdictKind
+	reason   string
+	evidence roundEvidence
+}
+
+type controlEvidence struct {
+	EndSpread   int64 `json:"variacao_no_fim"`
+	PointNoise  int64 `json:"ruido_por_ponto_depois_do_gc"`
+	PairedNoise int64 `json:"ruido_por_ponto_amostrado"`
+	ObjSpread   int64 `json:"incerteza_pico_objetos"`
+	LiveSpread  int64 `json:"incerteza_pico_vivo"`
+	Allowance   int64 `json:"verba"`
+}
+
+type runEvidence struct {
+	Increment    int64  `json:"incremental"`
+	LedgerPeak   int64  `json:"pico_do_livro"`
+	WorstPoint   int64  `json:"pior_ponto_vivo_menos_livro"`
+	ObjExcess    int64  `json:"maior_excesso_objetos"`
+	ObjNoise     int64  `json:"ruido_objetos"`
+	LiveExcess   int64  `json:"maior_excesso_vivo"`
+	LiveNoise    int64  `json:"ruido_vivo"`
+	Steps        int    `json:"passos"`
+	Incompletude string `json:"incompleto,omitempty"`
+}
+
+type roundEvidence struct {
+	Control controlEvidence `json:"controle"`
+	Runs    []runEvidence   `json:"historicos"`
+}
+
+type attemptEvidence struct {
+	Test     string        `json:"teste"`
+	Attempt  int           `json:"tentativa"`
+	Rounds   int           `json:"limite_de_rodadas"`
+	Outcome  string        `json:"resultado"`
+	Reason   string        `json:"motivo,omitempty"`
+	Evidence roundEvidence `json:"evidencia"`
+}
+
+func (k verdictKind) String() string {
+	switch k {
+	case verdictGate:
+		return "falha de gate"
+	case verdictInconclusive:
+		return "inconclusivo"
+	}
+	return "verde"
+}
+
+const measureEvidence = "LAZYKUBE_TM_EVIDENCE"
+
+func evidenceFile(t *testing.T) string {
+	t.Helper()
+	dir := os.Getenv(measureEvidence)
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.Map(func(r rune) rune {
+		if r == '/' || r == ' ' {
+			return '_'
+		}
+		return r
+	}, t.Name())
+	return filepath.Join(dir, name+".jsonl")
+}
+
+func writeEvidence(path string, e attemptEvidence) error {
+	line, err := json.Marshal(e)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func measureWithEvidence(t *testing.T, round func(attempt int) verdict) verdict {
+	t.Helper()
+	path := evidenceFile(t)
+	t.Logf("evidencia de cada tentativa em %s", path)
+	return repeatInconclusive(measureRounds, func(attempt int) verdict {
+		v := round(attempt)
+		if err := writeEvidence(path, attemptEvidence{Test: t.Name(), Attempt: attempt, Rounds: measureRounds, Outcome: v.kind.String(), Reason: v.reason, Evidence: v.evidence}); err != nil {
+			return gateFailed("the evidence of attempt %d could not be written, so the round proves nothing: %v", attempt, err)
+		}
+		return v
+	}, t.Logf)
 }
 
 func gateFailed(format string, args ...any) verdict {
@@ -507,6 +607,13 @@ func gateFailed(format string, args ...any) verdict {
 }
 
 func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string, ...any)) verdict {
+	var ev roundEvidence
+	v := judge(limit, runs, controlRuns, logf, &ev)
+	v.evidence = ev
+	return v
+}
+
+func judge(limit int64, runs, controlRuns []measureResult, logf func(string, ...any), ev *roundEvidence) verdict {
 	var controls []int64
 	for _, c := range controlRuns {
 		controls = append(controls, c.Live)
@@ -518,6 +625,7 @@ func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string
 	logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
 	for i, r := range runs {
 		if why := incomplete(r); why != "" {
+			ev.Runs = append(ev.Runs, runEvidence{Steps: r.Steps, Incompletude: why})
 			return gateFailed("history %d is incomplete, which is a failure and never inconclusive: %s", i, why)
 		}
 	}
@@ -526,6 +634,7 @@ func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string
 			return gateFailed("control %d is incomplete, which is a failure and never inconclusive: %s", i, why)
 		}
 	}
+	ev.Control = controlEvidence{EndSpread: cHi - cLo, PointNoise: noise, ObjSpread: objSpread, LiveSpread: liveSpread, Allowance: MeasureAllowance}
 	var measured []int64
 	var pairedNoise int64
 	failed := verdict{}
@@ -536,6 +645,8 @@ func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string
 		worst, pointPeak := worstPoint(r, controlRuns)
 		objGap, liveGap := pairedExcess(r, controlRuns, metricObjects), pairedExcess(r, controlRuns, metricCollector)
 		pairedNoise = max(pairedNoise, objGap.noise, liveGap.noise)
+		ev.Runs = append(ev.Runs, runEvidence{Increment: inc, LedgerPeak: r.LedgerPeak, WorstPoint: worst.inc - worst.reserved, ObjExcess: objGap.excess, ObjNoise: objGap.noise, LiveExcess: liveGap.excess, LiveNoise: liveGap.noise, Steps: r.Steps})
+		ev.Control.PairedNoise = pairedNoise
 		logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico de objetos %d e do vivo do coletor %d sobre a base, maior excesso sobre o livro do instante no mesmo ponto do controle %d em objetos (fase %d, indice %d, ruido %d) e %d no vivo do coletor (fase %d, indice %d, ruido %d), registros %d, objetos %d, passos %d, RSS %d, HWM %d",
 			i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objectsPeak(r), livePeak(r), objGap.excess, objGap.phase, objGap.at, objGap.noise, liveGap.excess, liveGap.phase, liveGap.at, liveGap.noise, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
 		if failed.kind == verdictGate {
@@ -620,7 +731,7 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	}
 	for _, limit := range []int64{8 << 20, 64 << 20} {
 		t.Run(strconv.FormatInt(limit>>20, 10)+"MiB", func(t *testing.T) {
-			v := repeatInconclusive(measureRounds, func(attempt int) verdict {
+			v := measureWithEvidence(t, func(attempt int) verdict {
 				t.Logf("rodada %d", attempt)
 				var runs, controlRuns []measureResult
 				for range measureRepeats {
@@ -633,7 +744,7 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 					controlRuns = append(controlRuns, c)
 				}
 				return judgeRound(limit, runs, controlRuns, t.Logf)
-			}, t.Logf)
+			})
 			if v.kind != verdictPass {
 				t.Fatal(v.reason)
 			}
@@ -877,5 +988,81 @@ func TestIncompleteMeasurementFailsAndIsNeverInconclusive(t *testing.T) {
 	var s sampler
 	if v := s.value(metrics.Sample{Name: "/nao/existe:bytes"}); v != 0 || s.invalid != 1 {
 		t.Fatal("a sample of the wrong kind is counted as invalid, never as zero bytes measured")
+	}
+}
+
+const evidenceChild = "LAZYKUBE_TM_EVIDENCE_CHILD"
+
+func TestEvidenceChild(t *testing.T) {
+	if os.Getenv(evidenceChild) == "" {
+		t.Skip("runs only as the subprocess of TestEvidenceOfEveryAttemptSurvivesWithoutVerbose")
+	}
+	noisy := verdict{kind: verdictInconclusive, reason: "fail closed: controles variaram alem da verba", evidence: roundEvidence{Control: controlEvidence{PairedNoise: MeasureAllowance + 1, Allowance: MeasureAllowance}, Runs: []runEvidence{{ObjExcess: -100, LiveExcess: -200, Steps: 7}}}}
+	clean := verdict{evidence: roundEvidence{Control: controlEvidence{PairedNoise: 1, Allowance: MeasureAllowance}, Runs: []runEvidence{{ObjExcess: -300, LiveExcess: -400, Steps: 7}}}}
+	if v := measureWithEvidence(t, func(attempt int) verdict {
+		t.Logf("rodada %d", attempt)
+		return []verdict{noisy, clean}[attempt-1]
+	}); v.kind != verdictPass {
+		t.Fatal(v.reason)
+	}
+}
+
+func TestEvidenceOfEveryAttemptSurvivesWithoutVerbose(t *testing.T) {
+	if os.Getenv(evidenceChild) != "" || os.Getenv(measureMode) != "" {
+		t.Skip("inside a subprocess")
+	}
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("the go command is not on PATH")
+	}
+	for _, format := range [][]string{nil, {"-json"}} {
+		dir := t.TempDir()
+		args := append([]string{"test", "-count=1", "-run", "^TestEvidenceChild$"}, format...)
+		cmd := exec.Command("go", append(args, ".")...)
+		cmd.Env = append(os.Environ(), evidenceChild+"=1", measureEvidence+"="+dir, "KUBECONFIG=/dev/null")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%v: %v\n%s", format, err, out)
+		}
+		if format == nil && strings.Contains(string(out), "rodada") {
+			t.Fatalf("without -v a passing test hides its log, which is why the evidence goes to a file:\n%s", out)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "TestEvidenceChild.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []attemptEvidence
+		for line := range strings.Lines(string(raw)) {
+			var e attemptEvidence
+			if err := json.Unmarshal([]byte(line), &e); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, e)
+		}
+		if len(got) != 2 {
+			t.Fatalf("%v: one line per attempt: %s", format, raw)
+		}
+		first, second := got[0], got[1]
+		if first.Attempt != 1 || first.Outcome != "inconclusivo" || !strings.Contains(first.Reason, "fail closed") || first.Evidence.Control.PairedNoise != MeasureAllowance+1 || len(first.Evidence.Runs) != 1 || first.Evidence.Runs[0].ObjExcess != -100 {
+			t.Fatalf("%v: the inconclusive attempt keeps its reason, noise and margins: %+v", format, first)
+		}
+		if second.Attempt != 2 || second.Outcome != "verde" || second.Rounds != measureRounds || second.Evidence.Runs[0].LiveExcess != -400 {
+			t.Fatalf("%v: the passing attempt is recorded too: %+v", format, second)
+		}
+	}
+}
+
+func TestEvidenceThatCannotBeWrittenFailsTheRound(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(measureEvidence, dir)
+	if err := os.Mkdir(filepath.Join(dir, "TestEvidenceThatCannotBeWrittenFailsTheRound.jsonl"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	v := measureWithEvidence(t, func(int) verdict {
+		calls++
+		return verdict{kind: verdictInconclusive, reason: "ruido"}
+	})
+	if v.kind != verdictGate || calls != 1 || !strings.Contains(v.reason, "could not be written") {
+		t.Fatalf("lost evidence is a failure and never repeated: %+v after %d calls", v, calls)
 	}
 }
