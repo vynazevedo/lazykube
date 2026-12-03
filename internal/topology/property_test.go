@@ -145,7 +145,7 @@ var edits = []edit{
 		}
 		for _, s := range []*netpath.Set{&in.Network.Services, &in.Network.Slices, &in.Network.Ingresses, &in.Network.Nodes, &in.Network.Pods} {
 			if r.IntN(5) == 0 {
-				s.State = pick(r, setStates)
+				s.State, s.Current = pick(r, setStates), r.IntN(2) == 0
 			}
 		}
 	}},
@@ -306,6 +306,9 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 	}
 	netCopies := map[string]map[string]bool{}
 	for _, row := range in.Network.Pods.Rows {
+		if !in.Network.Pods.CurrentRows() || !appdiag.Current(in.App.NetworkSource.Coverage) {
+			break
+		}
 		if row.Ref.Namespace != "loja" || row.Ref.UID == "" || row.Network == nil || row.Network.Pod == nil || row.Network.Truncated || !validName(row.Ref.Name, maxName) || !validUID(row.Ref.UID) || !validVersion(row.Ref.ResourceVersion) {
 			continue
 		}

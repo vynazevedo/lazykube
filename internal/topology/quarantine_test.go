@@ -1,12 +1,15 @@
 package topology
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
+	"github.com/vynazevedo/lazykube/internal/data"
 	"github.com/vynazevedo/lazykube/internal/netpath"
 )
 
@@ -19,6 +22,17 @@ func held(g Graph) bool {
 		}
 	}
 	return false
+}
+
+func sameButHeld(t *testing.T, got, want Graph) bool {
+	t.Helper()
+	if held(got) {
+		if !got.Partial {
+			t.Fatalf("descarte sem parcial: %v", got.Gaps)
+		}
+		got.Partial = want.Partial
+	}
+	return reflect.DeepEqual(withoutHeld(got), withoutHeld(want))
 }
 
 func withoutHeld(g Graph) Graph {
@@ -138,7 +152,7 @@ func TestRetainedFactsOfSourcesWithoutCurrentReadNeverMatter(t *testing.T) {
 		bare := in
 		clearFacts(&bare, k)
 		got, want := build(t, in), build(t, bare)
-		if !reflect.DeepEqual(withoutHeld(got), withoutHeld(want)) {
+		if !sameButHeld(t, got, want) {
 			t.Fatalf("caso %d, fonte %d %v: fatos retidos mudaram o grafo\n%v\n%v\n%v\n%v", i, k, sourcesOf(&in)[k].Coverage, names(got), names(want), got.Gaps, want.Gaps)
 		}
 	}
@@ -258,5 +272,139 @@ func TestDroppedFactsAreNeverInspected(t *testing.T) {
 		if !held(g) {
 			t.Fatalf("%s: descarte sem lacuna: %v", name, g.Gaps)
 		}
+	}
+}
+
+func kinds(g Graph, k Kind) int {
+	n := 0
+	for _, x := range g.Nodes {
+		if x.Kind == k {
+			n++
+		}
+	}
+	return n
+}
+
+func sourceOf(g Graph, k Kind) SourceCoverage {
+	for _, s := range g.Sources {
+		if s.Kind == k {
+			return s
+		}
+	}
+	return SourceCoverage{Kind: k, Coverage: appdiag.CoverageUnknown}
+}
+
+func networkSet(in *Input, k int) *netpath.Set {
+	g := &in.Network
+	return []*netpath.Set{&g.Services, &g.Slices, &g.Ingresses, &g.Classes, &g.Policies, &g.Pods, &g.Nodes}[k]
+}
+
+var staleSets = []netpath.Set{{State: netpath.SetDenied}, {State: netpath.SetAbsent}, {State: netpath.SetUnknown}, {State: netpath.SetDenied, Current: true}, {State: netpath.SetAbsent, Current: true}}
+
+func TestProbeDeniedNodeRowIsNotBroken(t *testing.T) {
+	for _, st := range staleSets {
+		in := healthy()
+		in.Network.Nodes.State, in.Network.Nodes.Current = st.State, st.Current
+		for i := range in.Network.Nodes.Rows {
+			in.Network.Nodes.Rows[i].Network.Node.Ready = data.TriFalse
+		}
+		g := build(t, in)
+		n := find(t, g, KindNode, "node-1")
+		if n.State != appdiag.StateUnknown || n.Text != "node não lido" || !held(g) || !g.Partial {
+			t.Fatalf("%+v: node retido virou %v %v %q", st, n.State, n.Coverage, n.Text)
+		}
+	}
+}
+
+func TestProbeDeniedServiceRowNeverEntersTheGraph(t *testing.T) {
+	for _, st := range staleSets {
+		in := healthy()
+		in.Network.Services.State, in.Network.Services.Current = st.State, st.Current
+		g := build(t, in)
+		if kinds(g, KindService) != 0 || !held(g) || appdiag.Current(sourceOf(g, KindService).Coverage) {
+			t.Fatalf("%+v: Service retido no grafo: %v %+v", st, names(g), g.Sources)
+		}
+	}
+}
+
+func TestCurrentPartialSetKeepsItsRows(t *testing.T) {
+	in := healthy()
+	in.Network.Nodes.State, in.Network.Nodes.Current = netpath.SetUnknown, true
+	in.Network.Nodes.Rows[0].Network.Node.Ready = data.TriFalse
+	g := build(t, in)
+	if n := find(t, g, KindNode, "node-1"); n.State != appdiag.StateBroken || held(g) {
+		t.Fatalf("parcial atual perdeu a falha observada: %+v %v", n, g.Gaps)
+	}
+	if n := find(t, g, KindNode, "node-2"); n.State == appdiag.StateReady {
+		t.Fatalf("parcial atual ficou pronto: %+v", n)
+	}
+}
+
+func TestRetainedRowsOfEachNetworkSetNeverMatter(t *testing.T) {
+	r := rand.New(rand.NewPCG(31, 2026))
+	bases := []func() Input{healthy, func() Input { return rollout(healthy()) }}
+	for i := range 1500 {
+		in := pick(r, bases)()
+		for range r.IntN(4) {
+			pick(r, edits).apply(r, &in)
+		}
+		k := r.IntN(7)
+		st := pick(r, staleSets)
+		s := networkSet(&in, k)
+		s.State, s.Current = st.State, st.Current
+		bare := in
+		bare.Network = in.Network
+		*networkSet(&bare, k) = netpath.Set{State: st.State, Current: st.Current}
+		got, want := build(t, in), build(t, bare)
+		if !sameButHeld(t, got, want) {
+			t.Fatalf("caso %d, conjunto %d %+v: linhas retidas mudaram o grafo\n%v\n%v\n%v\n%v", i, k, st, names(got), names(want), got.Gaps, want.Gaps)
+		}
+	}
+}
+
+func TestDroppedSetRowsAreNeverInspected(t *testing.T) {
+	huge := strings.Repeat("x", MaxItemBytes+1)
+	for k := range 7 {
+		in := healthy()
+		s := networkSet(&in, k)
+		s.State, s.Current = netpath.SetDenied, false
+		s.Rows = append(s.Rows, data.ResourceRow{Ref: ref("loja", huge, "")})
+		g := build(t, in)
+		for _, gap := range g.Gaps {
+			if strings.Contains(gap, "fora do contrato") || strings.Contains(gap, "acima do orçamento") {
+				t.Fatalf("conjunto %d: linha descartada foi inspecionada: %v", k, g.Gaps)
+			}
+		}
+		if !held(g) {
+			t.Fatalf("conjunto %d: descarte sem lacuna: %v", k, g.Gaps)
+		}
+	}
+}
+
+func TestHeldGapNamesTheSetAndItsReason(t *testing.T) {
+	for st, want := range map[netpath.SetState]string{
+		netpath.SetDenied:  "2 fatos retidos de Nodes ignorados: cobertura negada, não autoritativa",
+		netpath.SetAbsent:  "2 fatos retidos de Nodes ignorados: cobertura não servida, não autoritativa",
+		netpath.SetUnknown: "2 fatos retidos de Nodes ignorados: cobertura desconhecida, não autoritativa",
+	} {
+		in := healthy()
+		in.Network.Nodes.State = st
+		if g := build(t, in); !slices.Contains(g.Gaps, want) {
+			t.Fatalf("%v: %q fora de %v", st, want, g.Gaps)
+		}
+	}
+}
+
+func TestStaleNetworkSourceLeavesOneGap(t *testing.T) {
+	in := healthy()
+	in.App.NetworkSource = appdiag.Source{Coverage: appdiag.CoverageStale}
+	var got []string
+	for _, gap := range build(t, in).Gaps {
+		if strings.Contains(gap, "não autoritativa") {
+			got = append(got, gap)
+		}
+	}
+	if want := fmt.Sprintf("%d fatos retidos de rede ignorados: cobertura desatualizada, não autoritativa", networkRows(healthy().Network)); len(got) != 1 || got[0] != want {
+		t.Fatalf("%v, esperado só %q", got, want)
 	}
 }

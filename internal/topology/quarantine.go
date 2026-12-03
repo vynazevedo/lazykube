@@ -20,16 +20,31 @@ func ownersCoverage(in Input) appdiag.Coverage {
 	return appdiag.CoverageComplete
 }
 
+type namedSet struct {
+	label string
+	set   *netpath.Set
+}
+
+func sets(g *netpath.Graph) []namedSet {
+	return []namedSet{{"Services", &g.Services}, {"EndpointSlices", &g.Slices}, {"Ingresses", &g.Ingresses}, {"IngressClasses", &g.Classes}, {"NetworkPolicies", &g.Policies}, {"pods da rede", &g.Pods}, {"Nodes", &g.Nodes}}
+}
+
 func networkRows(g netpath.Graph) int {
 	n := 0
 	for _, s := range sets(&g) {
-		n += len(s.Rows)
+		n += len(s.set.Rows)
 	}
 	return n
 }
 
-func sets(g *netpath.Graph) []*netpath.Set {
-	return []*netpath.Set{&g.Services, &g.Slices, &g.Ingresses, &g.Classes, &g.Policies, &g.Pods, &g.Nodes}
+func setCoverageOf(s netpath.Set) appdiag.Coverage {
+	switch s.State {
+	case netpath.SetDenied:
+		return appdiag.CoverageDenied
+	case netpath.SetAbsent:
+		return appdiag.CoverageNotServed
+	}
+	return appdiag.CoverageUnknown
 }
 
 func quarantine(in Input) (Input, []heldFacts) {
@@ -65,12 +80,21 @@ func quarantine(in Input) (Input, []heldFacts) {
 	hold(a.LimitSource, "LimitRanges", len(a.Limits), func() { a.Limits = nil })
 	hold(a.NetworkSource, "rede", networkRows(in.Network), func() {
 		for _, s := range sets(&in.Network) {
-			s.Rows = nil
-			if s.State == netpath.SetKnown {
-				s.State = netpath.SetUnknown
+			s.set.Rows = nil
+			if s.set.State == netpath.SetKnown {
+				s.set.State = netpath.SetUnknown
 			}
 		}
 	})
+	for _, s := range sets(&in.Network) {
+		if s.set.CurrentRows() {
+			continue
+		}
+		if n := len(s.set.Rows); n > 0 {
+			out = append(out, heldFacts{label: s.label, coverage: setCoverageOf(*s.set), facts: n})
+		}
+		s.set.Rows = nil
+	}
 	hold(in.SpecSource, "specs de pod", len(in.Specs), func() { in.Specs = nil })
 	hold(in.ConfigSource, "ConfigMaps", len(in.ConfigMaps), func() { in.ConfigMaps = nil })
 	hold(in.SecretSource, "Secrets", len(in.Secrets), func() { in.Secrets = nil })

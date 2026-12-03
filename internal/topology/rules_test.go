@@ -134,8 +134,9 @@ func TestServiceWithoutRouteOrSelector(t *testing.T) {
 	}
 	in = healthy()
 	in.Network.Services.State = netpath.SetAbsent
-	if svc := find(t, build(t, in), KindService, "checkout"); svc.Coverage != appdiag.CoverageNotServed {
-		t.Fatalf("%+v", svc)
+	g = build(t, in)
+	if kinds(g, KindService) != 0 || sourceOf(g, KindService).Coverage != appdiag.CoverageNotServed || !held(g) {
+		t.Fatalf("Service de conjunto não servido: %v %+v", names(g), g.Sources)
 	}
 }
 
