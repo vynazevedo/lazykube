@@ -400,7 +400,7 @@ func (j *Journal) observe(op Op, p projection) error {
 	if known {
 		o := j.object(ref)
 		last := j.record(o.last)
-		if last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind && p.omitted&OmitTruncated == 0 {
+		if last.At >= j.cutoffLocked() && last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind && p.omitted&OmitTruncated == 0 {
 			o.rename(p)
 			return nil
 		}
@@ -623,7 +623,7 @@ func (j *Journal) fill(s *slot, req ReadRequest) uint64 {
 			if j.slot(i).At < cutoff {
 				break
 			}
-			j.fillRow(int32(i), &s.rows[side][n])
+			j.fillRow(int32(i), &s.rows[side][n], cutoff)
 			n++
 		}
 		s.n[side] = n

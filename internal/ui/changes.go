@@ -62,7 +62,7 @@ func changeRow(r draw.Region, c *timemachine.Row) int {
 		color = theme.Warn
 	case c.Op == timemachine.OpDelete:
 		color = theme.Err
-	case c.First:
+	case c.First || c.PrevExpired:
 		color = theme.TextMid
 	}
 	x := r.Text(0, 0, c.Time().Format("15:04:05"), draw.Fg(theme.Muted)) + changeGap

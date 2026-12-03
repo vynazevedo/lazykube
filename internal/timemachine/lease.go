@@ -125,7 +125,9 @@ func (v View) Row(side Side, i int) (Row, bool) {
 	if s.gen.Load() != v.gen || side >= sidesPerSlot || i < 0 || i >= recent(s, side, cutoff) {
 		return Row{}, false
 	}
-	return s.rows[side][i], true
+	r := s.rows[side][i]
+	r.expire(cutoff)
+	return r, true
 }
 
 func recent(s *slot, side Side, cutoff int64) int {

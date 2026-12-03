@@ -94,6 +94,17 @@ type Row struct {
 	Name    [MaxLabel]byte
 	NFields uint8
 	Fields  [maxFields]FieldRow
+
+	PrevExpired bool
+	prevAt      int64
+	diffed      bool
+}
+
+func (r *Row) expire(cutoff int64) {
+	if r.diffed && r.prevAt < cutoff {
+		r.NFields, r.Fields, r.First, r.PrevExpired = 0, [maxFields]FieldRow{}, false, true
+	}
+	r.prevAt, r.diffed = 0, false
 }
 
 func (r *Row) Label() string {
@@ -116,6 +127,8 @@ func (r *Row) Summary() string {
 		return "gravacao pausada: mudancas seguintes nao registradas"
 	case r.Op == OpDelete:
 		return "removido (evento de remocao observado)"
+	case r.PrevExpired:
+		return "anterior fora do horizonte de 24 h, sem valor anterior"
 	case r.First:
 		return "primeira observacao"
 	case r.NFields == 0:
@@ -137,7 +150,7 @@ func (r *Row) Summary() string {
 	return strings.Join(parts, ", ")
 }
 
-func (j *Journal) fillRow(i int32, row *Row) {
+func (j *Journal) fillRow(i int32, row *Row, cutoff int64) {
 	r := j.record(i)
 	*row = Row{Seq: r.Seq, At: r.At, Object: r.Object, Kind: r.Kind, Op: r.Op, Omitted: r.Omitted}
 	if r.ref >= 0 {
@@ -153,11 +166,20 @@ func (j *Journal) fillRow(i int32, row *Row) {
 	if r.Op != OpUpsert {
 		return
 	}
-	if r.prev < 0 || j.record(r.prev).Op == OpDelete {
+	if r.prev < 0 {
 		row.First = true
 		return
 	}
 	prev := j.record(r.prev)
+	if prev.At < cutoff {
+		row.PrevExpired = true
+		return
+	}
+	row.prevAt, row.diffed = prev.At, true
+	if prev.Op == OpDelete {
+		row.First = true
+		return
+	}
 	diff(r.Kind, prev.Facts, r.Facts, prev.Omitted, r.Omitted, row)
 }
 

@@ -158,8 +158,16 @@ relogio da sessao a cada leitura e a cada acesso da `View`, entao um leitor pres
 linhas que passam do horizonte durante a leitura. O horizonte so avanca: um relogio que volta
 nao traz de volta o que ja expirou. A leitura para no primeiro registro expirado, da mais nova
 para a mais antiga, e nunca pula por cima dele: se o relogio recuou enquanto se gravava, um
-registro mais antigo com horario maior fica escondido junto. O horizonte esconde, nao libera:
-a memoria continua cobrada ate o encerramento.
+registro mais antigo com horario maior fica escondido junto. Nada alem do horizonte aparece nem como valor anterior: o
+diff de uma linha recente cujo registro anterior ja passou do horizonte vira "anterior fora do
+horizonte de 24 h, sem valor anterior", sem campos, sem "primeira observacao" e sem revelar se
+o anterior era uma remocao; a checagem e refeita a cada acesso da `View`, entao um diff aberto
+perde os valores quando o anterior expira durante a leitura, e a copia entregue nunca leva o
+horario do anterior. O escritor tambem nao deduplica contra um registro expirado: uma
+observacao igual ao ultimo registro alem do horizonte e gravada de novo, para que a presenca de
+uma linha nao revele se o valor mudou. Uma linha ja copiada pelo consumidor antes de expirar nao
+pode ser revogada. O horizonte esconde, nao libera: a memoria continua cobrada ate o
+encerramento.
 
 A garantia cobre a API do pacote e os consumidores registrados. Codigo do mesmo processo
 ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
