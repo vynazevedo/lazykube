@@ -60,6 +60,14 @@ diferentes ao mesmo tempo, o que so aparece se o adaptador concatenar snapshots,
 misturar GET com listagem ou misturar caches ou historico com estado atual. O
 adaptador deve entregar uma observacao por identidade.
 
+### Cobertura desligada
+
+`CoverageDisabled` marca uma fonte que o app decidiu nao ler (por politica ou porque
+a versao nao le essa fonte). Nao e ausencia, negacao nem erro do servidor: o elo
+fica indeterminado com "cobertura desligada" e o relatorio fica parcial. Na ordem
+de pior cobertura ela fica depois de completa, parcial, coletando e desatualizada,
+e antes de desconhecida, nao servida e negada.
+
 ### O que e garantido
 
 - Objeto com copias conflitantes nunca deixa um elo pronto: pronto vira
