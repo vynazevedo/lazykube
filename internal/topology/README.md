@@ -77,7 +77,9 @@ de identidade, nunca de chegada), copias por identidade
 (`maxCopies`), nos e arestas intermediarios (16 vezes os limites de saida). Ao
 esgotar, a fase para de forma deterministica e o grafo fica `Partial` e `Truncated`
 com a lacuna "orcamento de trabalho esgotado em ...". Copias acima do teto nao sao
-comparadas: contam todas como conflitantes. O contexto e consultado a cada 256
+comparadas: contam todas como conflitantes, e os campos exibidos (nome, UID, RV,
+geracao, estado, cobertura e texto) saem de uma ordem total sobre esses mesmos campos,
+entao a ordem de chegada nunca muda o que aparece. O contexto e consultado a cada 256
 passos em todas as fases.
 
 ## Estado sem algoritmo duplicado
@@ -131,6 +133,15 @@ a cobertura fica parcial, pronto vira indeterminado e o texto diz quantas copias
 As arestas sao a uniao das arestas de todas as copias, e toda aresta que toca um no
 conflitante tem `Conflict` e nunca fica pronta. A spec do pod com copias conflitantes
 marca o pod da mesma forma.
+
+As linhas de rede do pod (`Network.Pods`) tambem sao copias. Cada combinacao de uma
+copia do diagnostico com uma linha de rede do mesmo UID e uma versao do no, entao duas
+linhas de rede divergentes (labels, Ready, terminando ou RV) deixam o pod conflitante.
+A selecao por Service e a uniao: basta uma copia ter labels que o seletor aceita para a
+aresta existir, e ela leva o pior estado de prontidao entre as copias. Ate 8 linhas de
+rede por UID sao comparadas; acima disso, todas contam como copias, o pod e conflitante
+e o grafo fica `Truncated`. Linha de rede truncada ou sem fatos de pod nao conta como
+copia e nao justifica selecao.
 
 ## Arestas
 
