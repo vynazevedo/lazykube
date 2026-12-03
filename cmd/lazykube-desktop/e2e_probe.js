@@ -16,6 +16,29 @@
   const used = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).fontFamily : "ausente"; };
   r.fontUsed = { title: used(".brand-name"), text: used("body"), mono: used(".badge strong") };
   r.fontCheck = [document.fonts.check('700 16px "Space Grotesk"'), document.fonts.check('400 16px "Inter"'), document.fonts.check('400 16px "JetBrains Mono"')];
+  try {
+    document.getElementById("nav-topology").click();
+    for (let i = 0; i < 100 && !document.documentElement.dataset.topology; i++) await settle(50);
+    r.topology = document.documentElement.dataset.topology;
+    r.topoOverviewHidden = document.getElementById("overview").hidden === true && document.getElementById("topology").hidden === false;
+    r.topoColumns = [...document.querySelectorAll("#topo-svg .col-label")].map((x) => x.textContent).join(",");
+    r.topoNodes = document.querySelectorAll("#topo-svg .node").length;
+    r.topoEdges = document.querySelectorAll("#topo-svg .edge").length;
+    const area = document.getElementById("topo-svg").getBoundingClientRect();
+    r.topoVisible = area.width > 300 && area.height > 100;
+    document.querySelectorAll("#topo-scenes .scene")[1].click();
+    await settle(50);
+    r.topoBrokenNodes = document.querySelectorAll("#topo-svg .node.tone-bad").length;
+    r.topoAttentionEdges = document.querySelectorAll("#topo-svg .edge-attention").length;
+    r.topoLinks = document.querySelectorAll("#topo-links tr").length;
+    const pod = [...document.querySelectorAll("#topo-svg .node")].find((n) => (n.getAttribute("aria-label") || "").startsWith("Pod checkout-9c2d-x"));
+    pod.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await settle(50);
+    r.topoDetail = document.querySelector("#topo-detail .detail-name")?.textContent;
+    r.topoSelectedEdges = document.querySelectorAll("#topo-svg .edge-active").length;
+    document.getElementById("nav-overview").click();
+    r.topoBack = document.getElementById("overview").hidden === false;
+  } catch (e) { r.topology = "erro " + e; }
   try { eval("1"); r.eval = "permitido"; } catch (e) { r.eval = "bloqueado"; }
   try { new Function("return 1")(); r.newFunction = "permitido"; } catch (e) { r.newFunction = "bloqueado"; }
   window.__inline = 0;
