@@ -77,6 +77,13 @@ quota, LimitRange e rede) cai em um de dois grupos pela cobertura:
   retidos de <fonte> ignorados: cobertura <X>, nao autoritativa." (regra
   `fonte-nao-autoritativa`).
 
+Descartar fatos nunca vira "nao aplicavel" nem "nenhum". Nao aplicavel so vem da
+natureza do alvo (pod isolado nao tem admissao nem rollout, HPA so vale para
+Deployment e StatefulSet, Job e CronJob sem relatorio de rede carregado nao tem
+rota) ou de uma fonte com leitura atual. Se a quarentena descartou o relatorio de
+rede de um Job ou CronJob, o elo Rede fica indeterminado com a evidencia do
+descarte.
+
 A associacao de pods depende do dono: para Deployment, a cobertura dos pods e a pior
 entre pods e ReplicaSets; para CronJob, entre pods e Jobs. Sem leitura atual do
 dono, nenhum pod e associado e o elo Pods fica indeterminado, nunca "0/N
