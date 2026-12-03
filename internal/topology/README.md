@@ -13,9 +13,38 @@ client-go, Wails ou tela, e nao le valores de Secret.
   IngressClasses, NetworkPolicies, pods e nodes).
 - `Labels`: labels do template do workload, para o netpath.
 - `Specs`: por pod, `spec.nodeName` e os nomes de ConfigMaps, Secrets e PVCs
-  referenciados. Ate 64 nomes de cada tipo por pod.
+  referenciados. Ate 64 nomes distintos de cada tipo por pod; acima disso o grafo
+  fica `Partial` e `Truncated`. A cobertura de `SpecSource` entra na cobertura das
+  fontes de Node, ConfigMap, Secret e PVC: sem specs completas, nao se sabe o que
+  falta.
 - `ConfigMaps`, `Secrets`, `Claims`: somente metadados (namespace, nome, UID,
   resourceVersion e, no PVC, a fase). Secret nunca tem conteudo no DTO.
+
+## Admissao da entrada
+
+Antes de qualquer trabalho, `Build` filtra cada lista pelo namespace do alvo (nodes
+e IngressClasses nao tem namespace) e valida a identidade de cada item: nome nao
+vazio, ate 253 bytes (namespace ate 63), UID ate 128 bytes, sem espaco, controle,
+formatacao Unicode, `/` ou `:` (o que tambem o mantem igual ao texto sanitizado). Item fora do
+contrato e descartado e conta como lacuna; o grafo fica `Partial`. Lista com mais
+de `MaxInputRows` itens no namespace nao e lida: a fonte vira desconhecida e o grafo
+fica `Partial` e `Truncated`.
+
+O ID de um no e `kind|namespace|identidade`, cada parte com `strconv.QuoteToASCII`
+sobre o valor bruto. O escape e reversivel, entao identidades distintas nunca
+compartilham ID; grupos usam `grupo|tipo`, que nunca comeca com aspas. O ID serve
+para desenhar e ligar arestas, nao para autorizar acao.
+
+## Orcamento de trabalho
+
+Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado
+antes de crescer: pares seletor e pod de Services e PDBs, referencias de pod,
+serializacoes para comparar copias (`maxDumps`), copias por identidade
+(`maxCopies`), nos e arestas intermediarios (16 vezes os limites de saida). Ao
+esgotar, a fase para de forma deterministica e o grafo fica `Partial` e `Truncated`
+com a lacuna "orcamento de trabalho esgotado em ...". Copias acima do teto nao sao
+comparadas: contam todas como conflitantes. O contexto e consultado a cada 256
+passos em todas as fases.
 
 ## Estado sem algoritmo duplicado
 
@@ -37,7 +66,10 @@ Pronto com cobertura diferente de completa vira indeterminado.
 
 ## Associacao
 
-A aplicacao e associada por UID e namespace: ReplicaSets pelo `OwnerUID` do
+A aplicacao e associada por UID e namespace, e so quando o alvo tem UID e o
+controlador lido tem o mesmo UID, tipo, nome e namespace. Sem isso, o workload vira
+um no indeterminado com a identidade do alvo e nada e associado a ele; pod alvo sem
+UID ou nao lido tambem vira no indeterminado. Depois: ReplicaSets pelo `OwnerUID` do
 controlador, pods pelo `OwnerUID` do controlador ou de um ReplicaSet associado,
 specs pelo UID do pod. Nome ou prefixo nunca associa um objeto a aplicacao.
 
@@ -49,7 +81,13 @@ seleciona um pod ja associado; o PDB, quando o seletor seleciona um pod associad
 ou e indeterminado.
 
 Linhas de rede de outros namespaces sao descartadas antes do netpath; nodes e
-IngressClasses, que nao tem namespace, ficam.
+IngressClasses, que nao tem namespace, ficam. O grafo e a visao do namespace do
+alvo: uma linha truncada ou negada em outro namespace nao muda nada nele, e nenhuma
+evidencia de outro namespace vira certeza aqui.
+
+Acima de `appdiag.MaxPods` pods associados, o diagnostico avalia so parte deles;
+todos os pods ficam com cobertura parcial (nenhum fica pronto por ele) e o grafo fica
+`Partial` e `Truncated`.
 
 ## Copias da mesma identidade
 
@@ -82,9 +120,11 @@ sao mantidos por tipo (entrada, servico, workload, depois revisoes, pods, nodes 
 configuracao) e, dentro do tipo, do mais grave para o mais saudavel. O excedente de
 cada tipo vira um no de grupo ("mais N") com o pior estado e a pior cobertura dos
 ocultos; sem espaco para um grupo por tipo, os ultimos tipos se juntam em um grupo
-"Objetos". As arestas para nos ocultos passam para o grupo. Acima de 400 arestas, as
+"Objetos". O grupo conta em `Conflicts` os nos conflitantes que absorve e, com
+algum, nunca fica pronto. As arestas para nos ocultos passam para o grupo e, como
+tocam um no conflitante, tem `Conflict` e nunca ficam prontas. Acima de 400 arestas, as
 mais saudaveis saem primeiro. Qualquer corte marca `Truncated` e `Partial` e entra
-nas lacunas.
+nas lacunas, e toda lacuna marca `Partial`.
 
 O layout e logico: coluna (Entrada, Servico, Workload, Revisoes, Pods, Nodes,
 Configuracao) e linha. Cada coluna e ordenada pela menor linha dos vizinhos ja
@@ -94,7 +134,8 @@ pods; EndpointSlices ficam logo abaixo do Service delas; grupos vao ao fim.
 ## Fora deste pacote
 
 - EndpointSlice para pod: a projecao do endpoint traz `targetRef` sem UID, entao a
-  aresta nao e desenhada para nao associar por nome.
-- Jobs de CronJob e ControllerRevisions de StatefulSet nao sao nos.
+  aresta nao e desenhada para nao associar por nome; o texto da slice diz isso.
+- Jobs de CronJob e ControllerRevisions de StatefulSet nao sao nos, nem os pods dos
+  Jobs.
 - O adaptador (N2/D2) monta a entrada, isola sessao e garante uma observacao por
   identidade; o renderer (N3) desenha a partir das posicoes logicas.
