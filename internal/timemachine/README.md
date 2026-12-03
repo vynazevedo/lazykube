@@ -21,8 +21,15 @@ Os fatos sao enums, booleanos, inteiros e um fingerprint de 8 bytes: nenhum `Rec
 texto vindo do cluster. Valor fora do enum vira "valor desconhecido", distinto do `Unknown`
 reportado pelo Kubernetes, e o texto original e descartado. O fingerprint de imagem e HMAC
 com chave aleatoria por journal, que nunca sai do processo; serve apenas para dizer
-"imagem mudou (valor omitido)". A projecao percorre no maximo 64 imagens e nunca copia o
-objeto, entao a alocacao nao cresce com o tamanho da entrada.
+"imagem mudou (valor omitido)".
+
+O trabalho da projecao e limitado e ela nunca copia o objeto: no maximo 256 containers
+percorridos (init e normais), 256 status de container, 32 condicoes, 64 imagens no HMAC e
+4 KiB por imagem. Passar de qualquer limite marca `OmitTruncated`. Com status alem do
+limite, containers prontos e restarts ficam "sem valor" em vez de uma soma parcial. Com
+projecao truncada a imagem e indeterminada: o diff diz "imagem: mudanca nao determinada
+(alem do limite de projecao)" e a observacao nunca e descartada como duplicata, porque
+uma mudanca alem do limite nao aparece nos fatos.
 
 Fica de fora, sempre: Secret (recusado pelo tipo, inclusive como metadados parciais,
 unstructured ou tombstone, antes de ler qualquer campo), ConfigMap, Event, Service e todo
@@ -37,19 +44,29 @@ em vez de "sem alteracao". Recusas so incrementam contadores em `Usage`.
 A identidade e o UID: cada UID recebe um `ObjectID` aleatorio de 16 bytes. Mesmo nome com
 UID novo e outro objeto; o mesmo UID visto de novo depois do delete recomeca como primeira
 observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID para
-`ObjectID` e o nome `namespace/nome` ficam so em memoria, fora dos registros; nome invalido
-vira alias como `Pod#3`. A ordem e a `Seq` local de recebimento, nao a ordem do apiserver;
+`ObjectID` e o nome `namespace/nome` ficam so em memoria, fora dos registros, e sao
+clonados ao guardar para nao prender o buffer de origem; nome invalido vira alias como
+`Pod#3`. A ordem e a `Seq` local de recebimento, nao a ordem do apiserver;
 o resourceVersion nao e guardado nem comparado. Observacao com os mesmos fatos e omissoes
 do registro anterior do objeto nao gera registro. Tombstone sem identidade completa gera
 `OpGap`, nunca um delete inferido.
 
 ## Orcamento
 
-O orcamento padrao e 64 MiB. O journal cobra um custo fixo por objeto (UID e nome no
-maximo) e aloca registros em blocos de 256, cobrados inteiros antes de alocar. Se o
-proximo custo passar do orcamento, a gravacao pausa: nada e apagado ou sobrescrito, o
-registro entra em `Usage.Paused` com horario e `Dropped` conta o que foi descartado dali em
-diante. `Used` nunca passa de `Budget`.
+O orcamento padrao e 64 MiB e e um orcamento logico interno do journal. Ele cobra uma
+reserva fixa de leitura desde a criacao (uma pagina de `Changes` no pior caso), um custo
+fixo por objeto (UID e nome no tamanho maximo e folga de mapa) e blocos de 256 registros,
+cobrados inteiros antes de alocar. Se o proximo custo passar do orcamento, a gravacao
+pausa: nada e apagado ou sobrescrito, `Usage.Paused` guarda o horario e `Dropped` conta o
+que foi descartado dali em diante. `Used` nunca passa de `Budget`, e um teste mede o heap
+real com UID e nome no tamanho maximo ate a pausa e confirma que ele fica abaixo do
+orcamento.
+
+Leituras sao paginadas: `Records(from, limit)` e `Changes(limit)` devolvem no maximo 64
+itens, copiados sob o mutex, uma leitura por vez. A copia entregue pertence ao chamador e
+nao e cobrada: quem guardar varias paginas responde por elas. Por isso este orcamento nao
+e o limite global de 64 MiB da spec (fila, indices e replay): a integracao com dados reais
+(T2) fica bloqueada ate existir esse limite global medido (T7).
 
 ## Demo e lista de mudancas
 
@@ -61,7 +78,9 @@ desenha essa lista; ela ainda nao esta ligada a nenhuma tela.
 
 ## Limites
 
-Projecao reduz exposicao mas nao prova ausencia de segredo em campo permitido: numeros e
-contagens ainda revelam a operacao do cluster. O nome em memoria pode ser sensivel. Nada
-aqui grava em disco, assina informers, calcula topologia ou faz replay; habilitar com
-dados reais depende das fases seguintes e da decisao de risco da spec.
+Projecao reduz exposicao mas nao prova ausencia de segredo em campo permitido: numeros,
+contagens e capacidades ainda revelam a operacao do cluster, e o nome em memoria pode ser
+sensivel. Em 2026-12-02 o usuario decidiu permitir esses metadados, inclusive nomes e
+imagens, nunca Secret; a decisao nao amplia a allowlist acima. Nada aqui grava em disco,
+assina informers, calcula topologia ou faz replay; disco privado com ACL por plataforma,
+retencao de 24h e apagar ou desligar continuam nas fases seguintes.
