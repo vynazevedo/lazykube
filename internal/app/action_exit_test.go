@@ -86,12 +86,31 @@ func TestSmallTerminalQuitWhileSendingReportsTheOperation(t *testing.T) {
 	d.wantLine(s.byContext["alpha"], id)
 }
 
+func (d *rootDriver) settled() actionDoneMsg {
+	for {
+		msg := <-d.msgs
+		if done, ok := msg.(actionDoneMsg); ok {
+			return done
+		}
+		d.dispatch(msg)
+	}
+}
+
 func TestExitAfterSessionSwitchReportsUntilResultIsSeen(t *testing.T) {
 	d, s := sessionDriver(t)
-	id := d.holdSend(s.byContext["alpha"])
+	f := s.byContext["alpha"]
+	id := d.holdSend(f)
 	next, cmd := d.r.begin(d.r.pending)
 	d.r = next.(Root)
-	d.wantLine(s.byContext["alpha"], id)
+	if got := Unfinished(d.r); len(got) != 1 || got[0].Context != "alpha" || got[0].OperationID != id {
+		t.Fatalf("the switch keeps the line while the send ends: %+v", got)
+	}
+	done := d.settled()
+	d.wantLine(f, id)
+	if outcome, _ := outcomeOf(f, id); outcome != string(guard.Unknown) {
+		t.Fatalf("the canceled send is recorded as unknown: %q", outcome)
+	}
+	d.dispatch(done)
 	d.run(cmd)
 	d.until("late result", inStage(actionResult))
 	if got := Unfinished(d.r); len(got) != 0 {
