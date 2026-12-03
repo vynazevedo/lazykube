@@ -10,7 +10,7 @@ import (
 
 func (b *builder) clipRefs(k Kind, refs []string) ([]string, bool) {
 	if len(refs) > maxRefsPerKind {
-		b.refused[k] = true
+		b.degrade(k, appdiag.CoverageUnknown)
 		return nil, true
 	}
 	if !b.budget.charge(len(refs), "referências de pod") {
@@ -23,6 +23,7 @@ func (b *builder) clipRefs(k Kind, refs []string) ([]string, bool) {
 	out = slices.DeleteFunc(out, func(s string) bool {
 		if s != "" && !validName(s, maxName) {
 			b.adm.rejected["referências de pod"]++
+			b.degrade(k, appdiag.CoveragePartial)
 			return true
 		}
 		return s == ""

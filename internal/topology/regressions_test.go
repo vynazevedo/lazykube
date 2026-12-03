@@ -2,6 +2,7 @@ package topology
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
@@ -693,7 +694,7 @@ func TestLargeFieldsAreRejectedBeforeSerializing(t *testing.T) {
 	}
 	big := strings.Repeat("x", MaxItemBytes)
 	wide := map[string]string{}
-	for i := range MaxItemBytes / 16 {
+	for i := range MaxItemBytes / 8 {
 		wide[fmt.Sprint(i)] = "v"
 	}
 	for name, mutate := range map[string]func(*Input){
@@ -732,8 +733,8 @@ func TestLargeFieldsAreRejectedBeforeSerializing(t *testing.T) {
 
 func TestInputByteBudgetFailsClosed(t *testing.T) {
 	in := healthy()
-	phase := strings.Repeat("P", MaxItemBytes-1024)
-	for i := range MaxInputBytes/(MaxItemBytes-1024) + 2 {
+	phase := strings.Repeat("P", MaxItemBytes-8192)
+	for i := range MaxInputBytes/(MaxItemBytes-8192) + 2 {
 		r := podRow(fmt.Sprintf("x-%05d", i), fmt.Sprintf("x-%05d", i), data.TriTrue)
 		r.Network.Pod.Phase = phase
 		in.Network.Pods.Rows = append(in.Network.Pods.Rows, r)
@@ -808,6 +809,159 @@ func TestOutOfRangeEnumsAreUnknown(t *testing.T) {
 	for _, want := range []string{"1 fontes de Secrets fora do contrato de identidade ou tamanho ignorados", "1 estados de lista de Nodes fora do contrato de identidade ou tamanho ignorados"} {
 		if !slices.Contains(g.Gaps, want) {
 			t.Fatalf("%q ausente em %v", want, g.Gaps)
+		}
+	}
+}
+
+func TestRejectedItemNeverProvesAbsence(t *testing.T) {
+	big := strings.Repeat("x", MaxItemBytes)
+	cases := []struct {
+		name   string
+		kind   Kind
+		node   string
+		mutate func(*Input)
+	}{
+		{"Secret com UID inválido", KindSecret, "checkout-db", func(in *Input) { in.Secrets[0].UID = "sec\n1" }},
+		{"Secret com versão inválida", KindSecret, "checkout-db", func(in *Input) { in.Secrets[0].ResourceVersion = "1\u202e" }},
+		{"ConfigMap com UID inválido", KindConfigMap, "checkout-config", func(in *Input) { in.ConfigMaps[0].UID = "cm\x00" }},
+		{"PVC grande", KindPVC, "checkout-cache", func(in *Input) { in.Claims[0].Phase = big }},
+		{"node de rede inválido", KindNode, "node-1", func(in *Input) { in.Network.Nodes.Rows[0].Ref.UID = "n\n1" }},
+		{"node de rede grande", KindNode, "node-1", func(in *Input) { in.Network.Nodes.Rows[0].Network.Node.Internal = []string{big} }},
+		{"spec rejeitada", KindSecret, "", func(in *Input) { in.Specs[0].UID = "pod\na" }},
+		{"pod rejeitado", KindPod, "", func(in *Input) { in.App.Pods[0].UID = "pod\na" }},
+		{"service rejeitado", KindService, "", func(in *Input) { in.Network.Services.Rows[1].Ref.UID = "svc\n2" }},
+		{"slice rejeitada", KindEndpointSlice, "", func(in *Input) { in.Network.Slices.Rows[1].Ref.UID = "es\n2" }},
+		{"ingress rejeitado", KindIngress, "", func(in *Input) { in.Network.Ingresses.Rows[1].Ref.UID = "ing\n2" }},
+		{"hpa rejeitado", KindHPA, "", func(in *Input) { in.App.HPAs = append(in.App.HPAs, appdiag.HPA{Name: "x\ny"}) }},
+		{"pdb rejeitado", KindPDB, "", func(in *Input) { in.App.PDBs = append(in.App.PDBs, appdiag.PDB{Name: "x\ny"}) }},
+		{"replicaset rejeitado", KindReplicaSet, "", func(in *Input) { in.App.ReplicaSets[0].OwnerUID = "dep\n1" }},
+		{"referência inválida", KindSecret, "", func(in *Input) { in.Specs[0].Secrets = append(in.Specs[0].Secrets, "x\ny") }},
+	}
+	for _, c := range cases {
+		for _, src := range []appdiag.Coverage{appdiag.CoverageComplete, appdiag.CoverageDenied, appdiag.CoverageNotServed} {
+			t.Run(c.name+" "+src.String(), func(t *testing.T) {
+				in := healthy()
+				in.SecretSource.Coverage, in.ConfigSource.Coverage, in.ClaimSource.Coverage = src, src, src
+				c.mutate(&in)
+				g := build(t, in)
+				if !g.Partial || slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.Contains(s, rejectedRow) }) {
+					t.Fatal(g.Gaps)
+				}
+				for _, s := range g.Sources {
+					if s.Kind == c.kind && (s.Coverage == appdiag.CoverageComplete || s.Empty()) {
+						t.Fatalf("fonte %s completa com item rejeitado: %+v", c.kind, s)
+					}
+				}
+				for _, n := range g.Nodes {
+					if n.Text == "não encontrado no namespace" || n.Text == "node não encontrado na lista lida" || n.State == appdiag.StateBroken && n.Coverage == appdiag.CoverageComplete && n.Kind != KindPod {
+						t.Fatalf("ausência afirmada depois de rejeitar: %+v", n)
+					}
+				}
+				if c.node != "" {
+					if n := find(t, g, c.kind, c.node); n.State == appdiag.StateBroken || n.Coverage == appdiag.CoverageComplete {
+						t.Fatalf("%+v", n)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSizeBoundsTheActualJSON(t *testing.T) {
+	cases := map[string]string{
+		"controles": strings.Repeat("\x01", 60000),
+		"html":      strings.Repeat("<&>", 20000),
+		"aspas":     strings.Repeat("\"\\", 30000),
+		"separador": strings.Repeat("\u2028\u2029", 10000),
+		"inválido":  strings.Repeat("\xff", 60000),
+		"unicode":   strings.Repeat("ção😀", 10000),
+		"misturado": strings.Repeat("a\x00<é\"\xfe\u2028", 8000),
+	}
+	for name, text := range cases {
+		t.Run(name, func(t *testing.T) {
+			values := []any{
+				data.ResourceRow{Ref: ref("loja", "x", "x"), Network: &data.NetworkFacts{Pod: &data.PodFacts{Phase: text, Labels: data.Labels{{Key: text[:100], Value: text[:100]}}}}},
+				appdiag.Pod{Name: "x", Labels: map[string]string{text[:50]: text[:50]}, Containers: []appdiag.Container{{Name: text}}, ObservedSince: now},
+				Object{Name: text},
+				[]byte(text),
+			}
+			for _, v := range values {
+				b, err := json.Marshal(v)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sizeOf(v, 1<<30); got < len(b) {
+					t.Fatalf("%T: cobrado %d, JSON real %d", v, got, len(b))
+				}
+			}
+		})
+	}
+}
+
+func TestDumpBudgetHoldsAgainstEscapes(t *testing.T) {
+	a := newAdmission(context.Background())
+	var rows []data.ResourceRow
+	for i := range 200 {
+		r := podRow(fmt.Sprintf("x-%03d", i), fmt.Sprintf("x-%03d", i), data.TriTrue)
+		r.Network.Pod.Phase = strings.Repeat("\x01", 10000)
+		rows = append(rows, r, r)
+	}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out := a.canonical("pods de rede", rows)
+	runtime.ReadMemStats(&after)
+	if out != nil || a.over["pods de rede"] == 0 || !a.budget.cut["pods de rede"] {
+		t.Fatalf("400 cópias escapadas de 60 KB passaram no orçamento de %d", maxDumpBytes)
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 1<<20 {
+		t.Fatalf("recusa alocou %d bytes", used)
+	}
+	a = newAdmission(context.Background())
+	small := rows[:40]
+	if a.canonical("pods de rede", small) == nil {
+		t.Fatal("cópias dentro do orçamento recusadas")
+	}
+	if spent := maxDumpBytes - a.budget.dumps; spent < 40*60000 {
+		t.Fatalf("cobrado %d para 40 cópias de 60 KB escapados", spent)
+	}
+}
+
+func TestDegradeKeepsTheWorstCoverage(t *testing.T) {
+	in := healthy()
+	for i := range maxRefsPerKind + 1 {
+		in.Specs[0].Secrets = append(in.Specs[0].Secrets, fmt.Sprintf("s-%03d", i))
+	}
+	in.Specs[1].Secrets = append(in.Specs[1].Secrets, "x\ny")
+	in.Specs[2].Secrets = append(in.Specs[2].Secrets, "x\nz")
+	for _, s := range build(t, in).Sources {
+		if s.Kind == KindSecret && s.Coverage != appdiag.CoverageUnknown {
+			t.Fatalf("recusa seguida de rejeição perdeu a pior cobertura: %+v", s)
+		}
+	}
+}
+
+func TestSizeBoundsScalarsAndTime(t *testing.T) {
+	type mixed struct {
+		At    time.Time
+		F     float64
+		I     int64
+		U     uint64
+		B     bool
+		P     *int
+		S     []string
+		M     map[string]int
+		N     map[int]string
+		Inner struct{ X string }
+	}
+	far := time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.FixedZone("x", -(23*3600+59*60)))
+	for _, v := range []any{now, far, time.Time{}, mixed{At: far, F: -1.7976931348623157e308, I: -9223372036854775808, U: 18446744073709551615, B: false, N: map[int]string{-9223372036854775808: "\x00"}}, mixed{}, []time.Time{far, far}} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := sizeOf(v, 1<<30); got < len(b) {
+			t.Fatalf("%T: cobrado %d, JSON real %d: %s", v, got, len(b), b)
 		}
 	}
 }

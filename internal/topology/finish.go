@@ -17,7 +17,7 @@ func cheapOrder(a, b version) int {
 func versionCost(vs []version) int {
 	n := 0
 	for _, v := range vs {
-		n += sizeOf(v.src, MaxItemBytes)
+		n = saturated(n, sizeOf(v.src, MaxItemBytes))
 	}
 	return n
 }
@@ -221,8 +221,8 @@ func (b *builder) sources(nodes []Node) []SourceCoverage {
 	}
 	for i := range out {
 		out[i].Count = count[out[i].Kind]
-		if b.refused[out[i].Kind] {
-			out[i].Coverage = appdiag.WorstCoverage(out[i].Coverage, appdiag.CoverageUnknown)
+		if c, ok := b.degraded[out[i].Kind]; ok {
+			out[i].Coverage = appdiag.WorstCoverage(out[i].Coverage, c)
 		}
 	}
 	slices.SortFunc(out, func(a, c SourceCoverage) int { return cmp.Compare(kindRank(a.Kind), kindRank(c.Kind)) })

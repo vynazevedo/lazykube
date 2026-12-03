@@ -4,9 +4,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
+	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
 	"github.com/vynazevedo/lazykube/internal/data"
@@ -74,26 +77,71 @@ type sizer struct {
 	n, limit int
 }
 
+var timeType = reflect.TypeFor[time.Time]()
+
 func (s *sizer) add(n int) bool {
 	s.n += n
 	return s.n <= s.limit
 }
 
+func (s *sizer) text(v string) bool {
+	if !s.add(2) {
+		return false
+	}
+	for i := 0; i < len(v); {
+		if c := v[i]; c < utf8.RuneSelf {
+			switch {
+			case c < 0x20, c == '<', c == '>', c == '&':
+				s.n += 6
+			case c == '"' || c == '\\':
+				s.n += 2
+			default:
+				s.n++
+			}
+			i++
+			continue
+		}
+		r, w := utf8.DecodeRuneInString(v[i:])
+		switch {
+		case r == utf8.RuneError && w == 1, r < 0x20, r == '<', r == '>', r == '&', r == '\u2028', r == '\u2029':
+			s.n += 6
+		case r == '"' || r == '\\':
+			s.n += 2
+		default:
+			s.n += w
+		}
+		if s.n > s.limit {
+			return false
+		}
+		i += w
+	}
+	return true
+}
+
 func (s *sizer) walk(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.String:
-		return s.add(16 + v.Len())
+		return s.text(v.String())
+	case reflect.Bool:
+		return s.add(5)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return s.add(20)
+	case reflect.Float32, reflect.Float64:
+		return s.add(24)
 	case reflect.Pointer, reflect.Interface:
 		if v.IsNil() {
-			return s.add(8)
+			return s.add(4)
 		}
-		return s.add(8) && s.walk(v.Elem())
+		return s.walk(v.Elem())
 	case reflect.Slice, reflect.Array:
-		if !s.add(24 + v.Len()) {
-			return false
+		if v.Kind() == reflect.Slice && v.IsNil() {
+			return s.add(4)
 		}
 		if v.Type().Elem().Kind() == reflect.Uint8 {
-			return true
+			return s.add(2 + 4*(v.Len()+2)/3)
+		}
+		if !s.add(2 + v.Len()) {
+			return false
 		}
 		for i := range v.Len() {
 			if !s.walk(v.Index(i)) {
@@ -102,31 +150,47 @@ func (s *sizer) walk(v reflect.Value) bool {
 		}
 		return true
 	case reflect.Map:
-		if !s.add(48 + 8*v.Len()) {
+		if v.IsNil() {
+			return s.add(4)
+		}
+		if !s.add(2 + 2*v.Len()) {
 			return false
 		}
 		it := v.MapRange()
 		for it.Next() {
-			if !s.walk(it.Key()) || !s.walk(it.Value()) {
+			if it.Key().Kind() != reflect.String && !s.add(22) || !s.walk(it.Key()) || !s.walk(it.Value()) {
 				return false
 			}
 		}
 		return true
 	case reflect.Struct:
+		if v.Type() == timeType {
+			return s.add(40)
+		}
+		if !s.add(2) {
+			return false
+		}
+		t := v.Type()
 		for i := range v.NumField() {
-			if !s.walk(v.Field(i)) {
+			f := t.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			if !s.add(4+max(len(f.Name), len(f.Tag))) || !s.walk(v.Field(i)) {
 				return false
 			}
 		}
 		return true
 	}
-	return s.add(8)
+	return s.add(24)
 }
 
 func sizeOf(v any, limit int) int {
 	s := &sizer{limit: limit}
-	s.walk(reflect.ValueOf(v))
-	return min(s.n, limit+1)
+	if !s.walk(reflect.ValueOf(v)) {
+		return math.MaxInt
+	}
+	return s.n
 }
 
 type budget struct {
@@ -160,9 +224,16 @@ func (b *budget) dump(n int, what string) bool {
 func dumpCost[T any](items []T) int {
 	n := 0
 	for _, it := range items {
-		n += sizeOf(it, MaxItemBytes)
+		n = saturated(n, sizeOf(it, MaxItemBytes))
 	}
 	return n
+}
+
+func saturated(a, b int) int {
+	if b > maxDumpBytes || a+b > maxDumpBytes {
+		return maxDumpBytes + 1
+	}
+	return a + b
 }
 
 type admission struct {
@@ -187,12 +258,12 @@ func (a *admission) canceled() bool {
 	return a.err != nil
 }
 
-func admit[T any](a *admission, label string, items []T, namespace string, nsOf func(T) string, valid func(T) bool) ([]T, bool) {
+func admit[T any](a *admission, label string, items []T, namespace string, nsOf func(T) string, valid func(T) bool) ([]T, appdiag.Coverage) {
 	in := func(it T) bool { return nsOf == nil || nsOf(it) == namespace }
 	n := 0
 	for _, it := range items {
 		if a.canceled() {
-			return nil, false
+			return nil, appdiag.CoverageUnknown
 		}
 		if in(it) {
 			n++
@@ -200,13 +271,13 @@ func admit[T any](a *admission, label string, items []T, namespace string, nsOf 
 	}
 	if n > MaxInputRows {
 		a.over[label] = n
-		return nil, false
+		return nil, appdiag.CoverageUnknown
 	}
 	out := make([]T, 0, n)
 	used, rejected := 0, 0
 	for _, it := range items {
 		if a.canceled() {
-			return nil, false
+			return nil, appdiag.CoverageUnknown
 		}
 		if !in(it) {
 			continue
@@ -219,21 +290,26 @@ func admit[T any](a *admission, label string, items []T, namespace string, nsOf 
 		used += size
 		if used > a.bytes {
 			a.over[label] = n
-			return nil, false
+			return nil, appdiag.CoverageUnknown
 		}
 		out = append(out, it)
 	}
 	a.bytes -= used
 	if rejected > 0 {
 		a.rejected[label] += rejected
+		return out, appdiag.CoveragePartial
 	}
-	return out, true
+	return out, appdiag.CoverageComplete
 }
 
-func (a *admission) source(s *appdiag.Source, ok bool) {
-	if !ok {
-		s.Coverage = appdiag.WorstCoverage(s.Coverage, appdiag.CoverageUnknown)
-	}
+func (a *admission) source(s *appdiag.Source, cov appdiag.Coverage) {
+	s.Coverage = appdiag.WorstCoverage(s.Coverage, cov)
+}
+
+const rejectedRow = "linha fora do contrato"
+
+func placeholder(r data.ResourceRow) bool {
+	return r.Ref.UID == "" && r.Ref.Name == rejectedRow
 }
 
 func (a *admission) rows(label string, s netpath.Set, namespace string, scoped bool) netpath.Set {
@@ -245,15 +321,18 @@ func (a *admission) rows(label string, s netpath.Set, namespace string, scoped b
 		a.rejected["estados de lista de "+label]++
 		s.State = netpath.SetUnknown
 	}
-	rows, ok := admit(a, label, s.Rows, namespace, nsOf, func(r data.ResourceRow) bool {
+	rows, cov := admit(a, label, s.Rows, namespace, nsOf, func(r data.ResourceRow) bool {
 		return validObject(r.Ref.Name, r.Ref.UID) && validVersion(r.Ref.ResourceVersion) && (scoped || r.Ref.Namespace == "")
 	})
-	if !ok {
+	if cov == appdiag.CoverageUnknown {
 		return netpath.Set{State: netpath.SetUnknown}
 	}
 	s.Rows = a.canonical(label, rows)
 	if s.Rows == nil && len(rows) > 0 {
 		return netpath.Set{State: netpath.SetUnknown}
+	}
+	if cov != appdiag.CoverageComplete {
+		s.Rows = append(s.Rows, data.ResourceRow{Ref: data.ResourceMetadataRef{Name: rejectedRow}})
 	}
 	return s
 }
@@ -273,12 +352,7 @@ func (a *admission) canonical(label string, rows []data.ResourceRow) []data.Reso
 			return nil
 		}
 		if seen[keyOf(r)] > 1 {
-			size := sizeOf(r, MaxItemBytes)
-			if size > MaxItemBytes {
-				a.over[label] = len(rows)
-				return nil
-			}
-			cost += size
+			cost = saturated(cost, sizeOf(r, MaxItemBytes))
 		}
 	}
 	if !a.budget.dump(cost, label) {
@@ -349,7 +423,7 @@ func (a *admission) input(in Input) Input {
 		in.Labels, in.LabelsKnown = nil, false
 	}
 	in.Network = a.network(in.Network, ns)
-	var ok bool
+	var ok appdiag.Coverage
 	in.App.Pods, ok = admit(a, "pods", in.App.Pods, ns, func(p appdiag.Pod) string { return p.Namespace }, func(p appdiag.Pod) bool {
 		return validObject(p.Name, p.UID) && validUID(p.OwnerUID) && validVersion(p.ResourceVersion)
 	})

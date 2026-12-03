@@ -99,6 +99,13 @@ func dumpKey(v any) string {
 	return string(b)
 }
 
+func rowIdentity(r data.ResourceRow) string {
+	if placeholder(r) {
+		return ""
+	}
+	return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name)
+}
+
 func identity(uid, namespace, name string) string {
 	if uid != "" {
 		return "uid:" + uid
@@ -166,11 +173,11 @@ type builder struct {
 	budget    *budget
 	ticks     int
 	truncated bool
-	refused   map[Kind]bool
+	degraded  map[Kind]appdiag.Coverage
 }
 
 func newBuilder(ctx context.Context, in Input, rep netpath.Report, diag appdiag.Report, adm *admission) *builder {
-	b := &builder{refused: map[Kind]bool{}, adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
+	b := &builder{degraded: map[Kind]appdiag.Coverage{}, adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
 	for _, l := range append(slices.Clone(diag.Path), diag.Conditions...) {
 		for _, e := range l.Evidence {
 			if e.UID == "" {
@@ -236,6 +243,13 @@ func (b *builder) link(from, to string, k EdgeKind, st appdiag.State, source str
 	if !slices.Contains(e.sources, source) {
 		e.sources = append(e.sources, source)
 	}
+}
+
+func (b *builder) degrade(k Kind, c appdiag.Coverage) {
+	if old, ok := b.degraded[k]; ok {
+		c = appdiag.WorstCoverage(old, c)
+	}
+	b.degraded[k] = c
 }
 
 func (b *builder) citedState(uid string, own appdiag.State) appdiag.State {
@@ -542,7 +556,7 @@ func (b *builder) services() error {
 			labels[key] = append(labels[key], labelsOf(p, b.podFacts[p.UID]))
 		}
 	}
-	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	for _, g := range groupBy(b.budget, set.Rows, rowIdentity) {
 		var selected []string
 		readable := true
 		cost := 0
@@ -635,7 +649,7 @@ func (b *builder) endpointState(service string) (appdiag.State, bool) {
 func (b *builder) endpointSlices() error {
 	set := b.in.Network.Slices
 	src := setCoverage(set)
-	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	for _, g := range groupBy(b.budget, set.Rows, rowIdentity) {
 		var owners []string
 		for _, r := range g {
 			if r.Network == nil || r.Network.Slice == nil || r.Network.Truncated {
@@ -733,7 +747,7 @@ func ingressRoutes(routes []appdiag.RouteVerdict, namespace, name, service strin
 func (b *builder) ingresses() error {
 	set := b.in.Network.Ingresses
 	src := setCoverage(set)
-	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	for _, g := range groupBy(b.budget, set.Rows, rowIdentity) {
 		type hop struct{ service, source string }
 		var hops []hop
 		for _, r := range g {
