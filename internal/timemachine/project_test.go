@@ -111,9 +111,23 @@ func unsupportedObjects() []any {
 	}
 }
 
+func allRecords(j *Journal) []Record {
+	var out []Record
+	for {
+		page := j.Records(len(out), MaxPage)
+		if len(page) == 0 {
+			return out
+		}
+		out = append(out, page...)
+	}
+}
+
 func exposed(t *testing.T, j *Journal, errs []error) string {
 	t.Helper()
-	records := j.Records()
+	records := allRecords(j)
+	if len(records) > MaxPage {
+		t.Fatal("exposed reads one page of changes")
+	}
 	raw, err := json.Marshal(records)
 	if err != nil {
 		t.Fatal(err)
@@ -167,7 +181,7 @@ func TestSecretIsRefusedBeforeAnything(t *testing.T) {
 				t.Fatalf("%T: %v", o, err)
 			}
 		}
-		if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Used != 0 || u.Forbidden != 2 || len(j.ids) != 0 {
+		if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Used != readReserve || u.Forbidden != 2 || len(j.ids) != 0 {
 			t.Fatalf("%T: %+v", o, u)
 		}
 	}
@@ -197,7 +211,7 @@ func TestRecordsHoldNoText(t *testing.T) {
 			}
 		}
 	}
-	for _, r := range j.Records() {
+	for _, r := range allRecords(j) {
 		raw, err := json.Marshal(r)
 		if err != nil {
 			t.Fatal(err)
@@ -226,7 +240,7 @@ func TestOmissionsExplainWhatWasDropped(t *testing.T) {
 		KindNode:        OmitLabels | OmitAnnotations | OmitMessages | OmitAddresses | OmitImage,
 		KindNamespace:   OmitLabels | OmitAnnotations | OmitMessages,
 	}
-	for _, r := range j.Records() {
+	for _, r := range allRecords(j) {
 		if r.Omitted != want[r.Kind] {
 			t.Fatalf("%v: %b want %b", r.Kind, r.Omitted, want[r.Kind])
 		}
@@ -241,7 +255,7 @@ func TestProjectedFacts(t *testing.T) {
 		}
 	}
 	got := map[Kind]Facts{}
-	for _, r := range j.Records() {
+	for _, r := range allRecords(j) {
 		f := r.Facts
 		f.Image = [8]byte{}
 		got[r.Kind] = f
@@ -277,7 +291,7 @@ func TestUnknownEnumsStayUnknown(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r := j.Records()
+	r := allRecords(j)
 	checks := []bool{
 		r[0].Facts.Phase == PhaseUnrecognized && r[0].Facts.Ready == ConditionUnrecognized,
 		r[1].Facts.Phase == PhaseReportedUnknown && r[1].Facts.Ready == ConditionReportedUnknown,
@@ -335,7 +349,7 @@ func TestImageIsAFingerprintWithASessionKey(t *testing.T) {
 	if err := b.Upsert(pod); err != nil {
 		t.Fatal(err)
 	}
-	fa, fb := a.Records()[0].Facts.Image, b.Records()[0].Facts.Image
+	fa, fb := allRecords(a)[0].Facts.Image, allRecords(b)[0].Facts.Image
 	if fa == [8]byte{} || fa == fb {
 		t.Fatal("fingerprint must exist and depend on a per-journal key", fa, fb)
 	}

@@ -3,6 +3,7 @@ package timemachine
 import (
 	"crypto/rand"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -21,6 +22,9 @@ const (
 	maxUID        = 128
 	maxName       = 63 + 1 + 253
 	mapOverhead   = 96
+	MaxPage       = 64
+	maxFields     = 16
+	fieldText     = 64
 )
 
 type Clock interface{ Now() time.Time }
@@ -96,9 +100,11 @@ type Journal struct {
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
 	objectCost      = int64(unsafe.Sizeof(object{})+2*unsafe.Sizeof(ObjectID{})) + maxUID + maxName + 2*mapOverhead
+	changeCost      = int64(unsafe.Sizeof(Change{})) + maxName + maxFields*(int64(unsafe.Sizeof(FieldChange{}))+2*fieldText)
+	readReserve     = max(MaxPage*changeCost, MaxPage*int64(unsafe.Sizeof(Record{})))
 )
 
-func MinBudget() int64 { return recordChunkCost + objectCost }
+func MinBudget() int64 { return readReserve + recordChunkCost + objectCost }
 
 func NewJournal(clock Clock, opts Options) (*Journal, error) {
 	if clock == nil {
@@ -111,7 +117,7 @@ func NewJournal(clock Clock, opts Options) (*Journal, error) {
 	if budget < MinBudget() {
 		return nil, ErrBudgetSmall
 	}
-	j := &Journal{clock: clock, synthetic: opts.Synthetic, budget: budget, ids: make(map[string]ObjectID), objects: make(map[ObjectID]*object), aliases: make(map[Kind]int)}
+	j := &Journal{clock: clock, synthetic: opts.Synthetic, budget: budget, used: readReserve, ids: make(map[string]ObjectID), objects: make(map[ObjectID]*object), aliases: make(map[Kind]int)}
 	if _, err := rand.Read(j.proj.key[:]); err != nil {
 		return nil, err
 	}
@@ -174,8 +180,8 @@ func (j *Journal) observe(op Op, p projection) error {
 		o = j.objects[id]
 		last := j.record(o.last)
 		if last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind {
-			if p.name != "" {
-				o.name = p.name
+			if p.name != "" && p.name != o.name {
+				o.name = strings.Clone(p.name)
 			}
 			return nil
 		}
@@ -198,11 +204,11 @@ func (j *Journal) observe(op Op, p projection) error {
 		}
 		j.aliases[p.kind]++
 		o = &object{kind: p.kind, alias: j.aliases[p.kind], last: -1}
-		j.ids[p.uid] = id
+		j.ids[strings.Clone(p.uid)] = id
 		j.objects[id] = o
 	}
-	if p.name != "" {
-		o.name = p.name
+	if p.name != "" && p.name != o.name {
+		o.name = strings.Clone(p.name)
 	}
 	if j.count%chunkRecords == 0 {
 		j.chunks = append(j.chunks, new([chunkRecords]Record))
@@ -254,12 +260,14 @@ func (j *Journal) record(i int) Record {
 	return *j.slot(i)
 }
 
-func (j *Journal) Records() []Record {
+func (j *Journal) Records(from, limit int) []Record {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	out := make([]Record, j.count)
+	from = max(from, 0)
+	n := min(max(limit, 0), MaxPage, max(j.count-from, 0))
+	out := make([]Record, n)
 	for i := range out {
-		out[i] = j.record(i)
+		out[i] = j.record(from + i)
 	}
 	return out
 }

@@ -76,6 +76,7 @@ func (c Change) Summary() string {
 func (j *Journal) Changes(limit int) []Change {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	limit = min(limit, MaxPage)
 	out := make([]Change, 0, min(max(limit, 0), j.count))
 	for i := j.count - 1; i >= 0 && len(out) < limit; i-- {
 		r := j.record(i)

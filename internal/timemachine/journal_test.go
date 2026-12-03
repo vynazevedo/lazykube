@@ -45,7 +45,7 @@ func TestIdentityFollowsUIDNotName(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustUpsert(t, j, testPod("web-0", "uid-b", 0), testPod("renamed", "uid-b", 0))
-	r := j.Records()
+	r := allRecords(j)
 	if len(r) != 4 || r[0].Object != r[1].Object || r[1].Object != r[2].Object || r[3].Object == r[0].Object {
 		t.Fatalf("%+v", r)
 	}
@@ -98,7 +98,7 @@ func TestTombstones(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r := j.Records()
+	r := allRecords(j)
 	if len(r) != 5 || r[1].Op != OpDelete || r[1].Object != r[0].Object {
 		t.Fatalf("%+v", r)
 	}
@@ -123,7 +123,7 @@ func TestInvalidIdentityStoresNothing(t *testing.T) {
 	if err := j.Delete(testPod("web-0", "a b", 0)); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Invalid != 2 || u.Used != 0 {
+	if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Invalid != 2 || u.Used != readReserve {
 		t.Fatalf("%+v", u)
 	}
 }
@@ -223,7 +223,7 @@ func TestBudgetIsCheckedBeforeAllocating(t *testing.T) {
 	if !u.Paused || u.Dropped != 3 || u.Used != before.Used || u.Records != 1 || u.Objects != 1 || len(j.ids) != 1 || u.PausedAt.IsZero() {
 		t.Fatalf("%+v", u)
 	}
-	if j.Records()[0].Facts.Restarts != 0 {
+	if allRecords(j)[0].Facts.Restarts != 0 {
 		t.Fatal("the recorded history is never overwritten to make room")
 	}
 }
@@ -239,7 +239,7 @@ func TestBudgetCoversNewChunks(t *testing.T) {
 	if u := j.Usage(); len(j.chunks) != 1 || u.Records != chunkRecords || u.Used > u.Budget {
 		t.Fatalf("%+v chunks=%d", u, len(j.chunks))
 	}
-	g := newTestJournal(t, recordChunkCost+objectCost)
+	g := newTestJournal(t, MinBudget())
 	mustUpsert(t, g, testPod("a", "uid-a", 0))
 	for range chunkRecords - 1 {
 		if err := g.Delete(cache.DeletedFinalStateUnknown{}); err != nil {
