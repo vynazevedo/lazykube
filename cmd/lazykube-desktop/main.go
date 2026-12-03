@@ -67,7 +67,11 @@ func armGuard(win *application.WebviewWindow) error {
 	}
 }
 
-func run() error {
+func warn(err error) {
+	_, _ = fmt.Fprintln(os.Stderr, "lazykube-desktop:", err)
+}
+
+func run() (err error) {
 	if err := platformSupported(); err != nil {
 		return err
 	}
@@ -78,11 +82,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	profile, err := isolateProfile()
+	profile, err := isolateProfile(warn)
 	if err != nil {
 		return err
 	}
-	defer profile.remove()
+	defer func() { err = errors.Join(err, profile.remove()) }()
 	profileReady(profile.dir)
 	facade := desktop.NewDemoFacade(version, time.Now())
 	services := append([]application.Service{application.NewService(facade)}, extraServices()...)

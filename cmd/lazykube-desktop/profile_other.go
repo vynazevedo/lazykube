@@ -6,8 +6,8 @@ type profile struct {
 	dir string
 }
 
-func isolateProfile() (*profile, error) {
+func isolateProfile(func(error)) (*profile, error) {
 	return nil, errUnsupported
 }
 
-func (p *profile) remove() {}
+func (p *profile) remove() error { return nil }
