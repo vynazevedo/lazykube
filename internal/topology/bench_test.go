@@ -56,3 +56,20 @@ func BenchmarkBuild(b *testing.B) {
 		})
 	}
 }
+
+func BenchmarkBuildDense(b *testing.B) {
+	for _, c := range []struct {
+		name     string
+		services int
+	}{{"pods196/services202", 200}, {"pods196/services3002", 3000}} {
+		in := dense(c.services)
+		b.Run(c.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := Build(context.Background(), in, now); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
