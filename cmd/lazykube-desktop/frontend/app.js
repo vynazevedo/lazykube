@@ -84,6 +84,7 @@ async function load() {
 }
 
 const states = new Map([["na", "não aplicável"], ["ready", "pronto"], ["unknown", "indeterminado"], ["attention", "atenção"], ["draining", "drenando"], ["broken", "quebrado"]]);
+const relations = new Map([["na", "não aplicável"], ["ready", "resolvida"], ["unknown", "indeterminada"], ["attention", "atenção"], ["draining", "drenando"], ["broken", "quebrada"]]);
 const view = { topo: null, scene: 0, selected: "", layout: null };
 
 function state(value) {
@@ -137,7 +138,7 @@ function renderDetail(g) {
     if (e.from !== n.id && e.to !== n.id) continue;
     const other = g.pos.get(e.from === n.id ? e.to : e.from).n;
     const li = el("li", `item tone-${tone(e.tone)}`);
-    li.append(el("div", "muted", e.from === n.id ? `${text(e.kind, 24)} →` : `← ${text(e.kind, 24)}`), el("div", "mono", label(other)));
+    li.append(el("div", "muted", `${e.from === n.id ? `${text(e.kind, 24)} →` : `← ${text(e.kind, 24)}`} · ligação ${relations.get(state(e.state))}`), el("div", "mono", `${label(other)} · ${states.get(state(other.state))}`));
     rel.append(li);
   }
   holder.replaceChildren(el("div", "detail-kind", n.kind), el("div", "detail-name", n.name), el("p", "", n.text), facts, el("h2", "", "Ligações"), rel);
@@ -202,7 +203,7 @@ function renderTopology() {
     const p = svgNode("path", `edge edge-${state(e.state)}${e.conflict === true ? " edge-conflict" : ""}${active ? " edge-active" : ""}`, { d: pathOf(points) });
     const t = svgNode("title");
     const to = g.pos.get(e.to).n;
-    t.textContent = `${label(g.pos.get(e.from).n)} ${text(e.kind, 24)} ${label(to)}: ${states.get(state(e.state))}`;
+    t.textContent = `${label(g.pos.get(e.from).n)} ${text(e.kind, 24)} ${label(to)}: ligação ${relations.get(state(e.state))}; alvo ${states.get(state(to.state))}`;
     p.append(t);
     parts.push(p);
   }
@@ -231,7 +232,7 @@ function renderTopology() {
   fill("topo-links", g.edges, ({ e }) => {
     const to = g.pos.get(e.to).n;
     const tr = el("tr", `tone-${tone(e.tone)}`);
-    tr.append(el("th", "mono", label(g.pos.get(e.from).n)), el("td", "", e.kind), el("td", "mono", label(to)), el("td", "", states.get(state(e.state))));
+    tr.append(el("th", "mono", label(g.pos.get(e.from).n)), el("td", "", e.kind), el("td", "mono", label(to)), el("td", "", relations.get(state(e.state))), el("td", `state tone-${tone(to.tone)}`, states.get(state(to.state))));
     tr.firstChild.scope = "row";
     return tr;
   }, 400);

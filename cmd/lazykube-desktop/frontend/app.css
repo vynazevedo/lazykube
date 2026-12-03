@@ -130,6 +130,7 @@ h2 { margin: 0; font-family: var(--title); font-size: 16px; font-weight: 700; }
 .edge-conflict { stroke-dasharray: 10 3 2 3; }
 .edge-active { stroke-width: 3; }
 .legend { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 10px; font-size: 12px; color: var(--muted); }
+.legend-title { color: var(--soft); }
 .legend-item { display: inline-flex; align-items: center; gap: 6px; }
 .swatch { display: inline-block; width: 22px; height: 0; border-top: 2px solid var(--muted); }
 .swatch-ready { border-top-color: var(--teal); }
@@ -143,3 +144,6 @@ h2 { margin: 0; font-family: var(--title); font-size: 16px; font-weight: 700; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }
 .links td, .links th { font-size: 13px; }
+.links td.state.tone-ok { color: var(--teal); }
+.links td.state.tone-warn { color: var(--amber); }
+.links td.state.tone-bad { color: var(--error); }

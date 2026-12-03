@@ -48,6 +48,8 @@
     r.topoAttentionEdges = document.querySelectorAll("#topo-svg .edge-attention").length;
     r.topoLinks = document.querySelectorAll("#topo-links tr").length;
     r.topoCrossings += crossings();
+    const dep42 = [...document.querySelectorAll("#topo-links tr")].find((tr) => tr.cells[2].textContent === "ReplicaSet checkout-42");
+    r.topoRelationVsTarget = dep42 ? `${dep42.cells[3].textContent}/${dep42.cells[4].textContent}` : "ausente";
     const pod = [...document.querySelectorAll("#topo-svg .node")].find((n) => (n.getAttribute("aria-label") || "").startsWith("Pod checkout-9c2d-x"));
     pod.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await settle(50);
