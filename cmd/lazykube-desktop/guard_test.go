@@ -313,3 +313,18 @@ func TestPermissionsAreAllDenied(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkBadgeClaimsOnlyWhatTheObserverProves(t *testing.T) {
+	page, err := os.ReadFile("frontend/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(page), `<span class="badge">não abre porta de rede</span>`) {
+		t.Fatal("the network badge must say exactly what the observer proves: não abre porta de rede")
+	}
+	for _, claim := range []string{"sem porta de rede aberta", "sem rede", "nenhuma conexao", "offline"} {
+		if strings.Contains(strings.ToLower(string(page)), claim) {
+			t.Errorf("the page makes a network claim the observer does not prove: %q", claim)
+		}
+	}
+}
