@@ -231,16 +231,20 @@ func TestPauseReasons(t *testing.T) {
 const allocNoise = 16
 
 func allocated(n int, alloc func() any) int64 {
-	held := make([]any, n)
-	var a, b runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&a)
-	for i := range held {
-		held[i] = alloc()
+	least := int64(math.MaxInt64)
+	for range 3 {
+		held := make([]any, n)
+		var a, b runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&a)
+		for i := range held {
+			held[i] = alloc()
+		}
+		runtime.ReadMemStats(&b)
+		runtime.KeepAlive(held)
+		least = min(least, int64(b.HeapAlloc-a.HeapAlloc)/int64(n))
 	}
-	runtime.ReadMemStats(&b)
-	runtime.KeepAlive(held)
-	return int64(b.HeapAlloc-a.HeapAlloc) / int64(n)
+	return least
 }
 
 func TestChunksAreChargedWhatTheAllocatorGives(t *testing.T) {
