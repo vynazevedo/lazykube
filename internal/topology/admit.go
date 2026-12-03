@@ -503,5 +503,6 @@ func invalidTarget(t appdiag.Target) Graph {
 	}
 	n := Node{ID: "alvo|fora do contrato", Kind: kind, Name: appdiag.Sanitize(t.Name), State: appdiag.StateUnknown, Coverage: appdiag.CoverageUnknown, Text: "alvo fora do contrato de identidade; nada foi lido nem associado", Copies: 1}
 	nodes := layout([]Node{n}, nil)
-	return Graph{Target: appdiag.Target{Session: t.Session}, Nodes: nodes, Columns: columns(nodes), State: appdiag.StateUnknown, Partial: true, Gaps: []string{"alvo fora do contrato de identidade"}}
+	const gap = "alvo fora do contrato de identidade"
+	return Graph{Target: appdiag.Target{Session: t.Session}, Nodes: nodes, Columns: columns(nodes), State: appdiag.StateUnknown, Reason: gap, Partial: true, Gaps: []string{gap}}
 }
