@@ -1,0 +1,331 @@
+package appdiag
+
+import (
+	"cmp"
+	"context"
+	"slices"
+	"time"
+
+	"github.com/vynazevedo/lazykube/internal/netpath"
+)
+
+const batch = 256
+
+type facts struct {
+	in        Input
+	ctl       *Controller
+	ctlStale  string
+	owners    map[string]bool
+	pods      []Pod
+	podCover  Coverage
+	events    []Event
+	evCover   Coverage
+	truncated bool
+	mixed     podSet
+}
+
+func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
+	in = normalize(in)
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	f, err := relate(ctx, in)
+	if err != nil {
+		return Report{}, err
+	}
+	r, err := assemble(ctx, in, f, now)
+	if err != nil {
+		return Report{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Report{}, err
+	}
+	return r, nil
+}
+
+func byName[T any](name func(T) string, uid func(T) string) func(a, b T) int {
+	return func(a, b T) int { return cmp.Or(cmp.Compare(name(a), name(b)), cmp.Compare(uid(a), uid(b))) }
+}
+
+func sortConditions(cs []Condition) []Condition {
+	cs = slices.Clone(cs)
+	slices.SortFunc(cs, func(a, b Condition) int {
+		return cmp.Or(cmp.Compare(a.Type, b.Type), cmp.Compare(a.Status, b.Status), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), a.At.Compare(b.At))
+	})
+	return compact(cs, func(c Condition) string { return c.Type + "/" + c.Status })
+}
+
+func sortImages(is []Image) []Image {
+	is = slices.Clone(is)
+	slices.SortFunc(is, func(a, b Image) int {
+		return cmp.Or(cmp.Compare(a.Container, b.Container), cmp.Compare(a.Image, b.Image))
+	})
+	return compact(is, func(i Image) string { return i.Container })
+}
+
+func valid(c Count) Count {
+	if c.Known && c.Value < 0 {
+		return Count{}
+	}
+	return c
+}
+
+func validAll(cs ...*Count) {
+	for _, c := range cs {
+		*c = valid(*c)
+	}
+}
+
+func normalController(c *Controller) *Controller {
+	if c == nil {
+		return nil
+	}
+	out := *c
+	out.Images, out.Conditions = sortImages(c.Images), sortConditions(c.Conditions)
+	validAll(&out.Desired, &out.Updated, &out.Ready, &out.Available, &out.Partition, &out.Active, &out.Succeeded, &out.Failed)
+	return &out
+}
+
+func validContainer(c Container) Container {
+	c.RestartsAtStart = valid(c.RestartsAtStart)
+	if c.Restarts < 0 {
+		c.Restarts, c.RestartsAtStart = 0, Count{}
+	}
+	return c
+}
+
+func normalize(in Input) Input {
+	in.Controller = normalController(in.Controller)
+	in.Previous = normalController(in.Previous)
+	in.Pods = slices.Clone(in.Pods)
+	for i := range in.Pods {
+		cs := slices.Clone(in.Pods[i].Containers)
+		for k := range cs {
+			cs[k] = validContainer(cs[k])
+		}
+		in.Pods[i].Containers = sortCompact(cs, func(a, b Container) int { return cmp.Compare(a.Name, b.Name) }, func(c Container) string { return c.Name })
+	}
+	in.Pods = sortCompact(in.Pods, func(a, b Pod) int {
+		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name), cmp.Compare(a.UID, b.UID))
+	}, podIdentity)
+	in.Events = sortCompact(in.Events, func(a, b Event) int {
+		return cmp.Or(b.Last.Compare(a.Last), cmp.Compare(a.UID, b.UID), cmp.Compare(a.InvolvedUID, b.InvolvedUID), cmp.Compare(a.Reason, b.Reason), cmp.Compare(a.Message, b.Message), cmp.Compare(a.FieldPath, b.FieldPath))
+	}, func(e Event) string { return e.UID })
+	in.ReplicaSets = slices.Clone(in.ReplicaSets)
+	for i := range in.ReplicaSets {
+		validAll(&in.ReplicaSets[i].Replicas, &in.ReplicaSets[i].Ready)
+	}
+	in.ReplicaSets = sortCompact(in.ReplicaSets, byName(func(x ReplicaSet) string { return x.Name }, func(x ReplicaSet) string { return x.UID }), func(x ReplicaSet) string { return x.Name + "/" + x.UID })
+	in.Jobs = slices.Clone(in.Jobs)
+	for i := range in.Jobs {
+		in.Jobs[i] = *normalController(&in.Jobs[i])
+	}
+	in.Jobs = sortCompact(in.Jobs, byName(func(x Controller) string { return x.Name }, func(x Controller) string { return x.UID }), func(x Controller) string { return x.Name + "/" + x.UID })
+	in.HPAs = slices.Clone(in.HPAs)
+	for i := range in.HPAs {
+		h := &in.HPAs[i]
+		h.Conditions = sortConditions(h.Conditions)
+		validAll(&h.Min, &h.Max, &h.Current, &h.Desired)
+	}
+	in.HPAs = sortCompact(in.HPAs, byName(func(x HPA) string { return x.Name }, func(x HPA) string { return x.UID }), func(x HPA) string { return x.Name + "/" + x.UID })
+	in.PDBs = slices.Clone(in.PDBs)
+	for i := range in.PDBs {
+		b := &in.PDBs[i]
+		validAll(&b.DisruptionsAllowed, &b.CurrentHealthy, &b.DesiredHealthy, &b.Expected)
+	}
+	in.PDBs = sortCompact(in.PDBs, byName(func(x PDB) string { return x.Name }, func(x PDB) string { return x.UID }), func(x PDB) string { return x.Name + "/" + x.UID })
+	in.Quotas = sortCompact(in.Quotas, byName(func(x Quota) string { return x.Name }, func(x Quota) string { return x.UID }), func(x Quota) string { return x.Name + "/" + x.UID })
+	in.Limits = sortCompact(in.Limits, byName(func(x LimitRange) string { return x.Name }, func(x LimitRange) string { return x.UID }), func(x LimitRange) string { return x.Name + "/" + x.UID })
+	if in.Network != nil {
+		net := *in.Network
+		net.Routes = sortCompact(net.Routes, func(a, b netpath.Route) int { return cmp.Compare(a.Title, b.Title) }, func(r netpath.Route) string { return r.Title })
+		in.Network = &net
+	}
+	return in
+}
+
+func (f facts) mine(p Pod) bool {
+	t := f.in.Target
+	if t.Kind == KindPod {
+		return p.UID != "" && p.UID == t.UID && p.Namespace == t.Namespace
+	}
+	return p.OwnerUID != "" && f.owners[p.OwnerUID] && p.Namespace == t.Namespace
+}
+
+func relate(ctx context.Context, in Input) (facts, error) {
+	f := facts{in: in, owners: map[string]bool{}, podCover: in.PodSource.Coverage, evCover: in.EventSource.Coverage}
+	t := in.Target
+	switch {
+	case t.Kind == KindPod:
+	case in.Controller == nil:
+		f.ctlStale = "controlador não lido"
+	case in.Controller.UID != t.UID || in.Controller.Kind != t.Kind || in.Controller.Namespace != t.Namespace:
+		f.ctlStale = "o objeto lido tem outro UID; alvo recriado ou trocado"
+	default:
+		f.ctl = in.Controller
+	}
+	if t.UID != "" {
+		f.owners[t.UID] = true
+	}
+	switch t.Kind {
+	case KindDeployment:
+		for _, rs := range in.ReplicaSets {
+			if rs.OwnerUID != "" && rs.OwnerUID == t.UID && rs.Namespace == t.Namespace {
+				f.owners[rs.UID] = true
+			}
+		}
+	case KindCronJob:
+		for _, j := range in.Jobs {
+			if j.Kind == KindJob && j.OwnerUID != "" && j.OwnerUID == t.UID && j.Namespace == t.Namespace {
+				f.owners[j.UID] = true
+			}
+		}
+	}
+	minePods := map[string]bool{}
+	for i, p := range in.Pods {
+		if i%batch == 0 && ctx.Err() != nil {
+			return facts{}, ctx.Err()
+		}
+		if f.mine(p) {
+			minePods[podIdentity(p)] = true
+		}
+	}
+	for _, p := range in.Pods {
+		if !f.mine(p) && (podIdentity(p) == "" || !minePods[podIdentity(p)]) {
+			continue
+		}
+		if len(f.pods) == MaxPods {
+			f.truncated = true
+			f.podCover = worst(f.podCover, CoveragePartial)
+			break
+		}
+		f.pods = append(f.pods, p)
+	}
+	involved := map[string]bool{}
+	for uid := range f.owners {
+		involved[uid] = true
+	}
+	for _, p := range f.pods {
+		involved[p.UID] = true
+	}
+	involvedEvents := map[string]bool{}
+	for i, e := range in.Events {
+		if i%batch == 0 && ctx.Err() != nil {
+			return facts{}, ctx.Err()
+		}
+		if e.UID != "" && e.InvolvedUID != "" && involved[e.InvolvedUID] {
+			involvedEvents[e.UID] = true
+		}
+	}
+	for _, e := range in.Events {
+		related := e.InvolvedUID != "" && involved[e.InvolvedUID]
+		if !related && (e.UID == "" || !involvedEvents[e.UID]) {
+			continue
+		}
+		if len(f.events) == MaxEvents {
+			f.truncated = true
+			f.evCover = worst(f.evCover, CoveragePartial)
+			break
+		}
+		f.events = append(f.events, e)
+	}
+	return f, nil
+}
+
+var coverageRank = map[Coverage]int{CoverageComplete: 0, CoveragePartial: 1, CoverageCollecting: 2, CoverageStale: 3, CoverageUnknown: 4, CoverageNotServed: 5, CoverageDenied: 6}
+
+func worst(cs ...Coverage) Coverage {
+	out := CoverageComplete
+	for _, c := range cs {
+		if coverageRank[c] > coverageRank[out] {
+			out = c
+		}
+	}
+	return out
+}
+
+func settle(l Link, label string) Link {
+	if l.State == StateReady && l.Coverage != CoverageComplete {
+		l.State = StateUnknown
+		l.Text = label + ": indeterminado, cobertura " + l.Coverage.String() + "."
+		l.head, l.tail = l.Text, ""
+	}
+	return l
+}
+
+var statePriority = []State{StateBroken, StateDraining, StateAttention, StateUnknown}
+
+func firstOf(ls []Link) int {
+	for _, want := range statePriority {
+		for i, l := range ls {
+			if l.State == want {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func unknownVerdict(l Link) string {
+	return "Indeterminado: fonte " + l.ID.Label() + " não foi avaliada."
+}
+
+func conclude(r *Report, shown bool) {
+	r.Partial = shown
+	for _, l := range append(slices.Clone(r.Path), r.Conditions...) {
+		if l.State != StateNotApplicable && l.Coverage != CoverageComplete {
+			r.Partial = true
+		}
+	}
+	first := firstOf(r.Path)
+	if first < 0 {
+		for _, l := range r.Conditions {
+			if l.State == StateUnknown || l.State != StateNotApplicable && l.Coverage != CoverageComplete {
+				r.Gaps = append(r.Gaps, l.ID)
+			}
+		}
+		if len(r.Gaps) > 0 {
+			c, _ := r.Link(r.Gaps[0])
+			r.Verdict = unknownVerdict(c)
+			if c.State != StateUnknown {
+				r.Verdict = "Indeterminado: fonte " + c.ID.Label() + " com cobertura " + c.Coverage.String() + "."
+			}
+			return
+		}
+		r.Verdict = "Pronto nos objetos observados; tráfego não testado."
+		if shown {
+			r.Verdict = "Sem falha confirmada nos objetos lidos; relatório cortado nos tetos de evidência ou timeline, cobertura parcial; tráfego não testado."
+		}
+		return
+	}
+	l := r.Path[first]
+	r.First = l.ID
+	for _, before := range r.Path[:first] {
+		if before.State == StateUnknown {
+			r.Gaps = append(r.Gaps, before.ID)
+		}
+	}
+	if l.State == StateUnknown {
+		r.Verdict = unknownVerdict(l)
+		return
+	}
+	r.Verdict = l.Text
+	if r.Partial {
+		r.Verdict = withTail(l.head, l.tail+" Cobertura parcial; pode haver outros bloqueios.")
+	}
+}
+
+func capEvidence(r *Report) bool {
+	left, cut := MaxEvidence, false
+	trim := func(ls []Link) {
+		for i := range ls {
+			if len(ls[i].Evidence) > left {
+				ls[i].Evidence, cut = ls[i].Evidence[:left], true
+			}
+			left -= len(ls[i].Evidence)
+		}
+	}
+	trim(r.Path)
+	trim(r.Conditions)
+	return cut
+}
