@@ -55,7 +55,7 @@ func (t *idTable) lookup(uid string) (int32, bool) {
 	}
 	h := t.hash(uid)
 	mask := uint64(len(t.entries) - 1)
-	for i := uint64(0); i < uint64(len(t.entries)); i++ {
+	for i := uint64(0); i < probeLimit; i++ {
 		e := &t.entries[(h+i)&mask]
 		switch {
 		case e.state == entryEmpty:
@@ -112,7 +112,7 @@ func (t *idTable) remove(uid string) bool {
 	}
 	h := t.hash(uid)
 	mask := uint64(len(t.entries) - 1)
-	for i := uint64(0); i < uint64(len(t.entries)); i++ {
+	for i := uint64(0); i < probeLimit; i++ {
 		e := &t.entries[(h+i)&mask]
 		switch {
 		case e.state == entryEmpty:
@@ -127,43 +127,56 @@ func (t *idTable) remove(uid string) bool {
 	return false
 }
 
-func (t *idTable) rehash(capacity int) {
-	old := t.entries
-	t.entries = make([]tableEntry, capacity)
-	t.live, t.dead = 0, 0
-	mask := uint64(capacity - 1)
-	for _, e := range old {
+func place(entries []tableEntry, e tableEntry) bool {
+	mask := uint64(len(entries) - 1)
+	for i := uint64(0); i < probeLimit; i++ {
+		slot := &entries[(e.hash+i)&mask]
+		if slot.state == entryEmpty {
+			*slot = e
+			return true
+		}
+	}
+	return false
+}
+
+func (t *idTable) rehash(entries []tableEntry) bool {
+	live := 0
+	for _, e := range t.entries {
 		if e.state != entryLive {
 			continue
 		}
-		for i := uint64(0); ; i++ {
-			slot := &t.entries[(e.hash+i)&mask]
-			if slot.state == entryEmpty {
-				*slot = e
-				t.live++
-				break
-			}
+		if !place(entries, e) {
+			t.collisions = min(t.collisions+1, math.MaxUint64-1)
+			return false
 		}
+		live++
 	}
+	t.entries, t.live, t.dead = entries, live, 0
+	return true
 }
 
 func (t *idTable) grow(a *Account, probed bool) error {
 	capacity, ok := t.next(probed)
-	if !ok {
-		return errTableFull
+	for ok {
+		cost, valid := stepCost(capacity)
+		if !valid {
+			return errTableFull
+		}
+		r, err := a.Reserve(Cost{ClassIdentity: cost})
+		if err != nil {
+			return err
+		}
+		entries := make([]tableEntry, capacity)
+		r.Commit()
+		if err := hold(a, &entries[0], Cost{ClassIdentity: cost}); err != nil {
+			return err
+		}
+		if t.rehash(entries) {
+			return nil
+		}
+		capacity, ok = capacity*2, capacity < lastStep
 	}
-	cost, ok := stepCost(capacity)
-	if !ok {
-		return errTableFull
-	}
-	r, err := a.Reserve(Cost{ClassIdentity: cost})
-	if err != nil {
-		return err
-	}
-	defer r.Rollback()
-	t.rehash(capacity)
-	r.Commit()
-	return hold(a, &t.entries[0], Cost{ClassIdentity: cost})
+	return errTableFull
 }
 
 func (t *idTable) admit(a *Account, uid string, ref int32) error {

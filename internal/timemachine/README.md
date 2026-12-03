@@ -56,12 +56,15 @@ A identidade e o UID: cada UID recebe um `ObjectID` aleatorio de 16 bytes. A tab
 objeto e propria, com enderecamento aberto em degraus de capacidade (256 ate 1M entradas) e
 hash SipHash-2-4 com chave aleatoria por sessao, para que colisoes nao possam ser escolhidas
 por quem controla o UID. A tabela cresce ao passar de meia carga, contando os marcadores de
-remocao; cada insercao sonda no maximo 64 posicoes (a meia carga a sonda medida fica abaixo
-de 30), e passar disso conta colisao e forca o degrau seguinte. Crescer reserva o degrau novo
-inteiro enquanto o velho ainda existe, e o velho continua cobrado ate o coletor de fato
-libera-lo, inclusive depois do encerramento da sessao; uma tabela com menos de um quarto viva
-refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
-nao entra e a gravacao pausa. Mesmo nome com
+remocao. Toda fase da tabela tem o mesmo teto de trabalho: busca, insercao, remocao e cada
+entrada copiada no rehash sondam no maximo 64 posicoes (a meia carga a sonda medida fica abaixo
+de 30). Passar disso conta colisao; na insercao forca o degrau seguinte, e no rehash o degrau
+tentado e abandonado sem tocar a tabela antiga, que segue valendo, e o seguinte e tentado ate o
+ultimo. Um rehash custa no maximo as entradas vivas vezes 64 sondas por degrau tentado, e sao
+no maximo 13 degraus. Crescer reserva o degrau novo inteiro enquanto o velho ainda existe, e
+cada degrau, inclusive um tentado e abandonado, continua cobrado ate o coletor de fato
+libera-lo; uma tabela com menos de um quarto viva refaz o mesmo degrau. Sem reserva, ou sem
+degrau que caiba, o objeto novo nao entra e a gravacao pausa (falha fechada). Mesmo nome com
 UID novo e outro objeto; o mesmo UID visto de novo depois do delete recomeca como primeira
 observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID para
 `ObjectID` e o nome `namespace/nome` ficam so em memoria, fora dos registros, e sao

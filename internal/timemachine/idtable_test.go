@@ -258,3 +258,75 @@ func TestProbeLimitFitsTheClusterOfAHalfFullTable(t *testing.T) {
 		t.Fatalf("a cluster within the probe limit stays at the first step: %d", f.t.capacity())
 	}
 }
+
+func TestHostileClusterBoundsEveryProbe(t *testing.T) {
+	matches := 0
+	tab := &idTable{
+		hash:  func(string) uint64 { return 3 },
+		match: func(int32, string) bool { matches++; return false },
+	}
+	tab.entries = make([]tableEntry, firstStep)
+	for i := range tab.entries {
+		tab.entries[i] = tableEntry{hash: 3, ref: int32(i), state: entryLive}
+	}
+	tab.live = firstStep
+	if _, ok := tab.lookup("absent"); ok || matches != probeLimit {
+		t.Fatalf("a lookup in a table that is one cluster stops at the probe limit: %d matches", matches)
+	}
+	matches = 0
+	if tab.remove("absent") || matches != probeLimit {
+		t.Fatalf("a remove stops at the probe limit: %d matches", matches)
+	}
+}
+
+func TestRehashThatCannotPlaceAClusterKeepsTheOldTable(t *testing.T) {
+	f := newTableFixture(t, 64<<20, func(string) uint64 { return 5 })
+	if err := f.t.grow(f.a, false); err != nil {
+		t.Fatal(err)
+	}
+	old := f.t.entries
+	cluster := probeLimit + 8
+	mask := uint64(len(old) - 1)
+	for i := range cluster {
+		f.uids = append(f.uids, fmt.Sprintf("hostile-%d", i))
+		old[(5+uint64(i))&mask] = tableEntry{hash: 5, ref: int32(i), state: entryLive}
+	}
+	f.t.live = cluster
+	before := f.t.collisions
+	if err := f.t.grow(f.a, true); !errors.Is(err, errTableFull) {
+		t.Fatalf("a cluster longer than the probe limit fits no step: %v", err)
+	}
+	if &f.t.entries[0] != &old[0] || f.t.live != cluster || f.t.collisions <= before {
+		t.Fatal("the failed rehash keeps the old table and counts the collision")
+	}
+	for i := range cluster {
+		if ref, ok := f.t.lookup(f.uids[i]); i < probeLimit && (!ok || ref != int32(i)) {
+			t.Fatalf("entry %d is still found in the old table", i)
+		}
+	}
+	settles(t, "the steps the failed rehash tried are given back once collected", func() int64 { return identityHeld(f) }, mustStep(t, firstStep))
+	runtime.KeepAlive(old)
+}
+
+func TestRehashBeyondTheBudgetFailsClosed(t *testing.T) {
+	f := newTableFixture(t, MinBudget(), keyed)
+	for i := 0; ; i++ {
+		err := f.add(fmt.Sprintf("uid-%d", i))
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, ErrLedgerFull) {
+			t.Fatal(err)
+		}
+		break
+	}
+	live, entries := f.t.live, f.t.entries
+	for i := range live {
+		if _, ok := f.t.lookup(f.uids[i]); !ok {
+			t.Fatalf("entry %d survives a refused step", i)
+		}
+	}
+	if &f.t.entries[0] != &entries[0] {
+		t.Fatal("a refused step leaves the table as it was")
+	}
+}
