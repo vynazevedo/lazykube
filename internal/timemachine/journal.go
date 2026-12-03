@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
-	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -29,7 +28,6 @@ const (
 	maxName       = 63 + 1 + 253
 	MaxPage       = 64
 	maxFields     = 16
-	fieldText     = 64
 	macCost       = 1 << 10
 	pointerCost   = int64(unsafe.Sizeof(uintptr(0)))
 	kindSlots     = int(KindNamespace) + 1
@@ -120,13 +118,6 @@ func (o *object) rename(p projection) {
 	o.nameLen = uint16(n)
 }
 
-func (o *object) label() string {
-	if o.nameLen == 0 {
-		return o.kind.String() + "#" + strconv.Itoa(int(o.alias))
-	}
-	return string(o.name[:o.nameLen])
-}
-
 type Options struct {
 	Budget    int64
 	Ledger    *Ledger
@@ -145,6 +136,7 @@ type Usage struct {
 	Paused      bool
 	PausedAt    time.Time
 	Reason      PauseReason
+	Retaining   bool
 	Dropped     uint64
 	DroppedBy   [kindSlots]uint64
 	Forbidden   uint64
@@ -171,6 +163,9 @@ type Journal struct {
 	pausedAt  time.Time
 	reason    PauseReason
 	closed    bool
+	retained  int
+	session   uint64
+	slots     [readSlots]*slot
 	dropped   [kindSlots]uint64
 	refused   [3]uint64
 }
@@ -178,8 +173,6 @@ type Journal struct {
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
 	objectChunkCost = int64(unsafe.Sizeof([chunkObjects]object{}))
-	changeCost      = int64(unsafe.Sizeof(Change{})) + maxName + maxFields*(int64(unsafe.Sizeof(FieldChange{}))+2*fieldText)
-	readReserve     = max(MaxPage*changeCost, MaxPage*int64(unsafe.Sizeof(Record{})))
 	workCost        = int64(unsafe.Sizeof(projector{})) + macCost
 	lossCost        = recordChunkCost
 )
@@ -193,7 +186,7 @@ func openCost(limit int64) Cost {
 	return Cost{
 		ClassRecords: int64(records) * pointerCost,
 		ClassObjects: int64(objects) * pointerCost,
-		ClassRead:    readReserve,
+		ClassRead:    readSlots * slotCost,
 		ClassWork:    workCost,
 		ClassLoss:    lossCost,
 	}
@@ -240,6 +233,11 @@ func NewJournal(clock Clock, opts Options) (*Journal, error) {
 		return nil, err
 	}
 	key := sipKey{binary.LittleEndian.Uint64(sip[:8]), binary.LittleEndian.Uint64(sip[8:])}
+	var session [8]byte
+	if _, err := rand.Read(session[:]); err != nil {
+		return nil, err
+	}
+	j.session = binary.LittleEndian.Uint64(session[:]) | 1
 	j.ids = idTable{hash: func(s string) uint64 { return siphash(key, s) }, match: j.matches}
 	r, err := j.account.Reserve(openCost(ledger.limit))
 	if err != nil {
@@ -250,6 +248,9 @@ func NewJournal(clock Clock, opts Options) (*Journal, error) {
 	records, objects := indexes(ledger.limit)
 	j.chunks = make([]*[chunkRecords]Record, 0, records)
 	j.objects = make([]*[chunkObjects]object, 0, objects)
+	for i := range j.slots {
+		j.slots[i] = &slot{busy: make(chan struct{}, 1)}
+	}
 	j.proj.ready()
 	r.Commit()
 	return j, nil
@@ -458,38 +459,86 @@ func (j *Journal) record(i int32) Record {
 
 func (j *Journal) Close(ctx context.Context) error {
 	j.mu.Lock()
-	closed := j.closed
+	closed, retained := j.closed, j.retained
 	j.mu.Unlock()
 	if closed {
+		if retained > 0 {
+			return ErrRetention
+		}
 		return nil
 	}
 	if err := j.ledger.beginClose(ctx); err != nil {
 		return err
 	}
-	defer j.ledger.endClose()
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	if j.closed {
+		j.mu.Unlock()
+		j.ledger.endClose()
 		return nil
 	}
 	j.closed, j.paused, j.reason = true, true, PauseClosed
 	j.pausedAt = j.clock.Now()
 	j.chunks, j.objects, j.ids.entries = nil, nil, nil
 	j.count, j.nobjects, j.ids.live, j.ids.dead = 0, 0, 0, 0
-	j.account.close()
-	return nil
+	var leases []*ReadLease
+	for _, s := range j.slots {
+		if s != nil && s.owner != nil {
+			leases = append(leases, s.owner)
+		}
+	}
+	j.retained = len(leases) + 1
+	j.mu.Unlock()
+	var retention error
+	for _, l := range leases {
+		if err := l.Close(ctx); err != nil {
+			retention = ErrRetention
+		}
+	}
+	j.settleClose()
+	return retention
 }
 
-func (j *Journal) Records(from, limit int) []Record {
+func (j *Journal) settleClose() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	from = max(from, 0)
-	n := min(max(limit, 0), MaxPage, max(j.count-from, 0))
-	out := make([]Record, n)
-	for i := range out {
-		out[i] = j.record(int32(from + i))
+	j.retained--
+	if j.retained > 0 {
+		return
 	}
-	return out
+	j.slots = [readSlots]*slot{}
+	j.account.close()
+	j.ledger.endClose()
+}
+
+func (j *Journal) returnSlot(l *ReadLease) {
+	j.mu.Lock()
+	closing := j.closed
+	if l.s.owner == l {
+		l.s.owner = nil
+	}
+	j.mu.Unlock()
+	if closing {
+		j.settleClose()
+	}
+}
+
+func (j *Journal) fill(s *slot, req ReadRequest) uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for side, page := range [sidesPerSlot]Page{req.A, req.B} {
+		limit := min(max(page.Limit, 0), MaxPage)
+		top := j.count
+		if page.Before > 0 {
+			top = int(min(page.Before-1, uint64(j.count)))
+		}
+		n := 0
+		for i := top - 1; i >= 0 && n < limit; i-- {
+			j.fillRow(int32(i), &s.rows[side][n])
+			n++
+		}
+		s.n[side] = n
+	}
+	return j.session
 }
 
 func (j *Journal) Usage() Usage {
@@ -498,7 +547,7 @@ func (j *Journal) Usage() Usage {
 	classes, used, peak := j.account.snapshot()
 	budget := j.ledger.limit - MeasureAllowance
 	u := Usage{Budget: budget, Used: used, Peak: peak, Classes: classes, Warning: used >= budget/5*4, Records: j.count, Objects: j.nobjects, Synthetic: j.synthetic,
-		Paused: j.paused, PausedAt: j.pausedAt, Reason: j.reason, DroppedBy: j.dropped, Forbidden: j.refused[0], Unsupported: j.refused[1], Invalid: j.refused[2]}
+		Paused: j.paused, PausedAt: j.pausedAt, Reason: j.reason, Retaining: j.closed && j.retained > 0, DroppedBy: j.dropped, Forbidden: j.refused[0], Unsupported: j.refused[1], Invalid: j.refused[2]}
 	for _, n := range j.dropped {
 		if u.Dropped > math.MaxUint64-n {
 			u.Dropped = math.MaxUint64

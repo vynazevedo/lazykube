@@ -7,5 +7,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	poisonViews = true
 	goleak.VerifyTestMain(m)
 }

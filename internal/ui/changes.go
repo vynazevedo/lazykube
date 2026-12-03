@@ -10,8 +10,8 @@ import (
 )
 
 type ChangesView struct {
-	Changes []timemachine.Change
-	Usage   timemachine.Usage
+	Rows  []timemachine.Row
+	Usage timemachine.Usage
 }
 
 const (
@@ -41,39 +41,46 @@ func RecentChanges(r draw.Region, ctx Ctx, v ChangesView) {
 	}
 	y++
 	rows := inner.H - y - 2
-	if len(v.Changes) == 0 && rows > 0 {
+	if len(v.Rows) == 0 && rows > 0 {
 		inner.Text(0, y, draw.Truncate("Nenhuma mudanca observada ainda.", inner.W), draw.Fg(theme.TextMid))
 	}
-	for _, c := range v.Changes {
+	for i := range v.Rows {
 		if rows <= 0 {
 			break
 		}
-		used := changeRow(inner.Sub(0, y, inner.W, rows), c)
+		used := changeRow(inner.Sub(0, y, inner.W, rows), &v.Rows[i])
 		y += used
 		rows -= used
 	}
 	changesFooter(inner, v.Usage)
 }
 
-func changeRow(r draw.Region, c timemachine.Change) int {
+func changeRow(r draw.Region, c *timemachine.Row) int {
 	color := theme.Text
 	switch {
-	case c.Op == timemachine.OpGap:
+	case c.Op == timemachine.OpGap || c.Op == timemachine.OpPause:
 		color = theme.Warn
 	case c.Op == timemachine.OpDelete:
 		color = theme.Err
 	case c.First:
 		color = theme.TextMid
 	}
-	x := r.Text(0, 0, c.At.Format("15:04:05"), draw.Fg(theme.Muted)) + changeGap
-	kind, label := c.Kind.String(), c.Label
-	if c.Op == timemachine.OpGap {
-		kind, label = "Lacuna", "Lacuna"
+	x := r.Text(0, 0, c.Time().Format("15:04:05"), draw.Fg(theme.Muted)) + changeGap
+	kind, label := c.Kind.String(), c.Label()
+	marker := ""
+	switch c.Op {
+	case timemachine.OpGap:
+		marker = "Lacuna"
+	case timemachine.OpPause:
+		marker = "Pausa"
+	}
+	if marker != "" {
+		kind, label = marker, marker
 	}
 	if r.W >= 100 {
 		r.Text(x, 0, draw.Truncate(kind, changeKindW), draw.Fg(theme.TextSoft))
 		x += changeKindW + changeGap
-		if c.Op == timemachine.OpGap {
+		if marker != "" {
 			label = ""
 		}
 	}
