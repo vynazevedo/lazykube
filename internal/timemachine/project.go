@@ -22,10 +22,11 @@ var (
 )
 
 const (
-	maxImages     = 64
-	maxImageBytes = 4096
-	maxContainers = 256
-	maxConditions = 32
+	maxImages        = 64
+	maxImageBytes    = 4096
+	maxContainerName = 253
+	maxContainers    = 256
+	maxConditions    = 32
 )
 
 type projector struct{ key [32]byte }
@@ -163,52 +164,124 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 	return out, nil
 }
 
+type imageEntry struct {
+	group uint8
+	name  string
+	image string
+}
+
+const (
+	groupInit uint8 = iota + 1
+	groupSidecar
+	groupRegular
+	groupEphemeral
+)
+
+type templateScan struct {
+	entries [maxImages]imageEntry
+	n       int
+	scanned int
+	omitted Omission
+}
+
+func (t *templateScan) visit(group uint8, name, image string, env, command, probes, mounts bool) bool {
+	if t.scanned == maxContainers {
+		t.omitted |= OmitTruncated
+		return false
+	}
+	t.scanned++
+	if env {
+		t.omitted |= OmitEnv
+	}
+	if command {
+		t.omitted |= OmitCommand
+	}
+	if probes {
+		t.omitted |= OmitProbes
+	}
+	if mounts {
+		t.omitted |= OmitVolumes
+	}
+	if image == "" {
+		return true
+	}
+	t.omitted |= OmitImage
+	if t.n == maxImages || len(image) > maxImageBytes || len(name) > maxContainerName {
+		t.omitted |= OmitTruncated
+		return true
+	}
+	t.entries[t.n] = imageEntry{group: group, name: name, image: image}
+	t.n++
+	return true
+}
+
+func (t *templateScan) container(group uint8, c *corev1.Container) bool {
+	return t.visit(group, c.Name, c.Image, len(c.Env) > 0 || len(c.EnvFrom) > 0, len(c.Command) > 0 || len(c.Args) > 0,
+		c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil || c.Lifecycle != nil, len(c.VolumeMounts) > 0)
+}
+
+func entryLess(a, b imageEntry) bool {
+	if a.group != b.group {
+		return a.group < b.group
+	}
+	if a.name != b.name {
+		return a.name < b.name
+	}
+	return a.image < b.image
+}
+
 func (p projector) template(spec corev1.PodSpec, omitted Omission) ([8]byte, Omission) {
-	mac := hmac.New(sha256.New, p.key[:])
-	images, scanned := 0, 0
-	for _, group := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
-		for i := range group {
-			if scanned == maxContainers {
-				omitted |= OmitTruncated
-				break
+	t := templateScan{omitted: omitted}
+	scan := func() {
+		for i := range spec.InitContainers {
+			c := &spec.InitContainers[i]
+			group := groupInit
+			if c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+				group = groupSidecar
 			}
-			scanned++
-			c := &group[i]
-			if len(c.Env) > 0 || len(c.EnvFrom) > 0 {
-				omitted |= OmitEnv
+			if !t.container(group, c) {
+				return
 			}
-			if len(c.Command) > 0 || len(c.Args) > 0 {
-				omitted |= OmitCommand
+		}
+		for i := range spec.Containers {
+			if !t.container(groupRegular, &spec.Containers[i]) {
+				return
 			}
-			if c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil || c.Lifecycle != nil {
-				omitted |= OmitProbes
+		}
+		for i := range spec.EphemeralContainers {
+			c := &spec.EphemeralContainers[i].EphemeralContainerCommon
+			if !t.visit(groupEphemeral, c.Name, c.Image, len(c.Env) > 0 || len(c.EnvFrom) > 0, len(c.Command) > 0 || len(c.Args) > 0,
+				c.LivenessProbe != nil || c.ReadinessProbe != nil || c.StartupProbe != nil || c.Lifecycle != nil, len(c.VolumeMounts) > 0) {
+				return
 			}
-			if len(c.VolumeMounts) > 0 {
-				omitted |= OmitVolumes
-			}
-			if c.Image == "" {
-				continue
-			}
-			omitted |= OmitImage
-			if images == maxImages || len(c.Image) > maxImageBytes {
-				omitted |= OmitTruncated
-				continue
-			}
-			images++
-			var size [8]byte
-			binary.BigEndian.PutUint64(size[:], uint64(len(c.Image)))
-			mac.Write(size[:])
-			mac.Write([]byte(c.Image))
 		}
 	}
+	scan()
 	if len(spec.Volumes) > 0 {
-		omitted |= OmitVolumes
+		t.omitted |= OmitVolumes
 	}
 	var out [8]byte
-	if images > 0 {
-		copy(out[:], mac.Sum(nil))
+	if t.n == 0 {
+		return out, t.omitted
 	}
-	return out, omitted
+	entries := t.entries[:t.n]
+	for i := 1; i < len(entries); i++ {
+		for k := i; k > 0 && entryLess(entries[k], entries[k-1]); k-- {
+			entries[k], entries[k-1] = entries[k-1], entries[k]
+		}
+	}
+	mac := hmac.New(sha256.New, p.key[:])
+	var size [8]byte
+	for _, e := range entries {
+		mac.Write([]byte{e.group})
+		for _, text := range [2]string{e.name, e.image} {
+			binary.BigEndian.PutUint64(size[:], uint64(len(text)))
+			mac.Write(size[:])
+			mac.Write([]byte(text))
+		}
+	}
+	copy(out[:], mac.Sum(nil))
+	return out, t.omitted
 }
 
 func (p projector) workload(kind Kind, o metav1.Object, replicas *int32, selector *metav1.LabelSelector, spec corev1.PodSpec, observed int64) (projection, error) {
