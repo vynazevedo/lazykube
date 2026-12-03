@@ -223,11 +223,21 @@ func (e *Executor) record(id string, r Request, d Decision, phase string, outcom
 	if e.failed.Load() {
 		return AuditFailed
 	}
-	err := e.audit.Record(AuditEvent{SchemaVersion: 1, Timestamp: e.clock.Now().UTC(), OperationID: id, Phase: phase, Action: r.Action, Context: e.session.Context, Identity: e.session.Identity, Namespace: r.Target.Namespace, Group: r.Target.Group, Resource: r.Target.Resource, Name: r.Target.Name, UID: r.Target.UID, ReadOnly: d.Mode.ReadOnly, Protected: d.Mode.Protected, Outcome: outcome})
+	event := AuditEvent{SchemaVersion: 1, Timestamp: e.clock.Now().UTC(), OperationID: id, Phase: phase, Action: r.Action, Context: e.session.Context, Identity: e.session.Identity, Namespace: r.Target.Namespace, Group: r.Target.Group, Resource: r.Target.Resource, Name: r.Target.Name, UID: r.Target.UID, ReadOnly: d.Mode.ReadOnly, Protected: d.Mode.Protected, Outcome: outcome}
+	returned := false
+	defer e.blockUnless(&returned)
+	err := e.audit.Record(event)
+	returned = true
 	if err != nil {
 		return e.failAudit(err)
 	}
 	return nil
+}
+
+func (e *Executor) blockUnless(returned *bool) {
+	if !*returned {
+		e.failed.Store(true)
+	}
 }
 
 func (e *Executor) failAudit(err error) error {
@@ -249,7 +259,11 @@ func (e *Executor) CheckAudit(create bool) error {
 	if !ok {
 		return nil
 	}
-	if err := checker.Check(create); err != nil {
+	returned := false
+	defer e.blockUnless(&returned)
+	err := checker.Check(create)
+	returned = true
+	if err != nil {
 		return e.failAudit(err)
 	}
 	return nil

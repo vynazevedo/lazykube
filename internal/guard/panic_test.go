@@ -56,13 +56,6 @@ func TestRecoveredPanicReleasesTheDispatchLock(t *testing.T) {
 			f.openHook = func(context.Context, context.Context) error { panic("open") }
 		}, func(e *Executor, id string) { _, _, _ = e.StartActive(context.Background(), id, approved) }, execRequest},
 		{"clock", nil, func(e *Executor, id string) { _, _ = e.Execute(context.Background(), id, approved) }, guardRequest},
-		{"auditor", func(f *activeFake, id string) {
-			f.onRecord = func(ev AuditEvent) {
-				if ev.OperationID == id && ev.Phase == "intent" {
-					panic("auditor")
-				}
-			}
-		}, func(e *Executor, id string) { _, _ = e.Execute(context.Background(), id, approved) }, guardRequest},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, f, clock := activeExecutor(t)
@@ -103,6 +96,9 @@ func TestRecoveredPanicReleasesTheDispatchLock(t *testing.T) {
 			if got := f.phases(next.ID); len(got) == 0 || got[len(got)-1] != "result:succeeded" {
 				t.Fatal(got)
 			}
+			if e.AuditBlocked() {
+				t.Fatal("a panic outside the auditor does not block the audit")
+			}
 		})
 	}
 }
@@ -114,13 +110,6 @@ func TestPanicInOpenSettlesTheAdmittedHandle(t *testing.T) {
 	}{
 		{"open", func(f *activeFake) {
 			f.openHook = func(context.Context, context.Context) error { panic("open") }
-		}},
-		{"started audit", func(f *activeFake) {
-			f.onRecord = func(ev AuditEvent) {
-				if ev.Phase == "started" {
-					panic("started audit")
-				}
-			}
 		}},
 		{"open then its unknown audit", func(f *activeFake) {
 			f.openHook = func(context.Context, context.Context) error { panic("open then its unknown audit") }
@@ -145,14 +134,6 @@ func TestPanicInOpenSettlesTheAdmittedHandle(t *testing.T) {
 			f.mu.Unlock()
 			if n := e.ActiveCount(); n != 0 {
 				t.Fatalf("the interrupted handle still holds a slot: %d", n)
-			}
-			f.mu.Lock()
-			streams := slices.Clone(f.streams)
-			f.mu.Unlock()
-			for _, st := range streams {
-				if st.life.Err() == nil {
-					t.Fatal("the stream opened before the panic is still alive")
-				}
 			}
 			d := e.Dispatch(p.ID)
 			if !d.Sent || d.Outcome != Unknown {
@@ -184,6 +165,98 @@ func TestPanicInOpenSettlesTheAdmittedHandle(t *testing.T) {
 			}
 			for _, h := range handles {
 				waitDone(t, h)
+			}
+		})
+	}
+}
+
+func onPhase(id, phase string, do func()) func(AuditEvent) {
+	return func(ev AuditEvent) {
+		if ev.OperationID == id && ev.Phase == phase {
+			do()
+		}
+	}
+}
+
+func TestAuditorPanicBlocksTheAudit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  func() Request
+		arm  func(*activeFake, string)
+	}{
+		{"intent", guardRequest, func(f *activeFake, id string) {
+			f.onRecord = onPhase(id, "intent", func() { panic("intent") })
+		}},
+		{"intent after the write", guardRequest, func(f *activeFake, id string) {
+			f.afterSave = onPhase(id, "intent", func() { panic("intent after the write") })
+		}},
+		{"result", guardRequest, func(f *activeFake, id string) {
+			f.onRecord = onPhase(id, "result", func() { panic("result") })
+		}},
+		{"started", execRequest, func(f *activeFake, id string) {
+			f.onRecord = onPhase(id, "started", func() { panic("started") })
+		}},
+		{"failed", execRequest, func(f *activeFake, id string) {
+			f.openErr = Denied
+			f.onRecord = onPhase(id, "failed", func() { panic("failed") })
+		}},
+		{"check", execRequest, func(f *activeFake, _ string) {
+			f.onCheck = func() { panic("check") }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, _ := activeExecutor(t)
+			first, err := startOne(t, e, forwardRequest())
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := prepareActive(t, e, tc.req())
+			short := prepareActive(t, e, guardRequest())
+			active := prepareActive(t, e, execRequest())
+			f.mu.Lock()
+			tc.arm(f, p.ID)
+			f.mu.Unlock()
+			got := recovered(func() {
+				if Active(tc.req().Action) {
+					_, _, _ = e.StartActive(context.Background(), p.ID, approved)
+					return
+				}
+				_, _ = e.Execute(context.Background(), p.ID, approved)
+			})
+			if got != tc.name {
+				t.Fatalf("the auditor panic reaches the caller unchanged, got %v", got)
+			}
+			f.mu.Lock()
+			f.onRecord, f.afterSave, f.onCheck, f.openErr = nil, nil, nil, nil
+			sends, opens := f.realSends, len(f.opens)
+			f.mu.Unlock()
+			if !e.AuditBlocked() {
+				t.Fatal("a panic inside the auditor leaves the persistence unknown and must block the audit")
+			}
+			within(t, "a mutation after the panic", func() {
+				if _, err := e.Execute(context.Background(), short.ID, approved); err == nil {
+					t.Error("a mutation ran with the audit blocked")
+				}
+			})
+			within(t, "an open after the panic", func() {
+				if h, _, err := e.StartActive(context.Background(), active.ID, approved); err == nil || h != nil {
+					t.Error("an open ran with the audit blocked")
+				}
+			})
+			f.mu.Lock()
+			if f.realSends != sends || len(f.opens) != opens {
+				t.Errorf("nothing is sent after the panic: sends %d -> %d, opens %d -> %d", sends, f.realSends, opens, len(f.opens))
+			}
+			streams := slices.Clone(f.streams)
+			f.mu.Unlock()
+			within(t, "the end of the open streams", func() {
+				for _, st := range streams {
+					st.end <- ActiveEnd{Closed: true}
+				}
+				<-first.Done()
+			})
+			if r, _ := first.Result(); r.Recorded {
+				t.Fatalf("an end recorded after the audit was blocked: %+v", r)
 			}
 		})
 	}
