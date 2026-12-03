@@ -42,6 +42,7 @@ func TestImageFingerprintFollowsTheContainer(t *testing.T) {
 		{"renamed container", corev1.PodSpec{Containers: regular("main", "app:v1", "sidecar", "side:v1")}, 2},
 		{"moved to init", corev1.PodSpec{Containers: regular("app", "app:v1"), InitContainers: regular("sidecar", "side:v1")}, 2},
 		{"init became sidecar", corev1.PodSpec{Containers: regular("app", "app:v1"), InitContainers: []corev1.Container{{Name: "sidecar", Image: "side:v1", RestartPolicy: &always}}}, 2},
+		{"same image reordered", corev1.PodSpec{Containers: regular("sidecar", "side:v1", "app", "app:v1")}, 1},
 		{"one image changed", corev1.PodSpec{Containers: regular("app", "app:v2", "sidecar", "side:v1")}, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -54,6 +55,23 @@ func TestImageFingerprintFollowsTheContainer(t *testing.T) {
 	sidecar := corev1.PodSpec{Containers: regular("app", "app:v1"), InitContainers: []corev1.Container{{Name: "sidecar", Image: "side:v1", RestartPolicy: &always}}}
 	if imageRecords(t, init, sidecar) != 2 {
 		t.Fatal("an init container and a sidecar are different groups")
+	}
+}
+
+func TestCanonicalOrderCoversTies(t *testing.T) {
+	shared := corev1.PodSpec{Containers: regular("a", "img", "b", "img")}
+	if imageRecords(t, shared, corev1.PodSpec{Containers: regular("b", "img", "a", "img")}) != 1 {
+		t.Fatal("two containers with the same image keep their order by name")
+	}
+	duplicate := corev1.PodSpec{Containers: regular("x", "one", "x", "two")}
+	if imageRecords(t, duplicate, corev1.PodSpec{Containers: regular("x", "two", "x", "one")}) != 1 {
+		t.Fatal("a repeated name keeps its order by image")
+	}
+	var p projector
+	plain, _ := p.project(fingerprintDeployment(corev1.PodSpec{Containers: regular("a", "x", "b", "y")}))
+	debug, _ := p.project(fingerprintDeployment(corev1.PodSpec{Containers: regular("a", "x"), EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "b", Image: "y"}}}}))
+	if plain.facts.Image == debug.facts.Image {
+		t.Fatal("an ephemeral container is not a regular one")
 	}
 }
 
