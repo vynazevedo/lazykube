@@ -1,5 +1,10 @@
 (async () => {
   const r = {};
+  const capture = async (state) => {
+    await new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok)));
+    const response = await fetch("/e2e-capture/" + state);
+    if (!response.ok) throw new Error("captura " + state + ": " + response.status);
+  };
   const settle = (ms) => new Promise((ok) => setTimeout(ok, ms));
   for (let i = 0; i < 100 && document.documentElement.dataset.rendered !== "overview"; i++) await settle(50);
   try { localStorage.setItem("s", "SENTINELA-LOCAL"); sessionStorage.setItem("s", "SENTINELA-SESSAO"); } catch (e) {}
@@ -16,6 +21,7 @@
   const used = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).fontFamily : "ausente"; };
   r.fontUsed = { title: used(".brand-name"), text: used("body"), mono: used(".badge strong") };
   r.fontCheck = [document.fonts.check('700 16px "Space Grotesk"'), document.fonts.check('400 16px "Inter"'), document.fonts.check('400 16px "JetBrains Mono"')];
+  await capture("overview");
   try {
     document.getElementById("nav-topology").click();
     for (let i = 0; i < 100 && !document.documentElement.dataset.topology; i++) await settle(50);
@@ -26,6 +32,7 @@
     r.topoEdges = document.querySelectorAll("#topo-svg .edge").length;
     const area = document.getElementById("topo-svg").getBoundingClientRect();
     r.topoVisible = area.width > 300 && area.height > 100;
+    await capture("topologia-estavel");
     document.querySelectorAll("#topo-scenes .scene")[1].click();
     await settle(50);
     r.topoBrokenNodes = document.querySelectorAll("#topo-svg .node.tone-bad").length;
@@ -36,6 +43,7 @@
     await settle(50);
     r.topoDetail = document.querySelector("#topo-detail .detail-name")?.textContent;
     r.topoSelectedEdges = document.querySelectorAll("#topo-svg .edge-active").length;
+    await capture("topologia-rollout");
     document.getElementById("nav-overview").click();
     r.topoBack = document.getElementById("overview").hidden === false;
   } catch (e) { r.topology = "erro " + e; }

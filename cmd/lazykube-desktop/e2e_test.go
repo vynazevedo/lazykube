@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"image/png"
 	"io"
 	"io/fs"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -334,13 +336,57 @@ func assertGuardFirst(t *testing.T, s *session) {
 	}
 }
 
+func captureWindow(t *testing.T, dir, ack, state string) {
+	t.Helper()
+	out, err := exec.Command("xwininfo", "-name", "lazykube").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := regexp.MustCompile(`Window id: (0x[0-9a-fA-F]+)`).FindSubmatch(out)
+	if len(id) != 2 || !bytes.Contains(out, []byte("IsViewable")) {
+		t.Fatalf("window is not viewable: %s", out)
+	}
+	path := filepath.Join(dir, state+".png")
+	if out, err := exec.Command("python3", "-I", "e2e_capture.py", string(id[1]), path).CombinedOutput(); err != nil {
+		t.Fatalf("capture %s: %v: %s", state, err, out)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err := png.DecodeConfig(f)
+	_ = f.Close()
+	if err != nil || config.Width < 720 || config.Height < 520 {
+		t.Fatalf("invalid capture %s: %+v %v", state, config, err)
+	}
+	if err := os.WriteFile(filepath.Join(ack, state), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProbeInsideTheWebView(t *testing.T) {
 	requireGraphicalLinux(t)
 	_, probe := binaries(t)
-	s := launch(t, probe, e2eOptIn+"=1")
+	dir := os.Getenv("LAZYKUBE_E2E_SCREENSHOTS")
+	var ack string
+	if dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ack = t.TempDir()
+	}
+	s := launch(t, probe, e2eOptIn+"=1", "LAZYKUBE_E2E_CAPTURE_ACK="+ack)
+	var captured []string
 	var profileDir string
 	sentinelInProfile := false
 	s.until(t, 120*time.Second, func(line string) bool {
+		if state, ok := strings.CutPrefix(line, "E2E-CAPTURE "); ok {
+			if dir == "" || !slices.Contains([]string{"overview", "topologia-estavel", "topologia-rollout"}, state) || slices.Contains(captured, state) {
+				t.Fatalf("unexpected capture %q", state)
+			}
+			captureWindow(t, dir, ack, state)
+			captured = append(captured, state)
+		}
 		if dir, ok := strings.CutPrefix(line, "E2E-PROFILE "); ok {
 			profileDir = dir
 		}
@@ -357,6 +403,9 @@ func TestProbeInsideTheWebView(t *testing.T) {
 		}
 		return false
 	})
+	if dir != "" && !slices.Equal(captured, []string{"overview", "topologia-estavel", "topologia-rollout"}) {
+		t.Fatalf("missing captures: %v", captured)
+	}
 	if code := s.finish(t); code != 0 {
 		t.Fatalf("probe binary exit %d; stderr %s", code, s.stderr.String())
 	}
