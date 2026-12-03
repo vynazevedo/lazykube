@@ -1,0 +1,559 @@
+{
+  "schema": 1,
+  "mode": "demo",
+  "readOnly": true,
+  "scenes": [
+    {
+      "key": "estavel",
+      "label": "Estável",
+      "target": "Deployment loja/checkout",
+      "state": "ready",
+      "stateLabel": "pronto",
+      "tone": "ok",
+      "partial": false,
+      "truncated": false,
+      "gaps": [],
+      "columns": [
+        {
+          "index": 0,
+          "label": "Entrada",
+          "rows": 1
+        },
+        {
+          "index": 1,
+          "label": "Serviço",
+          "rows": 2
+        },
+        {
+          "index": 2,
+          "label": "Workload",
+          "rows": 2
+        },
+        {
+          "index": 3,
+          "label": "Revisões",
+          "rows": 1
+        },
+        {
+          "index": 4,
+          "label": "Pods",
+          "rows": 3
+        }
+      ],
+      "nodes": [
+        {
+          "id": "n1",
+          "kind": "Ingress",
+          "name": "loja",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Rede: nenhum elo quebrado nos objetos lidos; o tráfego não foi testado.",
+          "column": 0,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n2",
+          "kind": "Service",
+          "name": "checkout",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Rede: nenhum elo quebrado nos objetos lidos; o tráfego não foi testado.",
+          "column": 1,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n3",
+          "kind": "EndpointSlice",
+          "name": "checkout-x1",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "IPv4 · 3 de 3 endpoints prontos · pods dos endpoints não ligados: targetRef sem UID",
+          "column": 1,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n4",
+          "kind": "Deployment",
+          "name": "checkout",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "3/3 prontos",
+          "column": 2,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n5",
+          "kind": "HPA",
+          "name": "checkout",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "3 a 10 · atual 3",
+          "column": 2,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n6",
+          "kind": "ReplicaSet",
+          "name": "checkout-41",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "rev 41 · 3/3 prontas",
+          "column": 3,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n7",
+          "kind": "Pod",
+          "name": "checkout-7f6b-a",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n8",
+          "kind": "Pod",
+          "name": "checkout-7f6b-b",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n9",
+          "kind": "Pod",
+          "name": "checkout-7f6b-c",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 2,
+          "conflict": false,
+          "hidden": 0
+        }
+      ],
+      "edges": [
+        {
+          "from": "n4",
+          "to": "n6",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n5",
+          "to": "n4",
+          "kind": "escala",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n1",
+          "to": "n2",
+          "kind": "roteia",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n7",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n8",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n9",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n3",
+          "kind": "roteia",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n7",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n8",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n9",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        }
+      ],
+      "omittedNodes": 0,
+      "omittedEdges": 0
+    },
+    {
+      "key": "rollout",
+      "label": "Rollout quebrado",
+      "target": "Deployment loja/checkout",
+      "state": "broken",
+      "stateLabel": "quebrado",
+      "tone": "bad",
+      "partial": false,
+      "truncated": false,
+      "gaps": [],
+      "columns": [
+        {
+          "index": 0,
+          "label": "Entrada",
+          "rows": 1
+        },
+        {
+          "index": 1,
+          "label": "Serviço",
+          "rows": 2
+        },
+        {
+          "index": 2,
+          "label": "Workload",
+          "rows": 2
+        },
+        {
+          "index": 3,
+          "label": "Revisões",
+          "rows": 2
+        },
+        {
+          "index": 4,
+          "label": "Pods",
+          "rows": 4
+        }
+      ],
+      "nodes": [
+        {
+          "id": "n1",
+          "kind": "Ingress",
+          "name": "loja",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Rede: nenhum elo quebrado nos objetos lidos; o tráfego não foi testado.",
+          "column": 0,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n2",
+          "kind": "Service",
+          "name": "checkout",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Rede: nenhum elo quebrado nos objetos lidos; o tráfego não foi testado.",
+          "column": 1,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n3",
+          "kind": "EndpointSlice",
+          "name": "checkout-x1",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "IPv4 · 3 de 3 endpoints prontos · pods dos endpoints não ligados: targetRef sem UID",
+          "column": 1,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n4",
+          "kind": "Deployment",
+          "name": "checkout",
+          "state": "broken",
+          "stateLabel": "quebrado",
+          "tone": "bad",
+          "coverage": "completa",
+          "text": "Rollout: prazo de progresso excedido segundo o controlador; 3/3 disponíveis.",
+          "column": 2,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n5",
+          "kind": "HPA",
+          "name": "checkout",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "3 a 10 · atual 3",
+          "column": 2,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n6",
+          "kind": "ReplicaSet",
+          "name": "checkout-41",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "rev 41 · 3/3 prontas",
+          "column": 3,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n7",
+          "kind": "ReplicaSet",
+          "name": "checkout-42",
+          "state": "broken",
+          "stateLabel": "quebrado",
+          "tone": "bad",
+          "coverage": "completa",
+          "text": "rev 42 · 0/1 prontas",
+          "column": 3,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n8",
+          "kind": "Pod",
+          "name": "checkout-7f6b-a",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 0,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n9",
+          "kind": "Pod",
+          "name": "checkout-7f6b-b",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 1,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n10",
+          "kind": "Pod",
+          "name": "checkout-7f6b-c",
+          "state": "ready",
+          "stateLabel": "pronto",
+          "tone": "ok",
+          "coverage": "completa",
+          "text": "Running · Ready",
+          "column": 4,
+          "row": 2,
+          "conflict": false,
+          "hidden": 0
+        },
+        {
+          "id": "n11",
+          "kind": "Pod",
+          "name": "checkout-9c2d-x",
+          "state": "broken",
+          "stateLabel": "quebrado",
+          "tone": "bad",
+          "coverage": "completa",
+          "text": "Running · não Ready · CrashLoopBackOff",
+          "column": 4,
+          "row": 3,
+          "conflict": false,
+          "hidden": 0
+        }
+      ],
+      "edges": [
+        {
+          "from": "n4",
+          "to": "n6",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n4",
+          "to": "n7",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n5",
+          "to": "n4",
+          "kind": "escala",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n1",
+          "to": "n2",
+          "kind": "roteia",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n8",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n9",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n6",
+          "to": "n10",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n7",
+          "to": "n11",
+          "kind": "controla",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n3",
+          "kind": "roteia",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n8",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n9",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n10",
+          "kind": "seleciona",
+          "state": "ready",
+          "tone": "ok",
+          "conflict": false
+        },
+        {
+          "from": "n2",
+          "to": "n11",
+          "kind": "seleciona",
+          "state": "attention",
+          "tone": "warn",
+          "conflict": false
+        }
+      ],
+      "omittedNodes": 0,
+      "omittedEdges": 0
+    }
+  ]
+}
