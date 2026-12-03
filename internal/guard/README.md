@@ -161,10 +161,42 @@ provadamente nao aconteceu (`NotSent`); outro erro de handshake vira `unknown`.
 O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload.
 
 Audit e despacho sao serializados por um mutex proprio: toda gravacao e toda checagem
-do audit esperam a secao que vai do intent ao retorno do `Send` ou do `Open`, com o
-`started` gravado dentro dela. O ponto de linearizacao e a entrada nessa secao: falha de
-audit vinda de outro stream, de `Observe` ou de `Execute` acontece antes, e a acao e
-recusada sem handshake, ou depois do envio decidido. O stream nao segura esse mutex.
+do audit esperam a secao que vai do intent ao registro final da tentativa, sem soltar o
+mutex no meio. Em `Execute` a secao termina com o `result` gravado; em `StartActive`,
+com o `started` ou, se o handshake falhou, com a fase `failed` ou `unknown`. O ponto de
+linearizacao e a entrada nessa secao: falha de audit vinda de outro stream, de `Observe`
+ou de `Execute` acontece antes, e a acao e recusada sem handshake, ou depois do envio
+decidido e do seu registro. Assim uma mutacao enviada nunca perde o proprio `result`
+porque o fim de outro stream foi gravado (e falhou) entre o envio e o registro. O stream nao segura esse mutex.
+O mutex e liberado tambem quando `Send`, `Open` ou o `Auditor` entram em panic e o
+chamador recupera: auditoria, checagens e fim de streams seguem. Liberar o mutex nao
+torna conhecido o resultado da tentativa interrompida. Em `Execute` ela continua sem
+registro final. Panic dentro do proprio `Auditor` (`Record` ou `Check`), antes ou depois de
+gravar, deixa a persistencia incerta: o audit fica bloqueado como num `AuditFailed`, e as
+proximas acoes e aberturas sao recusadas sem envio; o panic original segue para o chamador.
+Panic do transporte ou do relogio nao bloqueia o audit.
+
+Em `StartActive`, se o panic vem depois da admissao e antes de existir stream (no `Open`),
+o handle e cancelado, sai das vagas, termina e recebe o registro final `unknown`, porque o
+envio pode ter acontecido; o que o `Open` interrompido deixou aberto e responsabilidade do
+backend. Se o `Open` ja devolveu o stream (panic no registro de `started`), cancelar nao
+prova que ele fechou: o handle continua ocupando a vaga e acompanhado pelo `Wait` do
+transporte, o fim e auditado quando acontecer (se o audit nao estiver bloqueado), e o
+`Close` espera por ele no prazo de sempre e o relata em `Unfinished` se nao terminou. Em
+qualquer caso o panic original segue para o chamador; se o registro `unknown` tambem
+entrar em panic, esse segundo panic e contido e o audit fica bloqueado.
+
+Alcance e limites dessa garantia:
+
+- A ordem vale dentro de um executor. Outro executor, ou outro processo, grava no mesmo
+  arquivo entre duas linhas da mesma tentativa: o `FileAudit` trava o arquivo (flock) por
+  linha, nao pela tentativa inteira. A falha de audit de outro executor tambem nao bloqueia
+  este.
+- O audit e sincrono e nao tem prazo: uma gravacao ou `Sync` lento ou travado segura o
+  mutex, e o cancelamento da sessao nao interrompe essa I/O. Nao ha espera maxima garantida
+  para despacho ou auditoria.
+- `Close` retorna depois da espera limitada mesmo que operacoes nao tenham terminado; podem
+  sobrar operacoes pendentes e registros tardios.
 O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started` falhar,
 o stream e cancelado e novas acoes ficam bloqueadas.
 

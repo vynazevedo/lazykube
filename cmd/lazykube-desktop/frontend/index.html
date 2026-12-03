@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lazykube</title>
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="top">
+<div class="brand">
+<svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><circle cx="13" cy="13" r="11" fill="none" stroke="#ff7ab6" stroke-width="2"></circle><path d="M13 6v7l5 3" fill="none" stroke="#7dd3fc" stroke-width="2" stroke-linecap="round"></path></svg>
+<span class="brand-name">lazykube</span>
+</div>
+<div class="badges">
+<span class="badge">contexto <strong id="context">...</strong></span>
+<span class="badge">escopo <strong id="scope">...</strong></span>
+<span class="badge badge-ro" id="mode-ro">somente leitura</span>
+<span class="badge">não abre porta de rede</span>
+</div>
+<div class="demo-note" id="mode">Dados de demonstração</div>
+</header>
+<div class="layout">
+<nav class="side" aria-label="Telas">
+<a class="nav-item nav-current" href="#overview" aria-current="page">Visão geral</a>
+<span class="nav-item nav-later" aria-disabled="true">Topologia <em>em breve</em></span>
+<span class="nav-item nav-later" aria-disabled="true">Máquina do tempo <em>em breve</em></span>
+<span class="nav-item nav-later" aria-disabled="true">Diagnóstico <em>em breve</em></span>
+<span class="nav-item nav-later" aria-disabled="true">Capacidade <em>em breve</em></span>
+<span class="nav-item nav-later" aria-disabled="true">Recursos <em>em breve</em></span>
+<span class="nav-item nav-later" aria-disabled="true">Ações <em>em breve</em></span>
+</nav>
+<main id="overview" class="main" aria-live="polite">
+<div class="title-row">
+<div>
+<div class="eyebrow">Cluster <span id="context-title">...</span></div>
+<h1>Visão geral</h1>
+</div>
+<div class="status" id="status"><span class="dot"></span><span id="status-text">carregando</span></div>
+</div>
+<section class="cards" aria-label="Resumo">
+<div class="card"><div class="card-label">Nodes</div><div class="card-value" id="nodes">-</div></div>
+<div class="card"><div class="card-label">Namespaces</div><div class="card-value" id="namespaces">-</div></div>
+<div class="card"><div class="card-label">Pods</div><div class="card-value" id="pods">-</div><div class="chips" id="pod-health"></div></div>
+<div class="card"><div class="card-label">Deployments prontos</div><div class="card-value" id="deployments">-</div></div>
+</section>
+<div class="grid">
+<section class="panel panel-wide" aria-labelledby="cap-title">
+<div class="panel-head"><h2 id="cap-title">Capacidade</h2><span class="muted" id="coverage">-</span></div>
+<table class="cap">
+<thead><tr><th scope="col">Recurso</th><th scope="col">Requests</th><th scope="col">Limits</th><th scope="col">Alocável</th><th scope="col">R/A</th><th scope="col">L/A</th></tr></thead>
+<tbody id="capacity"></tbody>
+</table>
+<p class="foot">Requests, limits e alocável vêm do mesmo agregador da TUI. Sem valor conhecido, aparece desconhecido; nada é estimado. Uso real chega com a conexão ao cluster.</p>
+</section>
+<section class="panel" aria-labelledby="inc-title">
+<div class="panel-head"><h2 id="inc-title">Incidentes</h2><span class="muted" id="omitted"></span></div>
+<ol class="list" id="incidents"></ol>
+</section>
+<section class="panel" aria-labelledby="chg-title">
+<div class="panel-head"><h2 id="chg-title">Mudanças recentes</h2><span class="muted">eventos, mais novos primeiro</span></div>
+<ol class="list" id="changes"></ol>
+</section>
+</div>
+<p class="error" id="error" hidden>Não foi possível ler a visão geral.</p>
+</main>
+</div>
+</body>
+</html>

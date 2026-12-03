@@ -4,16 +4,17 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/vynazevedo/lazykube/internal/data"
+	"github.com/vynazevedo/lazykube/internal/netgraph"
 )
 
 var (
-	podGVR           = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
-	nodeGVR          = schema.GroupVersionResource{Version: "v1", Resource: "nodes"}
-	serviceGVR       = schema.GroupVersionResource{Version: "v1", Resource: "services"}
-	endpointSliceGVR = schema.GroupVersionResource{Group: "discovery.k8s.io", Version: "v1", Resource: "endpointslices"}
-	ingressGVR       = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}
-	ingressClassGVR  = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "ingressclasses"}
-	netPolicyGVR     = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}
+	podGVR           = netgraph.PodGVR
+	nodeGVR          = netgraph.NodeGVR
+	serviceGVR       = netgraph.ServiceGVR
+	endpointSliceGVR = netgraph.EndpointSliceGVR
+	ingressGVR       = netgraph.IngressGVR
+	ingressClassGVR  = netgraph.IngressClassGVR
+	netPolicyGVR     = netgraph.NetPolicyGVR
 	httpRouteGVR     = schema.GroupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"}
 )
 
