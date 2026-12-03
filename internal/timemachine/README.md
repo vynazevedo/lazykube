@@ -14,22 +14,30 @@ projetam antes de qualquer armazenamento. A projecao e uma allowlist por tipo:
 | --- | --- |
 | Pod | fase, condicao Ready, containers, containers prontos, restarts, fingerprint de imagem |
 | Deployment, StatefulSet, DaemonSet | replicas desejadas, prontas, disponiveis, atualizadas, estrategia, pausado, rollout observado, fingerprint de imagem |
-| Node | condicao Ready, pressao de memoria, disco e PID, unschedulable, CPU e memoria de capacidade |
+| Node | condicao Ready, condicoes de pressao de memoria, disco e PID (cada uma separada), unschedulable, CPU e memoria de capacidade |
 | Namespace | fase |
 
 Os fatos sao enums, booleanos, inteiros e um fingerprint de 8 bytes: nenhum `Record` guarda
 texto vindo do cluster. Valor fora do enum vira "valor desconhecido", distinto do `Unknown`
-reportado pelo Kubernetes, e o texto original e descartado. O fingerprint de imagem e HMAC
-com chave aleatoria por journal, que nunca sai do processo; serve apenas para dizer
-"imagem mudou (valor omitido)".
+reportado pelo Kubernetes, e o texto original e descartado. Cada condicao (Ready e as tres
+pressoes de Node) distingue ausente, True, False, `Unknown` reportado e valor desconhecido.
+
+O fingerprint de imagem e HMAC com chave aleatoria por journal, que nunca sai do processo;
+serve apenas para dizer "imagem mudou (valor omitido)". A entrada do HMAC e o conjunto de
+triplas grupo, nome do container e imagem, com grupo init, sidecar (init com
+`restartPolicy: Always`), regular ou efemero, em ordem canonica por nome e imagem dentro do
+grupo. So reordenar containers nao muda o fingerprint; trocar imagens entre containers,
+renomear ou mudar de grupo muda. A ordem entre init containers nao entra.
 
 O trabalho da projecao e limitado e ela nunca copia o objeto: no maximo 256 containers
-percorridos (init e normais), 256 status de container, 32 condicoes, 64 imagens no HMAC e
-4 KiB por imagem. Passar de qualquer limite marca `OmitTruncated`. Com status alem do
-limite, containers prontos e restarts ficam "sem valor" em vez de uma soma parcial. Com
-projecao truncada a imagem e indeterminada: o diff diz "imagem: mudanca nao determinada
-(alem do limite de projecao)" e a observacao nunca e descartada como duplicata, porque
-uma mudanca alem do limite nao aparece nos fatos.
+percorridos (init, normais e efemeros), 256 status de container, 32 condicoes, 64 imagens no
+HMAC, 4 KiB por imagem e 253 bytes por nome de container. Passar de qualquer limite marca
+`OmitTruncated`. Com status alem do limite, containers prontos e restarts ficam sem valor
+em vez de uma soma parcial. Truncado nunca vira "nenhuma" nem recuperacao: num registro
+truncado, condicao nao lida, contagem sem valor e imagem aparecem no diff como "mudanca
+nao determinada (alem do limite de projecao)", nos dois sentidos. Campo lido por inteiro
+mantem o valor. A observacao truncada nunca e descartada como duplicata, porque uma
+mudanca alem do limite nao aparece nos fatos.
 
 Fica de fora, sempre: Secret (recusado pelo tipo, inclusive como metadados parciais,
 unstructured ou tombstone, antes de ler qualquer campo), ConfigMap, Event, Service e todo
@@ -48,8 +56,10 @@ observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID
 clonados ao guardar para nao prender o buffer de origem; nome invalido vira alias como
 `Pod#3`. A ordem e a `Seq` local de recebimento, nao a ordem do apiserver;
 o resourceVersion nao e guardado nem comparado. Observacao com os mesmos fatos e omissoes
-do registro anterior do objeto nao gera registro. Tombstone sem identidade completa gera
-`OpGap`, nunca um delete inferido.
+do registro anterior do objeto nao gera registro. Tombstone sem identidade completa (sem
+objeto, nil tipado, sem metadados ou com UID invalido) gera `OpGap`, nunca um delete
+inferido. Tombstone de tipo fora da allowlist com metadados e descartado e contado em
+`Unsupported`, como qualquer tipo sem projecao.
 
 ## Orcamento
 
