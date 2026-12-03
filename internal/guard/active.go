@@ -180,7 +180,7 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		var unsettled *ActiveHandle
 		defer func() {
 			if unsettled != nil {
-				e.abandon(unsettled, p.request, d)
+				e.abandon(unsettled, stream, p.request, d)
 			}
 		}()
 		if err := e.record(id, p.request, d, "intent", ""); err != nil {
@@ -257,8 +257,12 @@ func failedOpen(id string, opened bool, openErr error) *activeFailure {
 	return &activeFailure{phase: "unknown", result: ActiveResult{OperationID: id, Outcome: Unknown}, state: Dispatch{Sent: true}}
 }
 
-func (e *Executor) abandon(h *ActiveHandle, r Request, d Decision) {
+func (e *Executor) abandon(h *ActiveHandle, stream ActiveStream, r Request, d Decision) {
 	h.cancel()
+	if stream != nil {
+		go e.watchActive(h, stream, r, d)
+		return
+	}
 	result := ActiveResult{OperationID: h.id, Outcome: Unknown}
 	defer func() {
 		e.settle(h.id, h, Dispatch{Sent: true, Outcome: Unknown, Recorded: result.Recorded}, result)

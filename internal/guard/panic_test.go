@@ -2,6 +2,7 @@ package guard
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -257,6 +258,95 @@ func TestAuditorPanicBlocksTheAudit(t *testing.T) {
 			})
 			if r, _ := first.Result(); r.Recorded {
 				t.Fatalf("an end recorded after the audit was blocked: %+v", r)
+			}
+		})
+	}
+}
+
+func TestInterruptedStreamHoldsItsSlotUntilItEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		blocked bool
+	}{
+		{"auditor", true},
+		{"clock", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, f, clock := activeExecutor(t)
+			p := prepareActive(t, e, execRequest())
+			var opened sync.Once
+			armed := make(chan struct{})
+			f.mu.Lock()
+			f.ignore = true
+			f.openHook = func(context.Context, context.Context) error {
+				opened.Do(func() { close(armed) })
+				return nil
+			}
+			if tc.blocked {
+				f.onRecord = onPhase(p.ID, "started", func() { panic("auditor") })
+			}
+			f.mu.Unlock()
+			if !tc.blocked {
+				var once sync.Once
+				clock.mu.Lock()
+				clock.hook = func() {
+					select {
+					case <-armed:
+						once.Do(func() { panic("clock") })
+					default:
+					}
+				}
+				clock.mu.Unlock()
+			}
+			if got := recovered(func() { _, _, _ = e.StartActive(context.Background(), p.ID, approved) }); got != tc.name {
+				t.Fatalf("got %v", got)
+			}
+			clock.mu.Lock()
+			clock.hook = nil
+			clock.mu.Unlock()
+			f.mu.Lock()
+			f.ignore, f.openHook, f.onRecord = false, nil, nil
+			f.mu.Unlock()
+			stream := f.stream(0)
+			if stream.life.Err() == nil {
+				t.Fatal("the interrupted stream is canceled")
+			}
+			if n := e.ActiveCount(); n != 1 {
+				t.Fatalf("a stream that ignores the cancel still holds its slot: %d", n)
+			}
+			if e.AuditBlocked() != tc.blocked {
+				t.Fatal(e.AuditBlocked())
+			}
+			if !tc.blocked {
+				for range MaxActive - 1 {
+					if _, err := startOne(t, e, forwardRequest()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := startOne(t, e, forwardRequest()); !errors.Is(err, Unavailable) {
+					t.Fatalf("the slot of the live stream is still counted: %v", err)
+				}
+			}
+			began := time.Now()
+			e.Close()
+			if took := time.Since(began); took < closeWait/2 {
+				t.Fatalf("Close returned after %v without waiting for the live stream", took)
+			}
+			if !slices.Contains(e.Unfinished(), p.ID) || e.ActiveCount() == 0 {
+				t.Fatalf("Close reports the stream that did not end: %v %d", e.Unfinished(), e.ActiveCount())
+			}
+			stream.end <- ActiveEnd{ExitKnown: true}
+			deadline := time.Now().Add(5 * time.Second)
+			for e.ActiveCount() != 0 {
+				if time.Now().After(deadline) {
+					t.Fatal("the slot is released only when the transport ends")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			phases := f.phases(p.ID)
+			ended := len(phases) > 0 && phases[len(phases)-1] == "finished:succeeded"
+			if ended == tc.blocked {
+				t.Fatalf("the end is audited when it happens, unless the audit is blocked: %v", phases)
 			}
 		})
 	}
