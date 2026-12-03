@@ -2,19 +2,14 @@ package app
 
 import (
 	"context"
-	"slices"
 
 	tea "charm.land/bubbletea/v2"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
 	"github.com/vynazevedo/lazykube/internal/data"
+	"github.com/vynazevedo/lazykube/internal/netgraph"
 	"github.com/vynazevedo/lazykube/internal/netpath"
 	"github.com/vynazevedo/lazykube/internal/ui"
-)
-
-const (
-	graphRowLimit = 5000
-	graphAttempts = 3
 )
 
 type accessTarget struct {
@@ -49,17 +44,6 @@ type accessMsg struct {
 	seq      uint64
 	canceled bool
 	view     accessView
-}
-
-type graphSource struct {
-	handle  data.ResourceSubscription
-	state   netpath.SetState
-	loading bool
-}
-
-type accessRequest struct {
-	target  accessTarget
-	sources map[schema.GroupVersionResource]graphSource
 }
 
 func (a accessState) halt() {
@@ -107,24 +91,16 @@ func (m Model) accessTarget() accessTarget {
 	return t
 }
 
+func (t accessTarget) graph() netgraph.Target {
+	return netgraph.Target{Kind: t.kind, GVR: t.gvr, Namespace: t.namespace, Name: t.name, UID: t.uid}
+}
+
 func graphLeaves(t accessTarget) []workloadLeaf {
-	in := func(gvr schema.GroupVersionResource) workloadLeaf {
-		return workloadLeaf{gvr: gvr, scope: leafScope{fixed: true, namespace: t.namespace}}
-	}
-	wide := func(gvr schema.GroupVersionResource) workloadLeaf {
-		return workloadLeaf{gvr: gvr, scope: leafScope{fixed: true, cluster: true}}
-	}
-	out := []workloadLeaf{in(serviceGVR), in(endpointSliceGVR), in(ingressGVR), in(podGVR), wide(ingressClassGVR)}
-	if t.kind != netpath.TargetIngress {
-		out = append(out, wide(nodeGVR))
-	}
-	if t.kind == netpath.TargetPod || t.kind == netpath.TargetWorkload {
-		out = append(out, in(netPolicyGVR))
-	}
-	if t.kind == netpath.TargetWorkload {
-		own := in(t.gvr)
-		own.field = t.name
-		out = append(out, own)
+	leaves := netgraph.Leaves(t.graph())
+	out := make([]workloadLeaf, 0, len(leaves))
+	for _, l := range leaves {
+		w := workloadLeaf{gvr: l.GVR, scope: leafScope{fixed: true, cluster: l.Cluster, namespace: l.Namespace}, field: l.Name}
+		out = append(out, w)
 	}
 	return out
 }
@@ -182,34 +158,25 @@ func (m *Model) computeAccess() tea.Cmd {
 	}
 	a.dirty, a.computing = false, true
 	a.seq++
-	req := accessRequest{target: a.target, sources: make(map[schema.GroupVersionResource]graphSource, len(a.subs))}
+	req := netgraph.Request{Target: a.target.graph(), Sources: make(map[schema.GroupVersionResource]netgraph.Source, len(a.subs))}
 	for gvr, s := range a.subs {
-		req.sources[gvr] = m.graphSource(gvr, s)
+		req.Sources[gvr] = m.graphSource(gvr, s)
 	}
 	ctx, cancel := context.WithCancel(m.life)
 	a.stop = cancel
 	session, seq := m.session.Generation, a.seq
 	return func() tea.Msg {
 		defer cancel()
-		view, err := req.run(ctx)
-		return accessMsg{session: session, seq: seq, canceled: err != nil, view: view}
+		view, err := req.Run(ctx)
+		return accessMsg{session: session, seq: seq, canceled: err != nil, view: accessView{report: view.Report, row: view.Row, loading: view.Loading, gone: view.Gone}}
 	}
 }
 
-func (m Model) graphSource(gvr schema.GroupVersionResource, s *resourceSub) graphSource {
+func (m Model) graphSource(gvr schema.GroupVersionResource, s *resourceSub) netgraph.Source {
 	if s.handle != nil {
-		return graphSource{handle: s.handle}
+		return netgraph.Source{Handle: s.handle}
 	}
-	if s.loading {
-		return graphSource{loading: true}
-	}
-	switch m.res.catalog.Lookup(gvr).Availability {
-	case data.ResourceAbsent:
-		return graphSource{state: netpath.SetAbsent}
-	case data.ResourceDenied:
-		return graphSource{state: netpath.SetDenied}
-	}
-	return graphSource{}
+	return netgraph.Unsubscribed(s.loading, m.res.catalog.Lookup(gvr).Availability)
 }
 
 func (m *Model) storeAccess(msg accessMsg) {
@@ -228,104 +195,6 @@ func (m *Model) storeAccess(msg accessMsg) {
 		m.urls = urlPicker{}
 	}
 	m.clampAccess()
-}
-
-func (s graphSource) read(ctx context.Context) (netpath.Set, data.Coverage, bool) {
-	if s.handle == nil {
-		return netpath.Set{State: s.state}, data.Coverage{}, s.loading
-	}
-	for range graphAttempts {
-		if ctx.Err() != nil {
-			return netpath.Set{}, data.Coverage{}, false
-		}
-		page := s.handle.Page("", resourcePageLimit)
-		coverage, truncated := page.Coverage, page.Truncated
-		rows := slices.Clone(page.Items)
-		moved := false
-		for page.Continue != "" && len(rows) < graphRowLimit && ctx.Err() == nil {
-			page = s.handle.Page(page.Continue, resourcePageLimit)
-			if len(page.Items) == 0 {
-				moved = true
-				break
-			}
-			rows = append(rows, page.Items...)
-		}
-		if moved {
-			continue
-		}
-		set := netpath.Set{Rows: rows}
-		switch coverage.State {
-		case data.CoverageComplete, data.CoverageListOnly:
-			if !truncated && page.Continue == "" {
-				set.State = netpath.SetKnown
-			}
-		case data.CoverageDenied:
-			set.State = netpath.SetDenied
-		}
-		return set, coverage, coverage.State == data.CoverageCollecting
-	}
-	return netpath.Set{}, data.Coverage{}, false
-}
-
-func (r accessRequest) run(ctx context.Context) (accessView, error) {
-	var view accessView
-	var listOnly []string
-	set := func(gvr schema.GroupVersionResource) netpath.Set {
-		src, ok := r.sources[gvr]
-		if !ok || ctx.Err() != nil {
-			return netpath.Set{}
-		}
-		out, coverage, loading := src.read(ctx)
-		view.loading = view.loading || loading
-		if coverage.State == data.CoverageListOnly {
-			listOnly = append(listOnly, gvr.Resource)
-		}
-		return out
-	}
-	t := r.target
-	target := netpath.Target{Kind: t.kind, Namespace: t.namespace, Name: t.name, UID: t.uid}
-	g := netpath.Graph{Services: set(serviceGVR), Slices: set(endpointSliceGVR), Ingresses: set(ingressGVR), Classes: set(ingressClassGVR), Policies: set(netPolicyGVR), Pods: set(podGVR), Nodes: set(nodeGVR)}
-	var own netpath.Set
-	switch t.kind {
-	case netpath.TargetWorkload:
-		own = set(t.gvr)
-	case netpath.TargetService:
-		own = g.Services
-	case netpath.TargetIngress:
-		own = g.Ingresses
-	default:
-		own = g.Pods
-	}
-	replaced := false
-	if err := ctx.Err(); err != nil {
-		return accessView{}, err
-	}
-	for _, row := range own.Rows {
-		if row.Ref.Namespace != t.namespace || row.Ref.Name != t.name {
-			continue
-		}
-		if t.uid == "" || row.Ref.UID == t.uid {
-			view.row = &row
-		} else {
-			replaced = true
-		}
-	}
-	view.gone = view.row == nil && (replaced || own.State == netpath.SetKnown)
-	if t.kind == netpath.TargetWorkload && view.row != nil && view.row.Network != nil && view.row.Network.Template != nil && !view.row.Network.Truncated {
-		target.Labels, target.LabelsKnown = view.row.Network.Template.Labels, true
-	}
-	if view.gone {
-		return view, nil
-	}
-	report, err := netpath.AccessContext(ctx, g, target)
-	if err != nil {
-		return accessView{}, err
-	}
-	view.report = report
-	for _, name := range listOnly {
-		view.report.Notes = append(view.report.Notes, name+": leitura pontual, sem acompanhamento; r recarrega")
-	}
-	return view, nil
 }
 
 func (m Model) accessView() *ui.AccessView {
