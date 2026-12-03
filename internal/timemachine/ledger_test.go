@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -15,6 +16,33 @@ func testLedger(t *testing.T, limit int64) *Ledger {
 		t.Fatal(err)
 	}
 	return l
+}
+
+func settles(t *testing.T, what string, got func() int64, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for got() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s: %d, want %d", what, got(), want)
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func historyHeld(a *Account) func() int64 {
+	return func() int64 {
+		used, _, _ := a.snapshot()
+		var n int64
+		for _, k := range historyClasses {
+			n += used[k]
+		}
+		return n
+	}
+}
+
+func ledgerUsed(l *Ledger) func() int64 {
+	return func() int64 { return l.Usage().Used }
 }
 
 func ledgerIntact(t *testing.T, l *Ledger, a *Account, want int64) {
@@ -284,14 +312,14 @@ func TestCloseWaitsForTheCollectorOnlyWithinItsLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Commit()
-	if !a.waitCollected(0) {
+	if !a.waitCollected(0, ClassIdentity) {
 		t.Fatal("nothing awaited is already settled")
 	}
 	if err := a.await(Cost{ClassIdentity: 4096}); err != nil {
 		t.Fatal(err)
 	}
 	began := time.Now()
-	if a.waitCollected(30 * time.Millisecond) {
+	if a.waitCollected(30*time.Millisecond, ClassIdentity) {
 		t.Fatal("bytes nobody collects are never settled")
 	}
 	if took := time.Since(began); took > time.Second {
@@ -301,7 +329,7 @@ func TestCloseWaitsForTheCollectorOnlyWithinItsLimit(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 		a.collected(Cost{ClassIdentity: 4096})
 	}()
-	if !a.waitCollected(5 * time.Second) {
+	if !a.waitCollected(5*time.Second, ClassIdentity) {
 		t.Fatal("collected bytes settle the wait")
 	}
 }

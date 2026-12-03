@@ -200,7 +200,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 			s.point(ledger)
 			if history {
 				for i, l := range leases {
-					_ = l.Read(context.Background(), ReadRequest{A: Page{Limit: MaxPage}, B: Page{Before: cursor, Limit: MaxPage}}, func(v *View) error {
+					_ = l.Read(context.Background(), ReadRequest{A: Page{Limit: MaxPage}, B: Page{Before: cursor, Limit: MaxPage}}, func(v View) error {
 						s.sample()
 						if r, ok := v.Row(SideA, 0); ok {
 							cursor = r.Seq / 2

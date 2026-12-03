@@ -7,6 +7,7 @@ import (
 	"errors"
 	"math"
 	"math/bits"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -28,6 +29,7 @@ const (
 	maxUID        = 128
 	maxName       = 63 + 1 + 253
 	MaxPage       = 64
+	closureCost   = 64
 	maxFields     = 16
 	macCost       = 1 << 10
 	objectPad     = 36
@@ -179,7 +181,7 @@ type Journal struct {
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
 	objectChunkCost = int64(unsafe.Sizeof([chunkObjects]object{}))
-	workCost        = allocCost(int64(unsafe.Sizeof(Journal{}))) + macCost
+	workCost        = allocCost(int64(unsafe.Sizeof(Journal{}))) + macCost + allocCost(int64(unsafe.Sizeof(Account{}))) + closureCost
 	lossCost        = recordChunkCost
 )
 
@@ -203,7 +205,6 @@ func openCost(limit int64) Cost {
 		ClassRecords: allocCost(int64(records) * pointerCost),
 		ClassObjects: allocCost(int64(objects) * pointerCost),
 		ClassRead:    readSlots * slotCost,
-		ClassWork:    workCost,
 		ClassLoss:    lossCost,
 	}
 }
@@ -217,7 +218,7 @@ func MinBudget() int64 {
 	limit := MeasureAllowance + firstUseCost()
 	for range 4 {
 		open, _ := openCost(limit).sum()
-		limit = MeasureAllowance + firstUseCost() + open
+		limit = MeasureAllowance + firstUseCost() + open + workCost
 	}
 	return limit
 }
@@ -237,7 +238,13 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 	if ledger.limit < MinBudget() {
 		return nil, ErrBudgetSmall
 	}
-	j := &Journal{clock: clock, synthetic: opts.Synthetic, ledger: ledger, account: ledger.open()}
+	account := ledger.open()
+	work, err := account.Reserve(Cost{ClassWork: workCost})
+	if err != nil {
+		return nil, err
+	}
+	defer work.Rollback()
+	j := &Journal{clock: clock, synthetic: opts.Synthetic, ledger: ledger, account: account}
 	if _, err := rand.Read(j.proj.key[:]); err != nil {
 		return nil, err
 	}
@@ -252,7 +259,14 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 	}
 	j.session = binary.LittleEndian.Uint64(session[:]) | 1
 	j.ids = idTable{hash: func(s string) uint64 { return siphash(key, s) }, match: j.matches}
-	r, err := j.account.Reserve(openCost(ledger.limit))
+	j.proj.ready()
+	work.Commit()
+	if err := hold(account, j, Cost{ClassWork: workCost}); err != nil {
+		return nil, err
+	}
+	runtime.AddCleanup(j, closeAbandoned, account)
+	open := openCost(ledger.limit)
+	r, err := account.Reserve(open)
 	if err != nil {
 		j.paused, j.pausedAt, j.reason = true, clock.Now(), PauseWaiting
 		return j, nil
@@ -264,9 +278,29 @@ func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
 	for i := range j.slots {
 		j.slots[i] = &slot{busy: make(chan struct{}, 1)}
 	}
-	j.proj.ready()
 	r.Commit()
+	held := []error{
+		hold(account, unsafe.SliceData(j.chunks), Cost{ClassRecords: open[ClassRecords]}),
+		hold(account, unsafe.SliceData(j.objects), Cost{ClassObjects: open[ClassObjects]}),
+	}
+	for _, s := range j.slots {
+		held = append(held, hold(account, s, Cost{ClassRead: slotCost}))
+	}
+	if err := errors.Join(held...); err != nil {
+		return nil, err
+	}
 	return j, nil
+}
+
+func closeAbandoned(a *Account) {
+	a.close()
+}
+
+func (j *Journal) keep(chunk *[chunkRecords]Record, class Class) error {
+	j.chunks = append(j.chunks, chunk)
+	var c Cost
+	c[class] = recordChunkCost
+	return hold(j.account, chunk, c)
 }
 
 func (j *Journal) matches(ref int32, uid string) bool {
@@ -397,7 +431,12 @@ func (j *Journal) observe(op Op, p projection) error {
 			return j.pause(PauseBudget, p.kind)
 		}
 		if cost[ClassObjects] > 0 {
-			j.objects = append(j.objects, new([chunkObjects]object))
+			chunk := new([chunkObjects]object)
+			j.objects = append(j.objects, chunk)
+			r.Commit()
+			if err := hold(j.account, chunk, Cost{ClassObjects: objectChunkCost}); err != nil {
+				return j.pause(PauseBudget, p.kind)
+			}
 		}
 		j.aliases[p.kind]++
 		o := j.object(ref)
@@ -407,10 +446,12 @@ func (j *Journal) observe(op Op, p projection) error {
 	}
 	o := j.object(ref)
 	o.rename(p)
-	if cost[ClassRecords] > 0 {
-		j.chunks = append(j.chunks, new([chunkRecords]Record))
-	}
 	r.Commit()
+	if cost[ClassRecords] > 0 {
+		if err := j.keep(new([chunkRecords]Record), ClassRecords); err != nil {
+			return j.pause(PauseBudget, p.kind)
+		}
+	}
 	j.seq++
 	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now().UnixNano(), Object: o.id, Kind: p.kind, Op: op, Facts: p.facts, Omitted: p.omitted, ref: ref, prev: o.last}
 	o.last = int32(j.count)
@@ -433,10 +474,12 @@ func (j *Journal) gap() error {
 	if err != nil {
 		return j.pause(PauseBudget, KindUnknown)
 	}
-	if cost[ClassRecords] > 0 {
-		j.chunks = append(j.chunks, new([chunkRecords]Record))
-	}
 	r.Commit()
+	if cost[ClassRecords] > 0 {
+		if err := j.keep(new([chunkRecords]Record), ClassRecords); err != nil {
+			return j.pause(PauseBudget, KindUnknown)
+		}
+	}
 	j.seq++
 	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now().UnixNano(), Op: OpGap, ref: -1, prev: -1}
 	j.count++
@@ -450,7 +493,9 @@ func (j *Journal) pause(reason PauseReason, kind Kind) error {
 		if len(j.chunks) == cap(j.chunks) {
 			return ErrPaused
 		}
-		j.chunks = append(j.chunks, new([chunkRecords]Record))
+		if err := j.keep(new([chunkRecords]Record), ClassLoss); err != nil {
+			return ErrPaused
+		}
 	}
 	j.seq++
 	*j.slot(j.count) = Record{Seq: j.seq, At: j.pausedAt.UnixNano(), Op: OpPause, ref: -1, prev: -1}
@@ -513,11 +558,11 @@ func (j *Journal) Close(ctx context.Context) error {
 			c.drop()
 		}
 	}
-	j.settleClose()
+	j.settleClose(true)
 	return retention
 }
 
-func (j *Journal) settleClose() {
+func (j *Journal) settleClose(wait bool) {
 	j.mu.Lock()
 	j.retained--
 	last := j.retained == 0
@@ -528,20 +573,22 @@ func (j *Journal) settleClose() {
 	if !last {
 		return
 	}
-	j.account.waitCollected(collectWait)
+	if wait {
+		j.account.waitCollected(collectWait, historyClasses...)
+	}
 	j.account.close()
 	j.ledger.endClose()
 }
 
-func (j *Journal) returnSlot(l *ReadLease) {
+func (j *Journal) returnSlot(l *ReadLease, s *slot) {
 	j.mu.Lock()
 	closing := j.closed
-	if l.s.owner == l {
-		l.s.owner = nil
+	if s.owner == l {
+		s.owner = nil
 	}
 	j.mu.Unlock()
 	if closing {
-		j.settleClose()
+		j.settleClose(false)
 	}
 }
 

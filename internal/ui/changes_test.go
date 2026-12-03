@@ -27,7 +27,7 @@ func demoChanges(t *testing.T) ChangesView {
 		t.Fatal(err)
 	}
 	var rows []timemachine.Row
-	err = lease.Read(context.Background(), timemachine.ReadRequest{A: timemachine.Page{Limit: 40}}, func(v *timemachine.View) error {
+	err = lease.Read(context.Background(), timemachine.ReadRequest{A: timemachine.Page{Limit: 40}}, func(v timemachine.View) error {
 		for i := range v.Len(timemachine.SideA) {
 			r, _ := v.Row(timemachine.SideA, i)
 			rows = append(rows, r)

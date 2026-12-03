@@ -47,7 +47,7 @@ func readRows(j *Journal, req ReadRequest) ([2][]Row, error) {
 	if err != nil {
 		return out, err
 	}
-	err = l.Read(context.Background(), req, func(v *View) error {
+	err = l.Read(context.Background(), req, func(v View) error {
 		for side := range out {
 			for i := range v.Len(Side(side)) {
 				r, _ := v.Row(Side(side), i)

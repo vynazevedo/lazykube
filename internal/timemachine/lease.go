@@ -62,43 +62,68 @@ type slot struct {
 	rows  [sidesPerSlot][MaxPage]Row
 }
 
-var slotCost = allocCost(int64(unsafe.Sizeof(slot{}))) + allocCost(int64(unsafe.Sizeof(ReadLease{}))) + allocCost(int64(unsafe.Sizeof(View{}))) + chanCost
+var (
+	slotCost   = allocCost(int64(unsafe.Sizeof(slot{}))) + chanCost
+	leaseCost  = allocCost(int64(unsafe.Sizeof(ReadLease{})))
+	handleCost = allocCost(int64(unsafe.Sizeof(Consumer{}))) + allocCost(readSlots*pointerCost)
+)
+
+const minBuffer = 16
 
 type View struct {
-	s       *slot
+	l       *ReadLease
 	gen     uint64
 	session uint64
 }
 
-func (v *View) Valid() bool {
-	v.s.mu.RLock()
-	defer v.s.mu.RUnlock()
-	return v.s.gen.Load() == v.gen
+func (v View) slot() *slot {
+	if v.l == nil {
+		return nil
+	}
+	return v.l.s.Load()
 }
 
-func (v *View) Session() uint64 {
+func (v View) Valid() bool {
+	s := v.slot()
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen.Load() == v.gen
+}
+
+func (v View) Session() uint64 {
 	if !v.Valid() {
 		return 0
 	}
 	return v.session
 }
 
-func (v *View) Len(side Side) int {
-	v.s.mu.RLock()
-	defer v.s.mu.RUnlock()
-	if v.s.gen.Load() != v.gen || side >= sidesPerSlot {
+func (v View) Len(side Side) int {
+	s := v.slot()
+	if s == nil {
 		return 0
 	}
-	return v.s.n[side]
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.gen.Load() != v.gen || side >= sidesPerSlot {
+		return 0
+	}
+	return s.n[side]
 }
 
-func (v *View) Row(side Side, i int) (Row, bool) {
-	v.s.mu.RLock()
-	defer v.s.mu.RUnlock()
-	if v.s.gen.Load() != v.gen || side >= sidesPerSlot || i < 0 || i >= v.s.n[side] {
+func (v View) Row(side Side, i int) (Row, bool) {
+	s := v.slot()
+	if s == nil {
 		return Row{}, false
 	}
-	return v.s.rows[side][i], true
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.gen.Load() != v.gen || side >= sidesPerSlot || i < 0 || i >= s.n[side] {
+		return Row{}, false
+	}
+	return s.rows[side][i], true
 }
 
 type Message struct {
@@ -119,14 +144,17 @@ func (s ConsumerSpec) cost() (int64, bool) {
 	return int64(s.Lines)*int64(s.Width)*renderUTF8*renderEscape + int64(s.Serialize), true
 }
 
-func (s ConsumerSpec) charge() int64 {
+func (s ConsumerSpec) bufferCost() int64 {
 	n, _ := s.cost()
-	return allocCost(n) + allocCost(int64(unsafe.Sizeof(Consumer{}))) + allocCost(readSlots*pointerCost)
+	return allocCost(max(n, minBuffer))
+}
+
+func (s ConsumerSpec) charge() int64 {
+	return s.bufferCost() + handleCost
 }
 
 type Consumer struct {
 	j       *Journal
-	cost    int64
 	buf     []byte
 	mu      sync.Mutex
 	closed  bool
@@ -149,14 +177,19 @@ func (j *Journal) Register(spec ConsumerSpec) (*Consumer, error) {
 	if free < 0 {
 		return nil, ErrConsumers
 	}
-	charge := spec.charge()
-	r, err := j.account.Reserve(Cost{ClassConsumers: charge})
+	r, err := j.account.Reserve(Cost{ClassConsumers: spec.charge()})
 	if err != nil {
 		return nil, err
 	}
 	defer r.Rollback()
-	c := &Consumer{j: j, cost: charge, buf: make([]byte, cost), leases: make([]*ReadLease, 0, readSlots)}
+	c := &Consumer{j: j, buf: make([]byte, cost, max(cost, minBuffer)), leases: make([]*ReadLease, 0, readSlots)}
 	r.Commit()
+	if err := hold(j.account, c, Cost{ClassConsumers: handleCost}); err != nil {
+		return nil, err
+	}
+	if err := hold(j.account, unsafe.SliceData(c.buf), Cost{ClassConsumers: spec.bufferCost()}); err != nil {
+		return nil, err
+	}
 	j.consumers[free] = c
 	return c, nil
 }
@@ -200,7 +233,17 @@ func (c *Consumer) Open() (*ReadLease, error) {
 	}
 	for _, s := range j.slots {
 		if s != nil && s.owner == nil {
-			l := &ReadLease{j: j, c: c, s: s}
+			r, err := j.account.Reserve(Cost{ClassConsumers: leaseCost})
+			if err != nil {
+				return nil, err
+			}
+			defer r.Rollback()
+			l := &ReadLease{j: j, c: c}
+			l.s.Store(s)
+			r.Commit()
+			if err := hold(j.account, l, Cost{ClassConsumers: leaseCost}); err != nil {
+				return nil, err
+			}
 			s.owner = l
 			c.leases = append(c.forget(nil), l)
 			return l, nil
@@ -242,9 +285,6 @@ func (c *Consumer) Close(ctx context.Context) error {
 	if i := slices.Index(c.j.consumers[:], c); i >= 0 {
 		c.j.consumers[i] = nil
 	}
-	if !c.j.closed {
-		err = errors.Join(err, c.j.account.Release(Cost{ClassConsumers: c.cost}))
-	}
 	return err
 }
 
@@ -258,42 +298,43 @@ func (c *Consumer) drop() {
 type ReadLease struct {
 	j        *Journal
 	c        *Consumer
-	s        *slot
+	s        atomic.Pointer[slot]
 	closed   atomic.Bool
 	done     atomic.Bool
 	released bool
 }
 
-func (l *ReadLease) Read(ctx context.Context, req ReadRequest, fn func(*View) error) error {
-	if l.closed.Load() {
+func (l *ReadLease) Read(ctx context.Context, req ReadRequest, fn func(View) error) error {
+	s := l.s.Load()
+	if l.closed.Load() || s == nil {
 		return ErrLeaseClosed
 	}
 	select {
-	case l.s.busy <- struct{}{}:
+	case s.busy <- struct{}{}:
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	defer l.leave()
+	defer l.leave(s)
 	if l.closed.Load() || l.released {
 		return ErrLeaseClosed
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	l.s.mu.Lock()
-	gen := l.s.gen.Load()
-	session := l.j.fill(l.s, req)
-	l.s.mu.Unlock()
-	defer l.expire()
-	return fn(&View{s: l.s, gen: gen, session: session})
+	s.mu.Lock()
+	gen := s.gen.Load()
+	session := l.j.fill(s, req)
+	s.mu.Unlock()
+	defer expire(s)
+	return fn(View{l: l, gen: gen, session: session})
 }
 
-func (l *ReadLease) expire() {
-	l.s.mu.Lock()
-	defer l.s.mu.Unlock()
-	l.s.gen.Add(1)
+func expire(s *slot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gen.Add(1)
 	if poisonViews {
-		poison(l.s)
+		poison(s)
 	}
 }
 
@@ -308,40 +349,42 @@ func poison(s *slot) {
 	}
 }
 
-func (l *ReadLease) leave() {
+func (l *ReadLease) leave(s *slot) {
 	if l.closed.Load() && !l.released {
-		l.release()
+		l.release(s)
 	}
-	<-l.s.busy
+	<-s.busy
 }
 
-func (l *ReadLease) release() {
+func (l *ReadLease) release(s *slot) {
 	l.released = true
-	l.s.mu.Lock()
-	l.s.gen.Add(1)
-	l.s.n = [sidesPerSlot]int{}
-	clear(l.s.rows[SideA][:])
-	clear(l.s.rows[SideB][:])
-	l.s.mu.Unlock()
+	s.mu.Lock()
+	s.gen.Add(1)
+	s.n = [sidesPerSlot]int{}
+	clear(s.rows[SideA][:])
+	clear(s.rows[SideB][:])
+	s.mu.Unlock()
+	l.s.Store(nil)
 	l.done.Store(true)
-	l.j.returnSlot(l)
+	l.j.returnSlot(l, s)
 }
 
 func (l *ReadLease) Close(ctx context.Context) error {
 	l.closed.Store(true)
-	if l.done.Load() {
+	s := l.s.Load()
+	if l.done.Load() || s == nil {
 		return nil
 	}
 	wait, cancel := context.WithTimeout(ctx, leaseWait)
 	defer cancel()
 	select {
-	case l.s.busy <- struct{}{}:
+	case s.busy <- struct{}{}:
 	case <-wait.Done():
 		return ErrRetention
 	}
 	if !l.released {
-		l.release()
+		l.release(s)
 	}
-	<-l.s.busy
+	<-s.busy
 	return nil
 }

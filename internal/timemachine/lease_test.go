@@ -41,6 +41,7 @@ func TestTwoSlotsAndNoThird(t *testing.T) {
 	j := filled(t, 3)
 	a, b := consumer(t, j), consumer(t, j)
 	la, lb := lease(t, a), lease(t, b)
+	slotA, slotB := la.s.Load(), lb.s.Load()
 	before := j.Usage()
 	if _, err := a.Open(); !errors.Is(err, ErrReaders) {
 		t.Fatal(err)
@@ -57,20 +58,21 @@ func TestTwoSlotsAndNoThird(t *testing.T) {
 	if err := la.Close(context.Background()); err != nil {
 		t.Fatal("close is idempotent", err)
 	}
-	if err := la.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(*View) error { return nil }); !errors.Is(err, ErrLeaseClosed) {
+	if err := la.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(View) error { return nil }); !errors.Is(err, ErrLeaseClosed) {
 		t.Fatal(err)
 	}
 	lc := lease(t, b)
-	if lc.s != la.s || lb.s == la.s {
-		t.Fatal("the freed slot is reused")
+	if lc.s.Load() != slotA || slotB == slotA || la.s.Load() != nil {
+		t.Fatal("the freed slot is reused and the closed lease no longer reaches it")
 	}
 }
 
 func TestRetainedViewExpires(t *testing.T) {
 	j := filled(t, 5)
 	l := lease(t, consumer(t, j))
-	var kept *View
-	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 3}, B: Page{Limit: 2, Before: 3}}, func(v *View) error {
+	s := l.s.Load()
+	var kept View
+	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 3}, B: Page{Limit: 2, Before: 3}}, func(v View) error {
 		kept = v
 		if !v.Valid() || v.Session() != j.session || v.Len(SideA) != 3 || v.Len(SideB) != 2 || v.Len(Side(9)) != 0 {
 			t.Fatal(v.Len(SideA), v.Len(SideB))
@@ -94,7 +96,7 @@ func TestRetainedViewExpires(t *testing.T) {
 	if _, ok := kept.Row(SideA, 0); ok {
 		t.Fatal("expired row")
 	}
-	if l.s.rows[SideA][0].Seq != poisonSeq || l.s.rows[SideB][1].Label() != poisonLabelText {
+	if s.rows[SideA][0].Seq != poisonSeq || s.rows[SideB][1].Label() != poisonLabelText {
 		t.Fatal("test builds poison the slot after each lease")
 	}
 }
@@ -102,7 +104,7 @@ func TestRetainedViewExpires(t *testing.T) {
 func TestRowsAreCopiesNotReferences(t *testing.T) {
 	j := filled(t, 1)
 	l := lease(t, consumer(t, j))
-	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(v *View) error {
+	err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(v View) error {
 		before, _ := v.Row(SideA, 0)
 		mustUpsert(t, j, testPod("renamed", "uid-0", 0))
 		after, _ := v.Row(SideA, 0)
@@ -140,17 +142,17 @@ func TestReadErrorsAndCancel(t *testing.T) {
 	j := filled(t, 1)
 	l := lease(t, consumer(t, j))
 	boom := errors.New("render failed")
-	if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(*View) error { return boom }); !errors.Is(err, boom) {
+	if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(View) error { return boom }); !errors.Is(err, boom) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := l.Read(ctx, ReadRequest{}, func(*View) error { t.Fatal("no read after cancel"); return nil }); !errors.Is(err, context.Canceled) {
+	if err := l.Read(ctx, ReadRequest{}, func(View) error { t.Fatal("no read after cancel"); return nil }); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	go func() {
-		_ = l.Read(context.Background(), ReadRequest{}, func(*View) error {
+		_ = l.Read(context.Background(), ReadRequest{}, func(View) error {
 			close(entered)
 			<-release
 			return nil
@@ -159,7 +161,7 @@ func TestReadErrorsAndCancel(t *testing.T) {
 	<-entered
 	short, stop := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer stop()
-	if err := l.Read(short, ReadRequest{}, func(*View) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+	if err := l.Read(short, ReadRequest{}, func(View) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("one lease reads one page at a time", err)
 	}
 	close(release)
@@ -169,10 +171,11 @@ func TestCloseDuringReadWaitsThenFrees(t *testing.T) {
 	j := filled(t, 2)
 	c := consumer(t, j)
 	l := lease(t, c)
+	s := l.s.Load()
 	entered, release := make(chan struct{}), make(chan struct{})
 	readDone := make(chan error, 1)
 	go func() {
-		readDone <- l.Read(context.Background(), ReadRequest{A: Page{Limit: 2}}, func(v *View) error {
+		readDone <- l.Read(context.Background(), ReadRequest{A: Page{Limit: 2}}, func(v View) error {
 			close(entered)
 			<-release
 			if v.Len(SideA) != 2 {
@@ -196,7 +199,7 @@ func TestCloseDuringReadWaitsThenFrees(t *testing.T) {
 	if err := <-closed; err != nil {
 		t.Fatal(err)
 	}
-	if l.s.owner != nil || l.s.n != [sidesPerSlot]int{} || l.s.rows[SideA][0].Seq != 0 {
+	if s.owner != nil || s.n != [sidesPerSlot]int{} || s.rows[SideA][0].Seq != 0 || l.s.Load() != nil {
 		t.Fatal("the slot is cleared before it is given back")
 	}
 	if _, err := c.Open(); err != nil {
@@ -222,7 +225,7 @@ func TestStuckReaderIsRetainedAndChargedUntilItEnds(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	readDone := make(chan error, 1)
 	go func() {
-		readDone <- ls.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(*View) error {
+		readDone <- ls.Read(context.Background(), ReadRequest{A: Page{Limit: 1}}, func(View) error {
 			close(entered)
 			<-release
 			return nil
@@ -250,9 +253,10 @@ func TestStuckReaderIsRetainedAndChargedUntilItEnds(t *testing.T) {
 	if err := <-readDone; err != nil {
 		t.Fatal(err)
 	}
-	if u, lu := j.Usage(), l.Usage(); u.Retaining || u.Used != 0 || lu.Closing || lu.Used != MeasureAllowance {
-		t.Fatalf("the late reader gives everything back: %+v %+v", u, lu)
+	if u, lu := j.Usage(), l.Usage(); u.Retaining || lu.Closing {
+		t.Fatalf("the late reader ends the close: %+v %+v", u, lu)
 	}
+	settles(t, "the late reader gives the history back once the collector frees it", historyHeld(j.account), 0)
 	if err := j.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -270,8 +274,8 @@ func TestStuckReaderIsRetainedAndChargedUntilItEnds(t *testing.T) {
 func TestRetainedViewReadFromAnotherGoroutine(t *testing.T) {
 	j := filled(t, 4)
 	l := lease(t, consumer(t, j))
-	var kept *View
-	if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 4}}, func(v *View) error { kept = v; return nil }); err != nil {
+	var kept View
+	if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 4}}, func(v View) error { kept = v; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	stop := make(chan struct{})
@@ -295,7 +299,7 @@ func TestRetainedViewReadFromAnotherGoroutine(t *testing.T) {
 	})
 	for i := range 200 {
 		mustUpsert(t, j, testPod("p", "uid-0", int32(i+1)))
-		if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 4}, B: Page{Limit: 4}}, func(v *View) error {
+		if err := l.Read(context.Background(), ReadRequest{A: Page{Limit: 4}, B: Page{Limit: 4}}, func(v View) error {
 			if v.Len(SideA) != 4 {
 				t.Error(v.Len(SideA))
 			}
@@ -319,7 +323,7 @@ func TestSessionsNeverShareSlots(t *testing.T) {
 		l *ReadLease
 		n int
 	}{{a, la, 1}, {b, lb, 2}} {
-		if err := tc.l.Read(context.Background(), ReadRequest{A: Page{Limit: 5}}, func(v *View) error {
+		if err := tc.l.Read(context.Background(), ReadRequest{A: Page{Limit: 5}}, func(v View) error {
 			if v.Session() != tc.j.session || v.Len(SideA) != tc.n {
 				t.Fatal(v.Session(), v.Len(SideA))
 			}
@@ -375,7 +379,12 @@ func TestConsumerIsRegisteredAndCharged(t *testing.T) {
 	if _, ok := c.Take(); ok {
 		t.Fatal("a closed consumer takes no message")
 	}
-	if u := j.Usage(); u.Used != before.Used || u.Classes[ClassConsumers] != 0 {
+	if u := j.Usage(); u.Classes[ClassConsumers] != want+2*leaseCost {
+		t.Fatal("a closed consumer and its leases stay charged while they are reachable", u.Classes)
+	}
+	c, l1, l2 = nil, nil, nil
+	settles(t, "a dropped consumer is given back", func() int64 { return j.Usage().Classes[ClassConsumers] }, 0)
+	if u := j.Usage(); u.Used != before.Used {
 		t.Fatal(u)
 	}
 	other := consumer(t, j)
@@ -392,6 +401,12 @@ func TestWaitingSessionHasNoReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Commit()
+	if _, err := openJournal(fixedClock(), Options{}, l); !errors.Is(err, ErrLedgerFull) {
+		t.Fatal("without room for its own handle a session does not exist", err)
+	}
+	if err := full.Release(Cost{ClassRecords: workCost}); err != nil {
+		t.Fatal(err)
+	}
 	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
@@ -449,7 +464,9 @@ func TestConsumersAreBoundedAndDroppedByClose(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if got := j.ledger.Usage().Used; got != MeasureAllowance {
-		t.Fatalf("every consumer is given back by the journal close: %d", got)
+	l := j.ledger
+	if got := l.Usage().Used; got <= MeasureAllowance {
+		t.Fatalf("reachable consumers stay charged after the journal close: %d", got)
 	}
+	settles(t, "every consumer is given back once the collector frees it", ledgerUsed(l), MeasureAllowance)
 }

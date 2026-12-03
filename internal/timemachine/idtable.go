@@ -3,7 +3,6 @@ package timemachine
 import (
 	"errors"
 	"math"
-	"runtime"
 	"unsafe"
 )
 
@@ -157,32 +156,14 @@ func (t *idTable) grow(a *Account, probed bool) error {
 	if !ok {
 		return errTableFull
 	}
-	held, _ := stepCost(t.capacity())
 	r, err := a.Reserve(Cost{ClassIdentity: cost})
 	if err != nil {
 		return err
 	}
 	defer r.Rollback()
-	old := t.entries
 	t.rehash(capacity)
 	r.Commit()
-	if held == 0 {
-		return nil
-	}
-	if err := a.await(Cost{ClassIdentity: held}); err != nil {
-		return err
-	}
-	runtime.AddCleanup(&old[0], releaseStep, stepRelease{a, held})
-	return nil
-}
-
-type stepRelease struct {
-	account *Account
-	cost    int64
-}
-
-func releaseStep(s stepRelease) {
-	s.account.collected(Cost{ClassIdentity: s.cost})
+	return hold(a, &t.entries[0], Cost{ClassIdentity: cost})
 }
 
 func (t *idTable) admit(a *Account, uid string, ref int32) error {

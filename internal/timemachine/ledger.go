@@ -196,11 +196,30 @@ func (a *Account) Release(c Cost) error {
 	a.ledger.mu.Lock()
 	defer a.ledger.mu.Unlock()
 	for k, v := range c {
-		if v > a.used[k] {
+		if v > a.used[k]-a.awaiting[k] {
 			return ErrCost
 		}
 	}
 	a.give(c)
+	return nil
+}
+
+var historyClasses = []Class{ClassRecords, ClassObjects, ClassIdentity, ClassRead, ClassLoss}
+
+type held struct {
+	account *Account
+	cost    Cost
+}
+
+func releaseHeld(h held) {
+	h.account.collected(h.cost)
+}
+
+func hold[T any](a *Account, p *T, c Cost) error {
+	if err := a.await(c); err != nil {
+		return err
+	}
+	runtime.AddCleanup(p, releaseHeld, held{a, c})
 	return nil
 }
 
@@ -246,15 +265,20 @@ func (a *Account) collected(c Cost) {
 	a.give(c)
 }
 
-func (a *Account) settled() bool {
+func (a *Account) settled(classes ...Class) bool {
 	a.ledger.mu.Lock()
 	defer a.ledger.mu.Unlock()
-	return a.awaiting == (Cost{})
+	for _, k := range classes {
+		if a.awaiting[k] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
-func (a *Account) waitCollected(limit time.Duration) bool {
+func (a *Account) waitCollected(limit time.Duration, classes ...Class) bool {
 	deadline := time.Now().Add(limit)
-	for !a.settled() {
+	for !a.settled(classes...) {
 		if time.Now().After(deadline) {
 			return false
 		}

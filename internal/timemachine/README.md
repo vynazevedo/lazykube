@@ -93,14 +93,23 @@ O que entra:
 | registros | blocos de 256 `Record` e o indice de blocos | bloco inteiro antes de alocar; indice na abertura |
 | objetos | blocos de 64 objetos de tamanho fixo (UID e nome em arrays, sem string) e o indice | bloco inteiro antes de alocar |
 | identidade | degrau da tabela, os dois durante o rehash | antes de crescer |
-| leitura | os 2 slots de leitura com as visoes A e B | na abertura |
-| consumidores | buffer de render e de serializacao de cada consumidor | no registro |
-| trabalho | o escritor unico: estado do journal, rascunho da projecao e HMAC reutilizado | na abertura |
+| leitura | os 2 slots de leitura com as paginas A e B | na abertura |
+| consumidores | cada consumidor, seu buffer de render e de serializacao e cada emprestimo aberto | no registro e a cada `Open` |
+| trabalho | o escritor unico: estado do journal, conta da sessao, closures da tabela, rascunho da projecao e HMAC reutilizado | antes de criar a sessao |
 | perda | bloco reservado para o registro de pausa | na abertura |
 
 O custo cobrado e o que o alocador entrega: os blocos tem tamanho exato de uma classe do
 alocador (registro de 128 bytes, objeto de 512) e o resto e arredondado para a classe ou a
-pagina. Um teste compara o cobrado com o alocado de fato. A projecao no escritor nao aloca
+pagina. Um teste compara o cobrado com o alocado de fato.
+
+Nada volta ao livro antes de o coletor liberar a memoria. Cada alocacao que pode sobreviver a
+uma chamada (blocos de registros e de objetos, indices, degraus da tabela, slots, o journal,
+cada consumidor, seu buffer e cada emprestimo) fica presa a um `runtime.AddCleanup` desde que
+e criada e so e descontada quando o coletor a libera, mesmo depois do `Close` da sessao ou do
+consumidor. Quem guarda um buffer, um consumidor ou um emprestimo mantem a cobranca e, se
+insistir, esgota o livro; um journal abandonado sem `Close` devolve tudo quando e coletado. O
+buffer tem no minimo 16 bytes para nao cair no alocador de objetos minusculos, onde o cleanup
+nao tem prazo. A projecao no escritor nao aloca
 (teste com `AllocsPerRun`), so le a origem e nunca guarda referencia a ela.
 
 No teto a observacao nao entra e nada e apagado ou compactado: a sessao pausa com horario e
@@ -111,12 +120,15 @@ retomada. `Usage` traz saldo por classe, pico, aviso a partir de 80 por cento e 
 encerramento.
 
 `Close` encerra a sessao: espera se outra sessao do mesmo livro ainda esta encerrando (uma por
-vez), para de gravar, fecha os emprestimos com prazo de 5 s, derruba os consumidores
-registrados, espera ate 1 s o coletor liberar degraus velhos da tabela e devolve tudo ao livro;
-um degrau que o coletor ainda nao liberou segue cobrado ate ser liberado. Um
-leitor preso alem do prazo faz `Close` responder `ErrRetention` e a memoria continua cobrada
-ate ele terminar; ai a devolucao acontece sozinha. Uma sessao nova sem espaco para as
-reservas fixas comeca pausada, aguardando.
+vez), para de gravar, solta blocos, indices, tabela e slots, fecha os emprestimos com prazo de
+5 s, derruba os consumidores registrados e espera ate 1 s o coletor liberar o historico; o que
+ainda nao foi liberado segue cobrado ate ser. O journal, os consumidores e os emprestimos que
+o chamador ainda guarda continuam cobrados como alcas, sem prender o historico: um emprestimo
+devolvido perde o ponteiro para o slot. Um leitor preso alem do prazo faz `Close` responder
+`ErrRetention` e a memoria continua cobrada ate ele terminar; ai o encerramento termina
+sozinho, sem esperar o coletor na pilha do leitor. Uma sessao nova sem espaco para as reservas
+fixas comeca pausada, aguardando; sem espaco nem para a propria alca, nao e criada
+(`ErrLedgerFull`).
 
 ## Leitura por emprestimo
 
@@ -125,7 +137,9 @@ registrado (`Journal.Register`, no maximo 4 por sessao, com linhas, largura e se
 maximas, cobradas no registro) abre um emprestimo (`Consumer.Open`) num dos 2 slots da sessao; sem slot livre,
 `ErrReaders`, sem alocar. `ReadLease.Read(ctx, req, fn)` preenche as paginas A e B do slot
 (no maximo 64 linhas cada, da mais nova para a mais antiga, antes do cursor) e chama `fn`
-com uma `View` valida so durante a funcao. Cada linha (`Row`) e um valor de tamanho fixo sem
+com uma `View` valida so durante a funcao. A `View` e um valor, nao uma alocacao: guardar
+milhares delas nao aloca nada no pacote, e ela alcanca o slot so pelo emprestimo, que o solta
+ao ser devolvido. `Read` nao aloca (teste com `AllocsPerRun`, com diff). Cada linha (`Row`) e um valor de tamanho fixo sem
 ponteiros: horario em nanossegundos, enums, valores tipados do diff e o rotulo copiado para
 um array. Copiar uma linha nao prende nada do journal, e um nome alterado depois nao a muda.
 A geracao do slot muda ao fim de cada emprestimo e quando o slot e devolvido, entao nenhuma

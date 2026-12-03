@@ -151,7 +151,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := other.account.Reserve(Cost{ClassRecords: l.Usage().Limit - l.Usage().Used})
+	r, err := other.account.Reserve(Cost{ClassRecords: l.Usage().Limit - l.Usage().Used - workCost})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u := waiting.Usage(); !u.Paused || u.Reason != PauseWaiting || u.Used != 0 {
+	if u := waiting.Usage(); !u.Paused || u.Reason != PauseWaiting || u.Used != workCost || u.Classes[ClassWork] != workCost {
 		t.Fatalf("a session without room for its fixed reservations starts paused: %+v", u)
 	}
 	if err := waiting.Upsert(testPod("p", "uid-w", 0)); !errors.Is(err, ErrPaused) {
@@ -174,7 +174,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := j.Usage()
-	if u.Used != 0 || u.Records != 0 || u.Objects != 0 || u.Reason != PauseClosed || l.Usage().Used >= held || l.Usage().Closing {
+	if u.Used != workCost || u.Records != 0 || u.Objects != 0 || u.Reason != PauseClosed || l.Usage().Used >= held || l.Usage().Closing {
 		t.Fatalf("%+v %+v", u, l.Usage())
 	}
 	if err := j.Upsert(testPod("p", "uid-0", 1)); !errors.Is(err, ErrClosed) {
@@ -189,9 +189,11 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 	if err := waiting.Close(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if l.Usage().Used != MeasureAllowance {
-		t.Fatal(l.Usage())
+	if rest := l.Usage().Used - MeasureAllowance; rest%workCost != 0 || rest > 3*workCost {
+		t.Fatal("closed sessions keep only their handles charged until collected", rest)
 	}
+	j, other, waiting = nil, nil, nil
+	settles(t, "dropped sessions are given back", ledgerUsed(l), MeasureAllowance)
 }
 
 func TestCloseWaitsForAnotherSessionClosing(t *testing.T) {

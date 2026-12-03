@@ -28,7 +28,7 @@ func fixedClock() Clock {
 
 func openUsed(j *Journal) int64 {
 	n, _ := openCost(j.ledger.limit).sum()
-	return n
+	return n + workCost
 }
 
 func newTestJournal(t *testing.T, budget int64) *Journal {
