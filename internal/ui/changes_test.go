@@ -79,10 +79,26 @@ func TestRecentChangesStates(t *testing.T) {
 	}
 	c := canvas(80, 12, func(r draw.Region) { RecentChanges(r, fixedCtx(), hostile) })
 	p := c.Plain()
-	if strings.ContainsAny(p, "\x1b\u202e") || !strings.Contains(p, "Pausa") || !strings.Contains(p, "gravacao pausada: mudancas seguintes") || !strings.Contains(p, "Gravacao pausada") || !strings.Contains(p, "7 descartados") || !strings.Contains(p, "1.0 MiB de 1.0 MiB") {
+	if strings.ContainsAny(p, "\x1b\u202e") || !strings.Contains(p, "Pausa") || !strings.Contains(p, "gravacao pausada: mudancas seguintes") || !strings.Contains(p, "Gravacao pausada") || !strings.Contains(p, "7 descartados") || strings.Contains(p, "MiB") {
 		t.Fatal(p)
 	}
 	for _, size := range []struct{ w, h int }{{1, 1}, {9, 3}, {12, 4}, {40, 6}} {
 		_ = canvas(size.w, size.h, func(r draw.Region) { RecentChanges(r, fixedCtx(), demoChanges(t)) })
+	}
+}
+
+func TestRecentChangesFooterShowsNoMemoryVolume(t *testing.T) {
+	v := demoChanges(t)
+	v.Usage.Used, v.Usage.Peak = 60<<20, 63<<20
+	for _, size := range []struct{ w, h int }{{80, 24}, {160, 48}} {
+		plain := canvas(size.w, size.h, func(r draw.Region) { RecentChanges(r, fixedCtx(), v) }).Plain()
+		for _, hidden := range []string{"Memoria", "MiB", "KiB"} {
+			if strings.Contains(plain, hidden) {
+				t.Fatalf("memory includes records past the horizon and stays off the footer until G2: %q", hidden)
+			}
+		}
+		if !strings.Contains(plain, "nas ultimas 24 h") {
+			t.Fatal("the counts say they cover only the horizon")
+		}
 	}
 }

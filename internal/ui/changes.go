@@ -101,7 +101,7 @@ func changeRow(r draw.Region, c *timemachine.Row) int {
 }
 
 func changesFooter(r draw.Region, u timemachine.Usage) {
-	line := fmt.Sprintf("%d registros, %d objetos. Memoria %s de %s.", u.Records, u.Objects, changesSize(u.Used), changesSize(u.Budget))
+	line := fmt.Sprintf("%d registros, %d objetos nas ultimas 24 h.", u.Records, u.Objects)
 	if u.Forbidden > 0 {
 		line += " Secret recusado: " + strconv.FormatUint(u.Forbidden, 10) + "."
 	}
@@ -113,14 +113,4 @@ func changesFooter(r draw.Region, u timemachine.Usage) {
 		warn := fmt.Sprintf("Gravacao pausada (orcamento de memoria) as %s; %d descartados.", u.PausedAt.Format("15:04:05"), u.Dropped)
 		r.Text(0, r.H-2, draw.Truncate(warn, r.W), draw.Fg(theme.Warn).WithBold())
 	}
-}
-
-func changesSize(b int64) string {
-	switch {
-	case b >= 1<<20:
-		return fmt.Sprintf("%.1f MiB", float64(b)/(1<<20))
-	case b >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(b)/(1<<10))
-	}
-	return strconv.FormatInt(b, 10) + " B"
 }

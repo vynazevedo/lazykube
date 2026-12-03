@@ -173,15 +173,24 @@ O horizonte esconde tambem os agregados. `Usage.Records` e `Usage.Objects` conta
 registros dentro das 24 h e os objetos com algum registro nelas, pela mesma regra da leitura;
 as recusas (`Forbidden`, `Unsupported`, `Invalid`) e as perdas (`Dropped`, `DroppedBy`) sao
 contadas por hora, em 25 caixas, e so entram as horas que comecaram dentro do horizonte, entao
-o rodape mostra eventos das ultimas 23 a 24 h e nunca alem; um evento sob relogio recuado cai
+esses totais cobrem as horas inteiras que comecaram nas ultimas 24 h (de 23 a 24 h de eventos, nao uma contagem exata das ultimas 24 h) e nunca vao alem; um evento sob relogio recuado cai
 na hora mais nova ja vista, nunca numa hora expirada. O numero de sequencia (`Row.Seq`, usado
 como cursor em `Page.Before`) e opaco: cada sessao sorteia uma origem entre 2^32 e 2^62, entao
 a sequencia mantem a ordem e a diferenca entre linhas visiveis, mas nao revela quantos registros
 vieram antes da primeira linha visivel. A contagem visivel e refeita, sob o lock do journal,
 so quando chega registro novo ou quando o registro mais antigo visivel expira; o custo e linear
-nos registros visiveis e nos objetos. Os numeros de memoria (`Used`, `Peak`, o rodape
-"Memoria X de Y") continuam incluindo registros alem do horizonte, porque o horizonte nao
-libera memoria nesta fase: mostram volume, nao contagem nem valores.
+nos registros visiveis e nos objetos. O que ainda sobrevive ao horizonte, e por que:
+
+- Volume de memoria: `Usage.Used`, `Usage.Peak`, `Usage.Classes` e `Usage.Warning` incluem
+  registros, objetos e identidades alem das 24 h, porque nesta fase o horizonte esconde mas nao
+  libera. Mostram volume aproximado da atividade anterior (nao valores nem contagens exatas). O
+  rodape da UI deixou de mostrar memoria ate a G2; a API do pacote ainda devolve esses numeros,
+  e quem os exibir revela esse volume.
+- Pausa: `Usage.Paused`, `Usage.Reason` e `Usage.PausedAt` sao o estado atual da gravacao. Uma
+  pausa dura ate o encerramento, entao `PausedAt` pode ser mais antigo que 24 h; o rodape mostra
+  so a hora do dia ("Gravacao pausada ... as HH:MM:SS"), sem data. O registro de pausa no
+  historico segue o horizonte como qualquer registro.
+- `Usage.Synthetic` e `Usage.Retaining` sao estado da sessao, sem informacao de registros.
 
 A garantia cobre a API do pacote e os consumidores registrados. Codigo do mesmo processo
 ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
