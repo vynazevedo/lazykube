@@ -119,18 +119,18 @@ func TestTopologyIDsAreOpaqueAndEdgesStayInside(t *testing.T) {
 
 func hostileGraph() topology.Graph {
 	g := topology.Graph{
-		Target: appdiag.Target{Kind: appdiag.KindDeployment, Namespace: "loja", Name: "x\x1b[31m‮<script>"},
+		Target: appdiag.Target{Kind: appdiag.KindDeployment, Namespace: "loja", Name: "x\x1b[31m\u202e<script>"},
 		State:  appdiag.State(99),
 	}
 	for i := range 3 * maxTopoNodes {
 		g.Nodes = append(g.Nodes, topology.Node{
 			ID:       "\"Pod\"|\"loja\"|\"uid:secret-uid-" + strconv.Itoa(i) + "\"",
 			Kind:     topology.Kind("Weird\x07Kind"),
-			Name:     strings.Repeat("n‮\x1b", 400) + strconv.Itoa(i),
+			Name:     strings.Repeat("n\u202e\x1b", 400) + strconv.Itoa(i),
 			UID:      "secret-uid-" + strconv.Itoa(i),
 			State:    appdiag.State(-1 - i%3),
 			Coverage: appdiag.Coverage(77),
-			Text:     "<img src=x onerror=alert(1)>\x00 " + strings.Repeat("t", 4096),
+			Text:     "<img src=x onerror=alert(1)>\x00\u2028" + strings.Repeat("t", 4096),
 			Hidden:   -5,
 			Position: topology.Position{Column: topology.Column(i % 9), Row: 1 << 30},
 		})
@@ -165,7 +165,7 @@ func TestTopologySceneBoundsAndSanitizesAHostileGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := string(b)
-	for _, bad := range []string{"secret-uid", "uid:", "\x1b", "‮", "\x07", " ", "\\u0000", "<", ">", "Weird"} {
+	for _, bad := range []string{"secret-uid", "uid:", "\x1b", "\u202e", "\x07", "\u2028", "\\u0000", "<", ">", "Weird"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("hostile input leaked %q into the DTO", bad)
 		}
