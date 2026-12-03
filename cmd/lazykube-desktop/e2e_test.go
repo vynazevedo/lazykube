@@ -606,39 +606,39 @@ func TestObserverAgainstDescriptorsHandedInOverSCMRights(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer served.Close()
+	defer func() { _ = served.Close() }()
 	connected, err := net.Dial("tcp", served.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer connected.Close()
+	defer func() { _ = connected.Close() }()
 	peer, err := served.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	ready, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ready.Close()
+	defer func() { _ = ready.Close() }()
 	sender, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sender.Close()
+	defer func() { _ = sender.Close() }()
 	sink, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer sink.Close()
+	defer func() { _ = sink.Close() }()
 	files := make([]*os.File, 0, 3)
 	for _, c := range []interface{ File() (*os.File, error) }{connected.(*net.TCPConn), ready.(*net.TCPListener), sender.(*net.UDPConn)} {
 		f, err := c.File()
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		files = append(files, f)
 	}
 	path := filepath.Join(t.TempDir(), "entrega.sock")
@@ -646,7 +646,7 @@ func TestObserverAgainstDescriptorsHandedInOverSCMRights(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer handoff.Close()
+	defer func() { _ = handoff.Close() }()
 	script := `import socket, os, sys
 x = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 x.connect(sys.argv[1])
