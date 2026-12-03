@@ -24,6 +24,7 @@ var (
 
 const (
 	DefaultBudget = 64 << 20
+	QueryHorizon  = 24 * time.Hour
 	chunkRecords  = 256
 	chunkObjects  = 64
 	maxUID        = 128
@@ -176,6 +177,7 @@ type Journal struct {
 	consumers [maxConsumers]*Consumer
 	dropped   [kindSlots]uint64
 	refused   [3]uint64
+	horizon   int64
 }
 
 var (
@@ -592,9 +594,24 @@ func (j *Journal) returnSlot(l *ReadLease, s *slot) {
 	}
 }
 
+func (j *Journal) cutoff() int64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.cutoffLocked()
+}
+
+func (j *Journal) cutoffLocked() int64 {
+	now := j.clock.Now().UnixNano()
+	if now > math.MinInt64+int64(QueryHorizon) {
+		j.horizon = max(j.horizon, now-int64(QueryHorizon))
+	}
+	return j.horizon
+}
+
 func (j *Journal) fill(s *slot, req ReadRequest) uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	cutoff := j.cutoffLocked()
 	for side, page := range [sidesPerSlot]Page{req.A, req.B} {
 		limit := min(max(page.Limit, 0), MaxPage)
 		top := j.count
@@ -603,6 +620,9 @@ func (j *Journal) fill(s *slot, req ReadRequest) uint64 {
 		}
 		n := 0
 		for i := top - 1; i >= 0 && n < limit; i-- {
+			if j.slot(i).At < cutoff {
+				break
+			}
 			j.fillRow(int32(i), &s.rows[side][n])
 			n++
 		}

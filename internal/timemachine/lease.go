@@ -105,12 +105,13 @@ func (v View) Len(side Side) int {
 	if s == nil {
 		return 0
 	}
+	cutoff := v.l.j.cutoff()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.gen.Load() != v.gen || side >= sidesPerSlot {
 		return 0
 	}
-	return s.n[side]
+	return recent(s, side, cutoff)
 }
 
 func (v View) Row(side Side, i int) (Row, bool) {
@@ -118,12 +119,22 @@ func (v View) Row(side Side, i int) (Row, bool) {
 	if s == nil {
 		return Row{}, false
 	}
+	cutoff := v.l.j.cutoff()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.gen.Load() != v.gen || side >= sidesPerSlot || i < 0 || i >= s.n[side] {
+	if s.gen.Load() != v.gen || side >= sidesPerSlot || i < 0 || i >= recent(s, side, cutoff) {
 		return Row{}, false
 	}
 	return s.rows[side][i], true
+}
+
+func recent(s *slot, side Side, cutoff int64) int {
+	for i, r := range s.rows[side][:s.n[side]] {
+		if r.At < cutoff {
+			return i
+		}
+	}
+	return s.n[side]
 }
 
 type Message struct {

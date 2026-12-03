@@ -152,6 +152,14 @@ slot antes de devolve-lo. O consumidor tem no maximo uma mensagem em voo (geraca
 e a mais nova substitui a anterior. O texto do diff e gerado no desenho, a partir dos valores
 tipados.
 
+Registros com mais de 24 h (`QueryHorizon`) nao sao lidos. O horizonte e calculado no
+relogio da sessao a cada leitura e a cada acesso da `View`, entao um leitor preso perde as
+linhas que passam do horizonte durante a leitura. O horizonte so avanca: um relogio que volta
+nao traz de volta o que ja expirou. A leitura para no primeiro registro expirado, da mais nova
+para a mais antiga, e nunca pula por cima dele: se o relogio recuou enquanto se gravava, um
+registro mais antigo com horario maior fica escondido junto. O horizonte esconde, nao libera:
+a memoria continua cobrada ate o encerramento.
+
 A garantia cobre a API do pacote e os consumidores registrados. Codigo do mesmo processo
 ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
 
@@ -203,6 +211,6 @@ retencao de 24h e apagar ou desligar continuam nas fases seguintes.
 O limite global ainda nao libera dados reais: a G1 nao tem hook, fila nem trabalhadores do
 hook (G2), e os consumidores sao simulados; a TUI e o desktop reais precisam se registrar e
 ser medidos na mesma carga antes da T2. Nao existe estado de replay por slot (o diff usa o
-registro anterior do proprio journal; a classe entra com o replay na G3), nem expiracao de
-24 h, checkpoint ou retomada depois da pausa. O teto e de heap incremental do historico, nao
+registro anterior do proprio journal; a classe entra com o replay na G3), nem liberacao da
+memoria de registros com mais de 24 h, checkpoint ou retomada depois da pausa. O teto e de heap incremental do historico, nao
 de RSS nem do processo.
