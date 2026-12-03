@@ -170,7 +170,12 @@ decidido e do seu registro. Assim uma mutacao enviada nunca perde o proprio `res
 porque o fim de outro stream foi gravado (e falhou) entre o envio e o registro. O stream nao segura esse mutex.
 O mutex e liberado tambem quando `Send`, `Open` ou o `Auditor` entram em panic e o
 chamador recupera: auditoria, checagens e fim de streams seguem. Liberar o mutex nao
-torna conhecido o resultado da tentativa interrompida; ela continua sem registro final.
+torna conhecido o resultado da tentativa interrompida. Em `Execute` ela continua sem
+registro final. Em `StartActive`, se o panic vem depois da admissao (no `Open` ou no
+registro de `started`), o handle e cancelado, sai das vagas, termina e recebe o registro
+final `unknown`, porque o envio pode ter acontecido; o panic original segue para o
+chamador. Se esse proprio registro tambem entrar em panic, o segundo panic e contido e o
+audit fica bloqueado.
 
 Alcance e limites dessa garantia:
 
