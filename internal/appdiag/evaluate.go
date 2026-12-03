@@ -25,7 +25,7 @@ type facts struct {
 }
 
 func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
-	in = normalize(in)
+	in, hs := quarantine(normalize(in))
 	if err := ctx.Err(); err != nil {
 		return Report{}, err
 	}
@@ -33,7 +33,7 @@ func Analyze(ctx context.Context, in Input, now time.Time) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	r, err := assemble(ctx, in, f, now)
+	r, err := assemble(ctx, in, f, now, hs)
 	if err != nil {
 		return Report{}, err
 	}
@@ -153,7 +153,7 @@ func (f facts) mine(p Pod) bool {
 }
 
 func relate(ctx context.Context, in Input) (facts, error) {
-	f := facts{in: in, owners: map[string]bool{}, podCover: in.PodSource.Coverage, evCover: in.EventSource.Coverage}
+	f := facts{in: in, owners: map[string]bool{}, podCover: worst(in.PodSource.Coverage, ownersCoverage(in)), evCover: in.EventSource.Coverage}
 	t := in.Target
 	switch {
 	case t.Kind == KindPod:

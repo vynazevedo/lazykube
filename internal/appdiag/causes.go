@@ -890,6 +890,9 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 			return l, nil, false
 		}
 		l.set(StateUnknown, "rede", "Rede: indeterminado, painel não carregado.")
+		if !Current(l.Coverage) && l.Coverage != CoverageUnknown {
+			l.set(StateUnknown, "rede", "Rede: indeterminado, cobertura "+l.Coverage.String()+".")
+		}
 		return l, nil, false
 	}
 	routes := f.in.Network.Routes

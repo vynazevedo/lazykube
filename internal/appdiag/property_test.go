@@ -227,6 +227,12 @@ func TestConfirmedProblemsSurviveAnyNoise(t *testing.T) {
 		r := analyze(t, in)
 		checkInvariants(t, r, applied)
 		l := link(t, r, LinkPods)
+		if !Current(in.PodSource.Coverage) || !Current(ownersCoverage(in)) {
+			if l.State != StateUnknown || !hasEvidence(l, "não autoritativa") {
+				t.Fatalf("%v: pods de fonte sem leitura atual viraram causa: %s %q", applied, l.State, l.Text)
+			}
+			continue
+		}
 		if l.State != StateBroken || !strings.Contains(l.Text, "CrashLoopBackOff") {
 			t.Fatalf("%v: CrashLoop confirmado sumiu: %s %q", applied, l.State, l.Text)
 		}
@@ -387,6 +393,12 @@ func TestMixedNoiseKeepsEveryConfirmedFailureAndOrder(t *testing.T) {
 			t.Fatalf("%v: ordem da entrada mudou o relatório", applied)
 		}
 		pods := link(t, r, LinkPods)
+		if !Current(in.PodSource.Coverage) || !Current(ownersCoverage(in)) {
+			if pods.State != StateUnknown || !hasEvidence(pods, "não autoritativa") {
+				t.Fatalf("%v: pods de fonte sem leitura atual viraram causa: %s %q", applied, pods.State, pods.Text)
+			}
+			continue
+		}
 		if pods.State != StateBroken {
 			t.Fatalf("%v: falha confirmada sumiu do elo Pods: %s %q", applied, pods.State, pods.Text)
 		}
