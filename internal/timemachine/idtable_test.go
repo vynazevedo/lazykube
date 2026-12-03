@@ -1,0 +1,219 @@
+package timemachine
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"testing"
+)
+
+type tableFixture struct {
+	t    *idTable
+	uids []string
+	l    *Ledger
+	a    *Account
+}
+
+func newTableFixture(t *testing.T, limit int64, hash func(string) uint64) *tableFixture {
+	t.Helper()
+	f := &tableFixture{l: testLedger(t, limit)}
+	f.a = f.l.Open()
+	f.t = &idTable{hash: hash, match: func(ref int32, uid string) bool { return f.uids[ref] == uid }}
+	return f
+}
+
+func (f *tableFixture) add(uid string) error {
+	ref := int32(len(f.uids))
+	f.uids = append(f.uids, uid)
+	if err := f.t.admit(f.a, uid, ref); err != nil {
+		f.uids = f.uids[:ref]
+		return err
+	}
+	return nil
+}
+
+func keyed(s string) uint64 { return siphash(sipKey{1, 2}, s) }
+
+func identityHeld(f *tableFixture) int64 {
+	used, _, _ := f.a.snapshot()
+	return used[ClassIdentity]
+}
+
+func TestTableGrowsInStepsChargedWhole(t *testing.T) {
+	f := newTableFixture(t, 8<<20, keyed)
+	if f.t.capacity() != 0 || identityHeld(f) != 0 {
+		t.Fatal("nothing before the first object")
+	}
+	steps := map[int]bool{}
+	for i := range 2000 {
+		if err := f.add(fmt.Sprintf("uid-%d", i)); err != nil {
+			t.Fatal(i, err)
+		}
+		want, _ := stepCost(f.t.capacity())
+		if identityHeld(f) != want {
+			t.Fatalf("held %d for a step of %d", identityHeld(f), want)
+		}
+		steps[f.t.capacity()] = true
+	}
+	if !steps[firstStep] || !steps[firstStep*2] || f.t.capacity() != 4096 {
+		t.Fatal(steps, f.t.capacity())
+	}
+	for i := range 2000 {
+		ref, ok := f.t.lookup(fmt.Sprintf("uid-%d", i))
+		if !ok || ref != int32(i) {
+			t.Fatal(i, ref, ok)
+		}
+	}
+	if _, ok := f.t.lookup("missing"); ok {
+		t.Fatal("found a missing uid")
+	}
+	if u := f.l.Usage(); u.Peak < MeasureAllowance+mustStep(t, 2048)+mustStep(t, 4096) {
+		t.Fatal("the old and the new step coexist during the rehash and both are charged", u)
+	}
+}
+
+func mustStep(t *testing.T, n int) int64 {
+	t.Helper()
+	c, ok := stepCost(n)
+	if !ok {
+		t.Fatal(n)
+	}
+	return c
+}
+
+func TestFailedStepReservationDoesNotGrow(t *testing.T) {
+	limit := MeasureAllowance + mustStep(t, firstStep) + mustStep(t, firstStep*2) - 1
+	f := newTableFixture(t, limit+MeasureAllowance, keyed)
+	r, err := f.a.Reserve(Cost{ClassRecords: MeasureAllowance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Commit()
+	var failed error
+	n := 0
+	for ; n < 1000; n++ {
+		if failed = f.add(fmt.Sprintf("uid-%d", n)); failed != nil {
+			break
+		}
+	}
+	if !errors.Is(failed, ErrLedgerFull) || f.t.capacity() != firstStep || n != firstStep*3/4 {
+		t.Fatalf("stopped at %d with %v, capacity %d", n, failed, f.t.capacity())
+	}
+	if identityHeld(f) != mustStep(t, firstStep) {
+		t.Fatal("a refused step leaves the ledger as it was", identityHeld(f))
+	}
+	for i := range n {
+		if _, ok := f.t.lookup(fmt.Sprintf("uid-%d", i)); !ok {
+			t.Fatal("a refused step loses nothing", i)
+		}
+	}
+}
+
+func TestCollidingUIDsForceTheNextStepThenStop(t *testing.T) {
+	f := newTableFixture(t, 64<<20, func(string) uint64 { return 7 })
+	for i := range probeLimit {
+		if err := f.add(fmt.Sprintf("uid-%d", i)); err != nil {
+			t.Fatal(i, err)
+		}
+	}
+	if f.t.collisions != 0 || f.t.capacity() != firstStep {
+		t.Fatal(f.t.collisions, f.t.capacity())
+	}
+	err := f.add("one-more")
+	if !errors.Is(err, errTableFull) {
+		t.Fatal("a probe beyond the limit grows until the last step and then refuses", err)
+	}
+	if f.t.collisions == 0 || f.t.capacity() != lastStep {
+		t.Fatal(f.t.collisions, f.t.capacity())
+	}
+	if identityHeld(f) != mustStep(t, lastStep) {
+		t.Fatal(identityHeld(f))
+	}
+	for i := range probeLimit {
+		if ref, ok := f.t.lookup(fmt.Sprintf("uid-%d", i)); !ok || ref != int32(i) {
+			t.Fatal(i)
+		}
+	}
+}
+
+func TestTombstonesKeepProbingAndTriggerARehash(t *testing.T) {
+	f := newTableFixture(t, 8<<20, func(s string) uint64 { return uint64(len(s)) })
+	for _, uid := range []string{"a1", "b2", "c3"} {
+		if err := f.add(uid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !f.t.remove("b2") || f.t.remove("b2") || f.t.remove("zz") || f.t.remove("x") {
+		t.Fatal("remove")
+	}
+	if _, ok := f.t.lookup("c3"); !ok {
+		t.Fatal("a tombstone does not cut the probe chain")
+	}
+	if _, ok := f.t.lookup("b2"); ok {
+		t.Fatal("removed")
+	}
+	if f.t.live != 2 || f.t.dead != 1 {
+		t.Fatal(f.t.live, f.t.dead)
+	}
+	if err := f.add("d4"); err != nil || f.t.dead != 0 {
+		t.Fatal("an insert reuses the tombstone", err, f.t.dead)
+	}
+	g := newTableFixture(t, 8<<20, keyed)
+	for i := range 100 {
+		if err := g.add(fmt.Sprintf("u%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 90 {
+		g.t.remove(fmt.Sprintf("u%d", i))
+	}
+	if err := g.t.grow(g.a, false); err != nil {
+		t.Fatal(err)
+	}
+	if g.t.capacity() != firstStep || g.t.dead != 0 || g.t.live != 10 || identityHeld(g) != mustStep(t, firstStep) {
+		t.Fatal("mostly tombstones rehash at the same step", g.t.capacity(), g.t.dead, g.t.live)
+	}
+	for i := 90; i < 100; i++ {
+		if ref, ok := g.t.lookup(fmt.Sprintf("u%d", i)); !ok || ref != int32(i) {
+			t.Fatal(i)
+		}
+	}
+	if err := g.t.grow(g.a, true); err != nil || g.t.capacity() != firstStep*2 {
+		t.Fatal("a probe beyond the limit always takes the next step", g.t.capacity())
+	}
+	for i := 90; i < 300; i++ {
+		if err := g.add(fmt.Sprintf("v%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 250 {
+		g.t.remove(fmt.Sprintf("v%d", i))
+	}
+	for i := 0; g.t.dead > 0; i++ {
+		if err := g.add(fmt.Sprintf("w%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if i > 1000 {
+			t.Fatal("tombstones are counted in the rehash trigger", g.t.dead)
+		}
+	}
+	empty := &idTable{hash: keyed}
+	if _, ok := empty.lookup("a"); ok || empty.remove("a") {
+		t.Fatal("empty table")
+	}
+}
+
+func TestStepCostIsChecked(t *testing.T) {
+	for _, n := range []int{0, -1, lastStep + 1, math.MaxInt} {
+		if _, ok := stepCost(n); ok {
+			t.Fatal(n)
+		}
+	}
+	if c, ok := stepCost(lastStep); !ok || c != int64(lastStep)*entryCost {
+		t.Fatal(c)
+	}
+	full := &idTable{hash: keyed, entries: make([]tableEntry, lastStep)}
+	if _, ok := full.next(false); ok {
+		t.Fatal("no step after the last")
+	}
+}
