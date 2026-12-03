@@ -60,11 +60,30 @@ diferentes ao mesmo tempo, o que so aparece se o adaptador concatenar snapshots,
 misturar GET com listagem ou misturar caches ou historico com estado atual. O
 adaptador deve entregar uma observacao por identidade.
 
-### Cobertura desligada
+### Fontes com e sem leitura atual
+
+Cada fonte da entrada (controlador, ReplicaSets, Jobs, pods, eventos, HPA, PDB,
+quota, LimitRange e rede) cai em um de dois grupos pela cobertura:
+
+- **Com leitura atual** (completa, parcial ou coletando): os fatos sao do estado
+  atual, ainda que incompletos. Falha observada pode deixar o elo quebrado, drenando
+  ou em atencao, com a ressalva "Cobertura parcial; pode haver outros bloqueios" no
+  veredito. Pronto exige cobertura completa, e lista incompleta nunca prova ausencia.
+- **Sem leitura atual** (desligada, desatualizada, desconhecida, nao servida ou
+  negada, e qualquer valor fora do enum, que vira desconhecida): os fatos dela sao
+  postos de lado antes de qualquer avaliacao. Nao produzem quebrado, drenando,
+  atencao nem pronto, nao provam ausencia e nao entram em rotas, timeline nem
+  conflitos. O elo fica indeterminado e recebe, como primeira evidencia, "N fatos
+  retidos de <fonte> ignorados: cobertura <X>, nao autoritativa." (regra
+  `fonte-nao-autoritativa`).
+
+A associacao de pods depende do dono: para Deployment, a cobertura dos pods e a pior
+entre pods e ReplicaSets; para CronJob, entre pods e Jobs. Sem leitura atual do
+dono, nenhum pod e associado e o elo Pods fica indeterminado, nunca "0/N
+observados".
 
 `CoverageDisabled` marca uma fonte que o app decidiu nao ler (por politica ou porque
-a versao nao le essa fonte). Nao e ausencia, negacao nem erro do servidor: o elo
-fica indeterminado com "cobertura desligada" e o relatorio fica parcial. Na ordem
+a versao nao le essa fonte). Nao e ausencia, negacao nem erro do servidor. Na ordem
 de pior cobertura ela fica depois de completa, parcial, coletando e desatualizada,
 e antes de desconhecida, nao servida e negada.
 
