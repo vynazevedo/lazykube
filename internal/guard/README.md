@@ -168,6 +168,21 @@ linearizacao e a entrada nessa secao: falha de audit vinda de outro stream, de `
 ou de `Execute` acontece antes, e a acao e recusada sem handshake, ou depois do envio
 decidido e do seu registro. Assim uma mutacao enviada nunca perde o proprio `result`
 porque o fim de outro stream foi gravado (e falhou) entre o envio e o registro. O stream nao segura esse mutex.
+O mutex e liberado tambem quando `Send`, `Open` ou o `Auditor` entram em panic e o
+chamador recupera: auditoria, checagens e fim de streams seguem. Liberar o mutex nao
+torna conhecido o resultado da tentativa interrompida; ela continua sem registro final.
+
+Alcance e limites dessa garantia:
+
+- A ordem vale dentro de um executor. Outro executor, ou outro processo, grava no mesmo
+  arquivo entre duas linhas da mesma tentativa: o `FileAudit` trava o arquivo (flock) por
+  linha, nao pela tentativa inteira. A falha de audit de outro executor tambem nao bloqueia
+  este.
+- O audit e sincrono e nao tem prazo: uma gravacao ou `Sync` lento ou travado segura o
+  mutex, e o cancelamento da sessao nao interrompe essa I/O. Nao ha espera maxima garantida
+  para despacho ou auditoria.
+- `Close` retorna depois da espera limitada mesmo que operacoes nao tenham terminado; podem
+  sobrar operacoes pendentes e registros tardios.
 O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started` falhar,
 o stream e cancelado e novas acoes ficam bloqueadas.
 
