@@ -42,13 +42,13 @@ func TestClassifyTable(t *testing.T) {
 		"pontual cortada":     {func() Observation { o := fresh(data.CoverageListOnly); o.ListedAt = now; o.WorkCut = true; return o }(), want{appdiag.CoveragePartial, netpath.SetUnknown, ReasonWork}},
 		"parcial":             {fresh(data.CoveragePartial), want{appdiag.CoveragePartial, netpath.SetUnknown, ReasonPartial}},
 		"negado":              {fresh(data.CoverageDenied), want{appdiag.CoverageDenied, netpath.SetDenied, ReasonDenied}},
-		"indisponível":        {fresh(data.CoverageUnavailable), want{appdiag.CoverageNotServed, netpath.SetUnknown, ReasonNotServed}},
+		"indisponível":        {fresh(data.CoverageUnavailable), want{appdiag.CoverageUnknown, netpath.SetUnknown, ReasonUnavailable}},
 		"indisponível e ausente": {func() Observation {
 			o := fresh(data.CoverageUnavailable)
 			o.Availability = data.ResourceAbsent
 			return o
-		}(), want{appdiag.CoverageNotServed, netpath.SetAbsent, ReasonNotServed}},
-		"não suportado":          {fresh(data.CoverageUnsupported), want{appdiag.CoverageNotServed, netpath.SetUnknown, ReasonNotServed}},
+		}(), want{appdiag.CoverageUnknown, netpath.SetUnknown, ReasonUnavailable}},
+		"não suportado":          {fresh(data.CoverageUnsupported), want{appdiag.CoverageNotServed, netpath.SetUnknown, ReasonUnsupported}},
 		"coletando":              {fresh(data.CoverageCollecting), want{appdiag.CoverageCollecting, netpath.SetUnknown, ReasonCollecting}},
 		"obsoleto":               {fresh(data.CoverageStale), want{appdiag.CoverageStale, netpath.SetUnknown, ReasonStale}},
 		"desligado na origem":    {fresh(data.CoverageDisabled), want{appdiag.CoverageDisabled, netpath.SetUnknown, ReasonOrigin}},
@@ -114,6 +114,70 @@ func TestGenerationInvalidatesEvenAFreshList(t *testing.T) {
 	if got := Classify(o, 8, now); got.Coverage != appdiag.CoverageStale || got.Set != netpath.SetUnknown || got.Reason != ReasonGeneration {
 		t.Fatalf("leitura de outra geração usada: %+v", got)
 	}
+	for _, c := range []func(*Observation){func(o *Observation) { o.WorkCut = true }, func(o *Observation) { o.Truncated = true }, func(o *Observation) { o.Continue = "c" }} {
+		cutOld := o
+		c(&cutOld)
+		if got := Classify(cutOld, 8, now); got.Coverage != appdiag.CoverageStale || got.Set != netpath.SetUnknown || got.Reason != ReasonGeneration {
+			t.Fatalf("geração deve preceder o corte: %+v", got)
+		}
+	}
+}
+
+func TestVigiaUnavailableIsNotProofNotServed(t *testing.T) {
+	for _, reason := range []string{"session closed", "resource client unavailable", "subscription canceled", "cache subscription unavailable", "resource or scope unavailable; refresh discovery"} {
+		for _, a := range availabilities {
+			o := Observation{Subscribed: true, Generation: 7, Coverage: data.Coverage{State: data.CoverageUnavailable, Reason: reason}, Availability: a}
+			if v := Classify(o, 7, time.Now()); v != unknown(ReasonUnavailable) {
+				t.Fatalf("%q com catálogo %q: %+v", reason, a, v)
+			}
+		}
+	}
+}
+
+func TestVigiaCutNeverReturnsAbsent(t *testing.T) {
+	o := Observation{Subscribed: true, Generation: 7, Coverage: data.Coverage{State: data.CoverageUnavailable}, Availability: data.ResourceAbsent, WorkCut: true}
+	if v := Classify(o, 7, time.Now()); v.Set != netpath.SetUnknown || v.Coverage != appdiag.CoverageUnknown || v.Reason != ReasonWork {
+		t.Fatalf("corte concluiu ausência: %+v", v)
+	}
+}
+
+func TestCutPrecedesEveryStateAndCatalog(t *testing.T) {
+	now := time.Now()
+	cuts := map[Reason]func(*Observation){
+		ReasonWork:      func(o *Observation) { o.WorkCut = true },
+		ReasonTruncated: func(o *Observation) { o.Truncated = true },
+		ReasonCursor:    func(o *Observation) { o.Continue = "c" },
+	}
+	for want, apply := range cuts {
+		for _, subscribed := range []bool{false, true} {
+			for _, state := range states {
+				for _, a := range availabilities {
+					o := Observation{Subscribed: subscribed, Generation: 7, Coverage: data.Coverage{State: state}, Availability: a, ListedAt: now}
+					apply(&o)
+					v := Classify(o, 7, now)
+					if v.Set != netpath.SetUnknown || v.Reason != want {
+						t.Fatalf("%s assinada=%v %q %q: %+v", want, subscribed, state, a, v)
+					}
+					listed := subscribed && (state == data.CoverageComplete || state == data.CoverageListOnly || state == data.CoveragePartial)
+					if listed && v.Coverage != appdiag.CoveragePartial || !listed && v.Coverage != appdiag.CoverageUnknown {
+						t.Fatalf("%s assinada=%v %q %q: %+v", want, subscribed, state, a, v)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestCutOrder(t *testing.T) {
+	o := fresh(data.CoverageComplete)
+	o.WorkCut, o.Truncated, o.Continue = true, true, "c"
+	if v := Classify(o, 7, time.Now()); v.Reason != ReasonWork {
+		t.Fatal(v)
+	}
+	o.WorkCut = false
+	if v := Classify(o, 7, time.Now()); v.Reason != ReasonTruncated {
+		t.Fatal(v)
+	}
 }
 
 func randomObservation(r *rand.Rand, now time.Time) Observation {
@@ -155,8 +219,23 @@ func TestOnlyAWholeFreshListIsComplete(t *testing.T) {
 		if (v.Set == netpath.SetKnown) != (v.Coverage == appdiag.CoverageComplete) {
 			t.Fatalf("conjunto conhecido sem cobertura completa: %+v -> %+v", o, v)
 		}
-		if v.Set == netpath.SetAbsent && o.Availability != data.ResourceAbsent {
-			t.Fatalf("ausência sem o catálogo dizer ausente: %+v -> %+v", o, v)
+		clean := o.Disabled == Enabled && o.Generation == 7 && !o.Truncated && !o.WorkCut && o.Continue == ""
+		catalog := clean && !o.Subscribed
+		listed := clean && o.Subscribed
+		if (v.Set == netpath.SetAbsent) != (catalog && o.Availability == data.ResourceAbsent) {
+			t.Fatalf("ausência sem prova própria do catálogo ou com corte: %+v -> %+v", o, v)
+		}
+		if (v.Coverage == appdiag.CoverageNotServed) != (catalog && o.Availability == data.ResourceAbsent || listed && o.Coverage.State == data.CoverageUnsupported) {
+			t.Fatalf("não servido sem evidência própria: %+v -> %+v", o, v)
+		}
+		if (v.Coverage == appdiag.CoverageDenied) != (catalog && o.Availability == data.ResourceDenied || listed && o.Coverage.State == data.CoverageDenied) {
+			t.Fatalf("negado sem evidência própria: %+v -> %+v", o, v)
+		}
+		if o.Coverage.State == data.CoverageUnavailable && o.Subscribed && (v.Coverage == appdiag.CoverageNotServed || v.Coverage == appdiag.CoverageDenied || v.Set != netpath.SetUnknown) {
+			t.Fatalf("indisponível virou afirmação sobre o cluster: %+v -> %+v", o, v)
+		}
+		if !clean && v.Set != netpath.SetUnknown {
+			t.Fatalf("conjunto concluído com corte, geração ou fonte desligada: %+v -> %+v", o, v)
 		}
 		if (v.Set == netpath.SetDenied) != (v.Coverage == appdiag.CoverageDenied) {
 			t.Fatalf("negado divergente: %+v -> %+v", o, v)
@@ -191,7 +270,8 @@ func TestAgreesWithTheTerminalOutsideListOnly(t *testing.T) {
 			set, _, _ := netgraph.Source{Handle: page{pg}}.Read(context.Background())
 			o := fresh(state)
 			o.Truncated = truncated
-			if v := Classify(o, 7, now); v.Set != set.State {
+			v := Classify(o, 7, now)
+			if truncated && v.Set != netpath.SetUnknown || !truncated && v.Set != set.State {
 				t.Fatalf("%q truncado=%v: desktop %v, terminal %v", state, truncated, v.Set, set.State)
 			}
 		}

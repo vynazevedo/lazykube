@@ -34,7 +34,8 @@ const (
 	ReasonNoMonotonic   Reason = "horário da leitura sem relógio monotônico"
 	ReasonPartial       Reason = "lista parcial"
 	ReasonDenied        Reason = "sem permissão"
-	ReasonNotServed     Reason = "não servido pelo cluster"
+	ReasonUnsupported   Reason = "lista não oferecida pelo cluster"
+	ReasonUnavailable   Reason = "fonte indisponível neste app"
 	ReasonCollecting    Reason = "coletando"
 	ReasonStale         Reason = "desatualizada"
 	ReasonUnknown       Reason = "estado desconhecido"
@@ -81,6 +82,9 @@ func Classify(o Observation, generation uint64, now time.Time) Verdict {
 	if o.Generation != generation {
 		return Verdict{Coverage: appdiag.CoverageStale, Set: netpath.SetUnknown, Reason: ReasonGeneration}
 	}
+	if r := incomplete(o); r != ReasonNone {
+		return cut(o, r)
+	}
 	if !o.Subscribed {
 		switch o.Availability {
 		case data.ResourceAbsent:
@@ -91,24 +95,18 @@ func Classify(o Observation, generation uint64, now time.Time) Verdict {
 		return unknown(ReasonUnsubscribed)
 	}
 	switch o.Coverage.State {
-	case data.CoverageComplete, data.CoverageListOnly:
-		if r := incomplete(o); r != ReasonNone {
-			return Verdict{Coverage: appdiag.CoveragePartial, Set: netpath.SetUnknown, Reason: r}
-		}
-		if o.Coverage.State == data.CoverageListOnly {
-			return listOnly(o.ListedAt, now)
-		}
+	case data.CoverageComplete:
 		return Verdict{Coverage: appdiag.CoverageComplete, Set: netpath.SetKnown}
+	case data.CoverageListOnly:
+		return listOnly(o.ListedAt, now)
 	case data.CoveragePartial:
 		return Verdict{Coverage: appdiag.CoveragePartial, Set: netpath.SetUnknown, Reason: ReasonPartial}
 	case data.CoverageDenied:
 		return Verdict{Coverage: appdiag.CoverageDenied, Set: netpath.SetDenied, Reason: ReasonDenied}
-	case data.CoverageUnavailable, data.CoverageUnsupported:
-		set := netpath.SetUnknown
-		if o.Availability == data.ResourceAbsent {
-			set = netpath.SetAbsent
-		}
-		return Verdict{Coverage: appdiag.CoverageNotServed, Set: set, Reason: ReasonNotServed}
+	case data.CoverageUnsupported:
+		return Verdict{Coverage: appdiag.CoverageNotServed, Set: netpath.SetUnknown, Reason: ReasonUnsupported}
+	case data.CoverageUnavailable:
+		return unknown(ReasonUnavailable)
 	case data.CoverageCollecting:
 		return Verdict{Coverage: appdiag.CoverageCollecting, Set: netpath.SetUnknown, Reason: ReasonCollecting}
 	case data.CoverageStale:
@@ -117,6 +115,16 @@ func Classify(o Observation, generation uint64, now time.Time) Verdict {
 		return Verdict{Coverage: appdiag.CoverageDisabled, Set: netpath.SetUnknown, Reason: ReasonOrigin}
 	}
 	return unknown(ReasonUnknown)
+}
+
+func cut(o Observation, r Reason) Verdict {
+	if o.Subscribed {
+		switch o.Coverage.State {
+		case data.CoverageComplete, data.CoverageListOnly, data.CoveragePartial:
+			return Verdict{Coverage: appdiag.CoveragePartial, Set: netpath.SetUnknown, Reason: r}
+		}
+	}
+	return unknown(r)
 }
 
 func incomplete(o Observation) Reason {
