@@ -14,10 +14,18 @@ func cheapOrder(a, b version) int {
 	return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.uid, b.uid), cmp.Compare(a.rv, b.rv), cmp.Compare(a.state, b.state), cmp.Compare(a.coverage, b.coverage), cmp.Compare(a.text, b.text))
 }
 
+func versionCost(vs []version) int {
+	n := 0
+	for _, v := range vs {
+		n += sizeOf(v.src, MaxItemBytes)
+	}
+	return n
+}
+
 func (n *nodeAcc) node(id string, bud *budget) Node {
 	vs := slices.Clone(n.versions)
 	switch {
-	case len(vs) > 1 && len(vs) <= maxCopies && bud.dump(len(vs), "cópias da mesma identidade"):
+	case len(vs) > 1 && len(vs) <= maxCopies && bud.dump(versionCost(vs), "cópias da mesma identidade"):
 		for i := range vs {
 			vs[i].key = dumpKey(vs[i].src)
 		}
@@ -213,6 +221,9 @@ func (b *builder) sources(nodes []Node) []SourceCoverage {
 	}
 	for i := range out {
 		out[i].Count = count[out[i].Kind]
+		if b.refused[out[i].Kind] {
+			out[i].Coverage = appdiag.WorstCoverage(out[i].Coverage, appdiag.CoverageUnknown)
+		}
 	}
 	slices.SortFunc(out, func(a, c SourceCoverage) int { return cmp.Compare(kindRank(a.Kind), kindRank(c.Kind)) })
 	return out

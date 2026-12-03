@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"slices"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
 	"github.com/vynazevedo/lazykube/internal/data"
+	"github.com/vynazevedo/lazykube/internal/netpath"
 )
 
 func TestTargetWithoutMatchingIdentityAssociatesNothing(t *testing.T) {
@@ -118,6 +120,7 @@ func TestIdentityOutsideContractIsRejectedAndMarked(t *testing.T) {
 		"UID com quebra":        func(in *Input) { in.App.Pods[0].UID = "pod-a\nx" },
 		"UID longo":             func(in *Input) { in.App.Pods[0].UID = strings.Repeat("u", maxUID+1) },
 		"nome com barra":        func(in *Input) { in.App.Pods[0].Name = "a/b" },
+		"versão de linha":       func(in *Input) { in.Network.Services.Rows[0].Ref.ResourceVersion = "1\n2" },
 		"nome vazio":            func(in *Input) { in.App.Pods[0].Name = "" },
 		"node de spec com bidi": func(in *Input) { in.Specs[0].Node = "node\u202e1" },
 		"nome longo":            func(in *Input) { in.App.Pods[0].Name = strings.Repeat("n", maxName+1) },
@@ -148,7 +151,7 @@ func TestIdentityOutsideContractIsRejectedAndMarked(t *testing.T) {
 	in := healthy()
 	in.App.Pods[0].UID = "pod-a\nx"
 	g := build(t, in)
-	if !slices.Contains(g.Gaps, "1 pods com identidade fora do contrato ignorados") {
+	if !slices.Contains(g.Gaps, "1 pods fora do contrato de identidade ou tamanho ignorados") {
 		t.Fatal(g.Gaps)
 	}
 }
@@ -494,7 +497,7 @@ func TestEveryBudgetMarksTheGraph(t *testing.T) {
 	}
 	in = large(300)
 	for i := range in.Specs {
-		for j := range maxRefsPerKind {
+		for j := range maxRefsPerKind - 1 {
 			name := fmt.Sprintf("r-%03d", j)
 			in.Specs[i].Secrets = append(in.Specs[i].Secrets, name)
 			in.Specs[i].ConfigMaps = append(in.Specs[i].ConfigMaps, name)
@@ -505,8 +508,9 @@ func TestEveryBudgetMarksTheGraph(t *testing.T) {
 		t.Fatalf("referências: %v", g.Gaps)
 	}
 	in = healthy()
-	for i := range maxDumps/2 + 1 {
+	for i := range maxDumpBytes/(2*60000) + 1 {
 		r := podRow(fmt.Sprintf("x-%04d", i), fmt.Sprintf("x-%04d", i), data.TriTrue)
+		r.Network.Pod.Phase = strings.Repeat("P", 60000)
 		in.Network.Pods.Rows = append(in.Network.Pods.Rows, r, r)
 	}
 	if g := build(t, in); !exhausted(g, "pods de rede") {
@@ -565,5 +569,245 @@ func TestIdenticalNetworkRowsCountOnce(t *testing.T) {
 	}
 	if g, want := build(t, in), build(t, healthy()); !reflect.DeepEqual(g, want) {
 		t.Fatalf("linhas idênticas mudaram o grafo:\n%v\n%v", names(g), g.Gaps)
+	}
+}
+
+func TestInvalidTargetIsAnIsolatedPlaceholder(t *testing.T) {
+	cases := map[string]func(*appdiag.Target){
+		"UID com quebra":       func(x *appdiag.Target) { x.UID = "dep\nuid" },
+		"UID longo":            func(x *appdiag.Target) { x.UID = strings.Repeat("u", maxUID+1) },
+		"UID com bidi":         func(x *appdiag.Target) { x.UID = "dep\u202e1" },
+		"nome vazio":           func(x *appdiag.Target) { x.Name = "" },
+		"nome longo":           func(x *appdiag.Target) { x.Name = strings.Repeat("n", maxName+1) },
+		"nome com controle":    func(x *appdiag.Target) { x.Name = "check\x1bout" },
+		"namespace vazio":      func(x *appdiag.Target) { x.Namespace = "" },
+		"namespace longo":      func(x *appdiag.Target) { x.Namespace = strings.Repeat("n", maxNamespace+1) },
+		"namespace com espaço": func(x *appdiag.Target) { x.Namespace = "lo ja" },
+		"tipo Job":             func(x *appdiag.Target) { x.Kind = appdiag.KindJob },
+		"tipo vazio":           func(x *appdiag.Target) { x.Kind = "" },
+		"versão hostil":        func(x *appdiag.Target) { x.ResourceVersion = "4\n1" },
+		"pod com UID hostil":   func(x *appdiag.Target) { x.Kind, x.Name, x.UID = appdiag.KindPod, "checkout-a", "pod\na" },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			in := healthy()
+			mutate(&in.App.Target)
+			if in.App.Target.UID == "dep\nuid" {
+				in.App.Controller.UID = in.App.Target.UID
+			}
+			g := build(t, in)
+			if len(g.Nodes) != 1 || len(g.Edges) != 0 || !g.Partial || g.State != appdiag.StateUnknown || !slices.Contains(g.Gaps, "alvo fora do contrato de identidade") {
+				t.Fatalf("%v %+v %v", names(g), g.Edges, g.Gaps)
+			}
+			n := g.Nodes[0]
+			if n.UID != "" || n.State != appdiag.StateUnknown || n.Coverage != appdiag.CoverageUnknown || n.Group() || n.Conflict() || g.Target.UID != "" || g.Target.Session != in.App.Target.Session {
+				t.Fatalf("%+v %+v", n, g.Target)
+			}
+			if appdiag.Sanitize(n.Name) != n.Name || appdiag.Sanitize(n.ID) != n.ID {
+				t.Fatalf("texto hostil no placeholder: %+v", n)
+			}
+		})
+	}
+}
+
+func TestInvalidControllerFallsBackToPlaceholder(t *testing.T) {
+	for name, mutate := range map[string]func(*appdiag.Controller){
+		"UID hostil igual ao alvo": func(c *appdiag.Controller) { c.UID = "dep\nuid" },
+		"mensagem enorme": func(c *appdiag.Controller) {
+			c.Conditions = append(c.Conditions, appdiag.Condition{Type: "Progressing", Message: strings.Repeat("m", MaxItemBytes)})
+		},
+		"tipo Pod":      func(c *appdiag.Controller) { c.Kind = appdiag.KindPod },
+		"versão longa":  func(c *appdiag.Controller) { c.ResourceVersion = strings.Repeat("9", maxVersion+1) },
+		"nome com bidi": func(c *appdiag.Controller) { c.Name = "check\u202eout" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := healthy()
+			c := *in.App.Controller
+			mutate(&c)
+			in.App.Controller = &c
+			g := build(t, in)
+			dep := find(t, g, KindDeployment, "checkout")
+			if dep.State != appdiag.StateUnknown || dep.UID != "dep-1" || !g.Partial || !slices.Contains(g.Gaps, "1 controladores fora do contrato de identidade ou tamanho ignorados") {
+				t.Fatalf("%+v %v", dep, g.Gaps)
+			}
+			for _, n := range g.Nodes {
+				if n.Kind == KindPod || n.Kind == KindReplicaSet {
+					t.Fatalf("controlador inválido associou %+v", n)
+				}
+			}
+		})
+	}
+}
+
+func TestReferenceOrderNeverChangesTheGraph(t *testing.T) {
+	for _, size := range []int{maxReferences + 1, maxRefsPerKind - 1, maxRefsPerKind, maxRefsPerKind + 1, 3 * maxRefsPerKind} {
+		var refs []string
+		for i := range size {
+			refs = append(refs, fmt.Sprintf("s-%03d", i%(maxRefsPerKind-3)))
+		}
+		r := rand.New(rand.NewPCG(uint64(size), 3))
+		var want Graph
+		for k := range 6 {
+			in := healthy()
+			in.Specs[0].Secrets = slices.Clone(refs)
+			r.Shuffle(len(in.Specs[0].Secrets), func(i, j int) {
+				in.Specs[0].Secrets[i], in.Specs[0].Secrets[j] = in.Specs[0].Secrets[j], in.Specs[0].Secrets[i]
+			})
+			g := build(t, in)
+			if !g.Partial || !g.Truncated {
+				t.Fatalf("%d referências sem corte marcado", size)
+			}
+			if k == 0 {
+				want = g
+				continue
+			}
+			if !reflect.DeepEqual(g, want) {
+				t.Fatalf("%d referências: ordem mudou o grafo:\n%v\n%v", size, names(g), names(want))
+			}
+		}
+		if size > maxRefsPerKind {
+			for _, s := range want.Sources {
+				if s.Kind == KindSecret && s.Coverage != appdiag.CoverageUnknown {
+					t.Fatalf("lista recusada sem fonte desconhecida: %+v", s)
+				}
+			}
+			for _, n := range want.Nodes {
+				if n.Kind == KindSecret && n.Name != "checkout-db" {
+					t.Fatalf("lista recusada desenhou %+v", n)
+				}
+			}
+		}
+	}
+}
+
+func TestLargeFieldsAreRejectedBeforeSerializing(t *testing.T) {
+	a := newAdmission(context.Background())
+	r := data.ResourceRow{Ref: data.ResourceMetadataRef{Namespace: "ns", Name: "pod", UID: "uid"}, Network: &data.NetworkFacts{Pod: &data.PodFacts{Phase: strings.Repeat("X", 8<<20)}}}
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	out := a.canonical("pods", []data.ResourceRow{r, r})
+	runtime.ReadMemStats(&after)
+	if used := after.TotalAlloc - before.TotalAlloc; used > 1<<20 || out != nil || a.over["pods"] != 2 {
+		t.Fatalf("duas cópias de 8 MiB alocaram %d bytes; saída %d", used, len(out))
+	}
+	big := strings.Repeat("x", MaxItemBytes)
+	wide := map[string]string{}
+	for i := range MaxItemBytes / 16 {
+		wide[fmt.Sprint(i)] = "v"
+	}
+	for name, mutate := range map[string]func(*Input){
+		"fase de rede":       func(in *Input) { in.Network.Pods.Rows[0].Network.Pod.Phase = big },
+		"mensagem de evento": func(in *Input) { in.App.Events = []appdiag.Event{{Message: big}} },
+		"labels do pod":      func(in *Input) { in.App.Pods[0].Labels = wide },
+		"containers":         func(in *Input) { in.App.Pods[0].Containers = make([]appdiag.Container, MaxItemBytes/64) },
+		"labels do template": func(in *Input) { in.Labels = make(data.Labels, MaxItemBytes/16) },
+		"quota":              func(in *Input) { in.App.Quotas = []appdiag.Quota{{Name: big}} },
+		"limitrange":         func(in *Input) { in.App.Limits = []appdiag.LimitRange{{Name: big}} },
+		"job": func(in *Input) {
+			in.App.Jobs = []appdiag.Controller{{Kind: "Job", Namespace: "loja", Name: "j", Conditions: []appdiag.Condition{{Message: big}}}}
+		},
+		"controlador anterior": func(in *Input) {
+			p := *in.App.Controller
+			p.Images = []appdiag.Image{{Image: big}}
+			in.App.Previous = &p
+		},
+		"service duplicado": func(in *Input) {
+			r := in.Network.Services.Rows[0]
+			r.Network = &data.NetworkFacts{Service: &data.ServiceFacts{Type: big}}
+			in.Network.Services.Rows = append(in.Network.Services.Rows, r)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			in := healthy()
+			mutate(&in)
+			g, bytes := allocated(t, in)
+			rejected := slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.Contains(s, "fora do contrato de identidade ou tamanho") })
+			if !g.Partial || !rejected || bytes > 4<<20 {
+				t.Fatalf("parcial=%v bytes=%d %v", g.Partial, bytes, g.Gaps)
+			}
+		})
+	}
+}
+
+func TestInputByteBudgetFailsClosed(t *testing.T) {
+	in := healthy()
+	phase := strings.Repeat("P", MaxItemBytes-1024)
+	for i := range MaxInputBytes/(MaxItemBytes-1024) + 2 {
+		r := podRow(fmt.Sprintf("x-%05d", i), fmt.Sprintf("x-%05d", i), data.TriTrue)
+		r.Network.Pod.Phase = phase
+		in.Network.Pods.Rows = append(in.Network.Pods.Rows, r)
+	}
+	g := build(t, in)
+	if !g.Partial || !g.Truncated || !slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.HasPrefix(s, "pods de rede: ") }) {
+		t.Fatalf("orçamento de bytes: %v", g.Gaps)
+	}
+}
+
+func TestAdmissionObservesTheContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	in := healthy()
+	for i := range 4 * cancelStride {
+		in.ConfigMaps = append(in.ConfigMaps, Object{Namespace: "outro", Name: fmt.Sprintf("cm-%04d", i)})
+	}
+	a := newAdmission(ctx)
+	a.input(in)
+	if !errors.Is(a.err, context.Canceled) {
+		t.Fatalf("admissão não viu o cancelamento: %v", a.err)
+	}
+	a = newAdmission(ctx)
+	r := data.ResourceRow{Ref: ref("loja", "x", "x")}
+	if a.canonical("x", slices.Repeat([]data.ResourceRow{r}, 2*cancelStride)) != nil || !errors.Is(a.err, context.Canceled) {
+		t.Fatal("serialização não viu o cancelamento")
+	}
+	countdown := &countdown{Context: context.Background()}
+	countdown.left.Store(2)
+	if _, err := Build(countdown, in, now); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Build seguiu depois de cancelado na admissão: %v", err)
+	}
+}
+
+func TestCopyBudgetIgnoresInputOrder(t *testing.T) {
+	in := large(80)
+	for i := range in.App.Pods {
+		in.App.Pods[i].Containers = []appdiag.Container{{Name: strings.Repeat("c", 60000)}}
+		in.App.Pods = append(in.App.Pods, in.App.Pods[i])
+	}
+	want := build(t, in)
+	if !exhausted(want, "cópias da mesma identidade") {
+		t.Fatalf("orçamento de cópias não esgotou: %v", want.Gaps)
+	}
+	r := rand.New(rand.NewPCG(5, 5))
+	for range 4 {
+		r.Shuffle(len(in.App.Pods), func(i, j int) { in.App.Pods[i], in.App.Pods[j] = in.App.Pods[j], in.App.Pods[i] })
+		if g := build(t, in); !reflect.DeepEqual(g, want) {
+			t.Fatal("corte de cópias depende da ordem")
+		}
+	}
+}
+
+func TestOutOfRangeEnumsAreUnknown(t *testing.T) {
+	in := healthy()
+	in.SecretSource.Coverage = appdiag.Coverage(99)
+	in.ConfigSource.Revision = "r\n1"
+	in.App.PodSource.Coverage = appdiag.Coverage(-1)
+	in.Network.Nodes.State = netpath.SetState(42)
+	g := build(t, in)
+	if !g.Partial {
+		t.Fatal(g.Gaps)
+	}
+	for _, s := range g.Sources {
+		switch s.Kind {
+		case KindSecret, KindConfigMap, KindPod, KindNode:
+			if s.Coverage != appdiag.CoverageUnknown {
+				t.Fatalf("%+v", s)
+			}
+		}
+	}
+	for _, want := range []string{"1 fontes de Secrets fora do contrato de identidade ou tamanho ignorados", "1 estados de lista de Nodes fora do contrato de identidade ou tamanho ignorados"} {
+		if !slices.Contains(g.Gaps, want) {
+			t.Fatalf("%q ausente em %v", want, g.Gaps)
+		}
 	}
 }

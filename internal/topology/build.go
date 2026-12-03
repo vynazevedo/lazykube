@@ -24,8 +24,14 @@ func Build(ctx context.Context, in Input, now time.Time) (Graph, error) {
 	if err := ctx.Err(); err != nil {
 		return Graph{}, err
 	}
-	adm := newAdmission()
+	if !validTarget(in.App.Target) {
+		return invalidTarget(in.App.Target), nil
+	}
+	adm := newAdmission(ctx)
 	in = adm.input(in)
+	if adm.err != nil {
+		return Graph{}, adm.err
+	}
 	rep, err := netpath.AccessContext(ctx, in.Network, netTarget(in))
 	if err != nil {
 		return Graph{}, err
@@ -160,10 +166,11 @@ type builder struct {
 	budget    *budget
 	ticks     int
 	truncated bool
+	refused   map[Kind]bool
 }
 
 func newBuilder(ctx context.Context, in Input, rep netpath.Report, diag appdiag.Report, adm *admission) *builder {
-	b := &builder{adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
+	b := &builder{refused: map[Kind]bool{}, adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
 	for _, l := range append(slices.Clone(diag.Path), diag.Conditions...) {
 		for _, e := range l.Evidence {
 			if e.UID == "" {
@@ -328,11 +335,12 @@ func groupBy[T any](bud *budget, items []T, id func(T) string) [][]T {
 		index[k] = len(out)
 		out = append(out, []T{it})
 	}
+	slices.SortFunc(out, func(a, c []T) int { return cmp.Compare(id(a[0]), id(c[0])) })
 	for i, g := range out {
 		if len(g) == 1 {
 			continue
 		}
-		if len(g) > maxCopies || !bud.dump(len(g), "cópias da mesma identidade") {
+		if len(g) > maxCopies || !bud.dump(dumpCost(g), "cópias da mesma identidade") {
 			bud.cut["cópias da mesma identidade"] = true
 			continue
 		}
@@ -354,7 +362,6 @@ func groupBy[T any](bud *budget, items []T, id func(T) string) [][]T {
 		}
 		out[i] = sorted
 	}
-	slices.SortFunc(out, func(a, c []T) int { return cmp.Compare(id(a[0]), id(c[0])) })
 	return out
 }
 
@@ -538,16 +545,22 @@ func (b *builder) services() error {
 	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
 		var selected []string
 		readable := true
+		cost := 0
+		for _, r := range g {
+			if r.Network != nil && r.Network.Service != nil && !r.Network.Truncated {
+				cost += len(keys) * (1 + len(r.Network.Service.Selector))
+			}
+		}
+		if err := b.tick(); err != nil {
+			return err
+		}
+		if !b.budget.charge(cost, "seletores de Service") {
+			return nil
+		}
 		for _, r := range g {
 			if r.Network == nil || r.Network.Service == nil || r.Network.Truncated {
 				readable = false
 				continue
-			}
-			if err := b.tick(); err != nil {
-				return err
-			}
-			if !b.budget.charge(len(keys)*(1+len(r.Network.Service.Selector)), "seletores de Service") {
-				return nil
 			}
 			for _, key := range keys {
 				for _, l := range labels[key] {
@@ -789,13 +802,17 @@ func (b *builder) pdbs() error {
 			state appdiag.State
 		}
 		var hits []hit
+		cost := 0
 		for _, d := range g {
-			if err := b.tick(); err != nil {
-				return err
-			}
-			if !b.budget.charge(len(keys)*(1+selectorSize(d.Selector)), "seletores de PDB") {
-				return nil
-			}
+			cost += len(keys) * (1 + selectorSize(d.Selector))
+		}
+		if err := b.tick(); err != nil {
+			return err
+		}
+		if !b.budget.charge(cost, "seletores de PDB") {
+			return nil
+		}
+		for _, d := range g {
 			for _, key := range keys {
 				for _, p := range b.pods[key] {
 					ok, known := d.Selector.Matches(p.Labels)

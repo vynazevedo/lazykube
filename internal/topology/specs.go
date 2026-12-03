@@ -8,14 +8,15 @@ import (
 	"github.com/vynazevedo/lazykube/internal/data"
 )
 
-func (b *builder) clipRefs(refs []string) ([]string, bool) {
-	cut := len(refs) > maxRefsPerKind
-	if cut {
-		refs = refs[:maxRefsPerKind]
+func (b *builder) clipRefs(k Kind, refs []string) ([]string, bool) {
+	if len(refs) > maxRefsPerKind {
+		b.refused[k] = true
+		return nil, true
 	}
 	if !b.budget.charge(len(refs), "referências de pod") {
 		return nil, true
 	}
+	cut := false
 	out := slices.Clone(refs)
 	slices.Sort(out)
 	out = slices.Compact(out)
@@ -50,6 +51,7 @@ func (b *builder) specs() error {
 	}
 	m := mounter{b: b, ids: map[string]string{}, configs: byName(b.in.ConfigMaps, func(o Object) Object { return o }), secrets: byName(b.in.Secrets, func(o Object) Object { return o }), claims: byName(b.in.Claims, func(c Claim) Object { return c.Object }), nodes: nodes}
 	withSpec := map[string]bool{}
+	clipped := 0
 	for _, g := range groupBy(b.budget, b.in.Specs, func(s PodSpec) string { return identity(s.UID, s.Namespace, s.Name) }) {
 		if err := b.tick(); err != nil {
 			return err
@@ -71,9 +73,9 @@ func (b *builder) specs() error {
 			if s.Node != "" {
 				m.scheduled(pod, s.Node)
 			}
-			cms, cut1 := b.clipRefs(s.ConfigMaps)
-			secs, cut2 := b.clipRefs(s.Secrets)
-			pvcs, cut3 := b.clipRefs(s.Claims)
+			cms, cut1 := b.clipRefs(KindConfigMap, s.ConfigMaps)
+			secs, cut2 := b.clipRefs(KindSecret, s.Secrets)
+			pvcs, cut3 := b.clipRefs(KindPVC, s.Claims)
 			for _, name := range cms {
 				m.mount(pod, KindConfigMap, name, b.in.ConfigSource.Coverage, "spec.volumes ou env")
 			}
@@ -85,9 +87,12 @@ func (b *builder) specs() error {
 			}
 			if cut1 || cut2 || cut3 {
 				b.truncated = true
-				b.gap("pod " + s.Name + " com referências acima do limite")
+				clipped++
 			}
 		}
+	}
+	if clipped > 0 {
+		b.gap(fmt.Sprintf("%d specs de pod com referências acima do limite", clipped))
 	}
 	missing := 0
 	for key := range b.pods {

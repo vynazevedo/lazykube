@@ -200,7 +200,7 @@ func TestReferencesPerPodAreCapped(t *testing.T) {
 			count++
 		}
 	}
-	if count != maxReferences || !slices.Contains(g.Gaps, "pod checkout-a com referências acima do limite") {
+	if count != maxReferences || !slices.Contains(g.Gaps, "1 specs de pod com referências acima do limite") {
 		t.Fatalf("%d ConfigMaps, %v", count, g.Gaps)
 	}
 }
