@@ -13,8 +13,10 @@ client-go, Wails ou tela, e nao le valores de Secret.
   IngressClasses, NetworkPolicies, pods e nodes).
 - `Labels`: labels do template do workload, para o netpath.
 - `Specs`: por pod, `spec.nodeName` e os nomes de ConfigMaps, Secrets e PVCs
-  referenciados. Ate 64 nomes distintos de cada tipo por pod; acima disso o grafo
-  fica `Partial` e `Truncated`. A cobertura de `SpecSource` entra na cobertura das
+  referenciados. Ate 64 nomes distintos de cada tipo por pod, escolhidos sobre a
+  lista inteira ordenada; acima disso o grafo fica `Partial` e `Truncated`. Lista com
+  mais de 256 entradas de um tipo e recusada inteira: nada daquele tipo e desenhado
+  para o pod e a fonte do tipo fica desconhecida. A cobertura de `SpecSource` entra na cobertura das
   fontes de Node, ConfigMap, Secret e PVC: sem specs completas, nao se sabe o que
   falta.
 - `ConfigMaps`, `Secrets`, `Claims`: somente metadados (namespace, nome, UID,
@@ -22,13 +24,29 @@ client-go, Wails ou tela, e nao le valores de Secret.
 
 ## Admissao da entrada
 
-Antes de qualquer trabalho, `Build` filtra cada lista pelo namespace do alvo (nodes
+O alvo e validado antes de tudo: tipo Deployment, StatefulSet, DaemonSet ou Pod,
+namespace e nome no contrato abaixo, UID e resourceVersion validos. Alvo invalido
+devolve um grafo com um so no indeterminado, sem UID, sem arestas, `Partial` e a
+lacuna "alvo fora do contrato de identidade"; netpath e appdiag nem rodam. O
+controlador (e o anterior) passa pelo mesmo contrato e pelo teto de tamanho;
+invalido e descartado e o workload vira o no indeterminado da associacao.
+
+Antes de qualquer outro trabalho, `Build` filtra cada lista pelo namespace do alvo (nodes
 e IngressClasses nao tem namespace) e valida a identidade de cada item: nome nao
 vazio, ate 253 bytes (namespace ate 63), UID ate 128 bytes, sem espaco, controle,
 formatacao Unicode, `/` ou `:` (o que tambem o mantem igual ao texto sanitizado). Item fora do
-contrato e descartado e conta como lacuna; o grafo fica `Partial`. Lista com mais
-de `MaxInputRows` itens no namespace nao e lida: a fonte vira desconhecida e o grafo
-fica `Partial` e `Truncated`.
+contrato e descartado e conta como lacuna; o grafo fica `Partial`. Toda lista que
+entra em appdiag ou netpath passa por aqui, inclusive eventos, Jobs, quotas e
+LimitRanges.
+
+Tamanho tambem faz parte do contrato. Cada item e medido por uma caminhada limitada
+(strings, slices e mapas aninhados) que para ao passar de `MaxItemBytes` (64 KiB);
+item maior e descartado sem ser serializado. A soma dos itens admitidos tem teto de
+`MaxInputBytes` (64 MiB); lista com mais de `MaxInputRows` itens no namespace ou que
+estoura a soma nao e lida: a fonte vira desconhecida e o grafo fica `Partial` e
+`Truncated`. Cobertura fora do enum, revisao de fonte fora do contrato e estado de
+lista do netpath desconhecido viram desconhecidos, com lacuna. A admissao consulta o
+contexto a cada 256 itens, inclusive ao contar e ao serializar.
 
 O ID de um no e `kind|namespace|identidade`, cada parte com `strconv.QuoteToASCII`
 sobre o valor bruto. O escape e reversivel, entao identidades distintas nunca
@@ -38,8 +56,10 @@ para desenhar e ligar arestas, nao para autorizar acao.
 ## Orcamento de trabalho
 
 Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado
-antes de crescer: pares seletor e pod de Services e PDBs, referencias de pod,
-serializacoes para comparar copias (`maxDumps`), copias por identidade
+antes de crescer: pares seletor e pod de Services e PDBs (cobrados por grupo de
+copias, antes de avaliar qualquer copia), referencias de pod, bytes serializados para
+comparar copias (`maxDumpBytes`, 8 MiB, medidos antes de serializar e gastos em ordem
+de identidade, nunca de chegada), copias por identidade
 (`maxCopies`), nos e arestas intermediarios (16 vezes os limites de saida). Ao
 esgotar, a fase para de forma deterministica e o grafo fica `Partial` e `Truncated`
 com a lacuna "orcamento de trabalho esgotado em ...". Copias acima do teto nao sao
