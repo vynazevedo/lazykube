@@ -157,9 +157,10 @@ type Facts struct {
 }
 
 type projection struct {
-	kind    Kind
-	uid     string
-	name    string
-	facts   Facts
-	omitted Omission
+	kind      Kind
+	uid       string
+	namespace string
+	name      string
+	facts     Facts
+	omitted   Omission
 }

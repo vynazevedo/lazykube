@@ -57,6 +57,8 @@ func (c Change) Summary() string {
 	switch {
 	case c.Op == OpGap:
 		return "lacuna: remocao sem identidade completa, nada foi inferido"
+	case c.Op == OpPause:
+		return "gravacao pausada: mudancas seguintes nao registradas"
 	case c.Op == OpDelete:
 		return "removido (evento de remocao observado)"
 	case c.First:
@@ -85,13 +87,10 @@ func (j *Journal) Changes(limit int) []Change {
 	limit = min(limit, MaxPage)
 	out := make([]Change, 0, min(max(limit, 0), j.count))
 	for i := j.count - 1; i >= 0 && len(out) < limit; i-- {
-		r := j.record(i)
+		r := j.record(int32(i))
 		c := Change{Seq: r.Seq, At: r.At, Kind: r.Kind, Object: r.Object, Op: r.Op, Omitted: r.Omitted}
-		if o, ok := j.objects[r.Object]; ok && r.Op != OpGap {
-			c.Label = o.name
-			if c.Label == "" {
-				c.Label = r.Kind.String() + "#" + strconv.Itoa(o.alias)
-			}
+		if r.ref >= 0 {
+			c.Label = j.object(r.ref).label()
 		}
 		if r.Op == OpUpsert {
 			if r.prev < 0 || j.record(r.prev).Op == OpDelete {

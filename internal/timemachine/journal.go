@@ -1,9 +1,12 @@
 package timemachine
 
 import (
+	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
-	"strings"
+	"math"
+	"strconv"
 	"sync"
 	"time"
 	"unsafe"
@@ -15,17 +18,21 @@ import (
 var (
 	ErrPaused      = errors.New("timemachine: gravacao pausada pelo orcamento de memoria")
 	ErrBudgetSmall = errors.New("timemachine: orcamento de memoria abaixo do minimo")
+	ErrClosed      = errors.New("timemachine: historico encerrado")
 )
 
 const (
 	DefaultBudget = 64 << 20
 	chunkRecords  = 256
+	chunkObjects  = 64
 	maxUID        = 128
 	maxName       = 63 + 1 + 253
-	mapOverhead   = 96
 	MaxPage       = 64
 	maxFields     = 16
 	fieldText     = 64
+	macCost       = 1 << 10
+	pointerCost   = int64(unsafe.Sizeof(uintptr(0)))
+	kindSlots     = int(KindNamespace) + 1
 )
 
 type Clock interface{ Now() time.Time }
@@ -40,7 +47,22 @@ const (
 	OpUpsert Op = iota + 1
 	OpDelete
 	OpGap
+	OpPause
 )
+
+type PauseReason uint8
+
+const (
+	PauseNone PauseReason = iota
+	PauseBudget
+	PauseIdentity
+	PauseWaiting
+	PauseClosed
+)
+
+func (r PauseReason) String() string {
+	return [...]string{"", "orcamento de memoria", "tabela de identidade no limite", "aguardando liberar o historico anterior", "historico encerrado"}[min(r, PauseClosed)]
+}
 
 type Record struct {
 	Seq     uint64
@@ -50,30 +72,81 @@ type Record struct {
 	Op      Op
 	Facts   Facts
 	Omitted Omission
-	prev    int
+	ref     int32
+	prev    int32
 }
 
 type object struct {
-	kind  Kind
-	alias int
-	last  int
-	name  string
+	id      ObjectID
+	kind    Kind
+	uidLen  uint8
+	nameLen uint16
+	alias   int32
+	last    int32
+	uid     [maxUID]byte
+	name    [maxName]byte
+}
+
+func (o *object) hasUID(uid string) bool {
+	return string(o.uid[:o.uidLen]) == uid
+}
+
+func (o *object) sameName(p projection) bool {
+	n := len(p.name)
+	if p.namespace != "" {
+		n += len(p.namespace) + 1
+	}
+	if n != int(o.nameLen) {
+		return false
+	}
+	if p.namespace == "" {
+		return string(o.name[:n]) == p.name
+	}
+	ns := len(p.namespace)
+	return string(o.name[:ns]) == p.namespace && o.name[ns] == '/' && string(o.name[ns+1:n]) == p.name
+}
+
+func (o *object) rename(p projection) {
+	if p.name == "" || o.sameName(p) {
+		return
+	}
+	n := 0
+	if p.namespace != "" {
+		n = copy(o.name[:], p.namespace)
+		o.name[n] = '/'
+		n++
+	}
+	n += copy(o.name[n:], p.name)
+	o.nameLen = uint16(n)
+}
+
+func (o *object) label() string {
+	if o.nameLen == 0 {
+		return o.kind.String() + "#" + strconv.Itoa(int(o.alias))
+	}
+	return string(o.name[:o.nameLen])
 }
 
 type Options struct {
 	Budget    int64
+	Ledger    *Ledger
 	Synthetic bool
 }
 
 type Usage struct {
 	Budget      int64
 	Used        int64
+	Peak        int64
+	Classes     Cost
+	Warning     bool
 	Records     int
 	Objects     int
 	Synthetic   bool
 	Paused      bool
 	PausedAt    time.Time
+	Reason      PauseReason
 	Dropped     uint64
+	DroppedBy   [kindSlots]uint64
 	Forbidden   uint64
 	Unsupported uint64
 	Invalid     uint64
@@ -84,45 +157,110 @@ type Journal struct {
 	clock     Clock
 	proj      projector
 	synthetic bool
-	budget    int64
-	used      int64
+	ledger    *Ledger
+	account   *Account
 	seq       uint64
-	ids       map[string]ObjectID
-	objects   map[ObjectID]*object
-	aliases   map[Kind]int
+	ids       idTable
+	objects   []*[chunkObjects]object
+	nobjects  int
+	aliases   [kindSlots]int32
 	chunks    []*[chunkRecords]Record
 	count     int
+	lossSpent bool
 	paused    bool
 	pausedAt  time.Time
-	dropped   uint64
+	reason    PauseReason
+	closed    bool
+	dropped   [kindSlots]uint64
 	refused   [3]uint64
 }
 
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
-	objectCost      = int64(unsafe.Sizeof(object{})+2*unsafe.Sizeof(ObjectID{})) + maxUID + maxName + 2*mapOverhead
+	objectChunkCost = int64(unsafe.Sizeof([chunkObjects]object{}))
 	changeCost      = int64(unsafe.Sizeof(Change{})) + maxName + maxFields*(int64(unsafe.Sizeof(FieldChange{}))+2*fieldText)
 	readReserve     = max(MaxPage*changeCost, MaxPage*int64(unsafe.Sizeof(Record{})))
+	workCost        = int64(unsafe.Sizeof(projector{})) + macCost
+	lossCost        = recordChunkCost
 )
 
-func MinBudget() int64 { return readReserve + recordChunkCost + objectCost }
+func indexes(limit int64) (int, int) {
+	return int(limit/recordChunkCost) + 1, int(limit/objectChunkCost) + 1
+}
+
+func openCost(limit int64) Cost {
+	records, objects := indexes(limit)
+	return Cost{
+		ClassRecords: int64(records) * pointerCost,
+		ClassObjects: int64(objects) * pointerCost,
+		ClassRead:    readReserve,
+		ClassWork:    workCost,
+		ClassLoss:    lossCost,
+	}
+}
+
+func firstUseCost() int64 {
+	step, _ := stepCost(firstStep)
+	return recordChunkCost + objectChunkCost + step
+}
+
+func MinBudget() int64 {
+	limit := MeasureAllowance + firstUseCost()
+	for range 4 {
+		open, _ := openCost(limit).sum()
+		limit = MeasureAllowance + firstUseCost() + open
+	}
+	return limit
+}
 
 func NewJournal(clock Clock, opts Options) (*Journal, error) {
 	if clock == nil {
 		return nil, ErrInvalid
 	}
-	budget := opts.Budget
-	if budget == 0 {
-		budget = DefaultBudget
+	ledger := opts.Ledger
+	if ledger == nil {
+		budget := opts.Budget
+		if budget == 0 {
+			budget = DefaultBudget
+		}
+		if budget < MinBudget() {
+			return nil, ErrBudgetSmall
+		}
+		var err error
+		if ledger, err = NewLedger(budget); err != nil {
+			return nil, err
+		}
 	}
-	if budget < MinBudget() {
-		return nil, ErrBudgetSmall
-	}
-	j := &Journal{clock: clock, synthetic: opts.Synthetic, budget: budget, used: readReserve, ids: make(map[string]ObjectID), objects: make(map[ObjectID]*object), aliases: make(map[Kind]int)}
+	j := &Journal{clock: clock, synthetic: opts.Synthetic, ledger: ledger, account: ledger.Open()}
 	if _, err := rand.Read(j.proj.key[:]); err != nil {
 		return nil, err
 	}
+	var sip [16]byte
+	if _, err := rand.Read(sip[:]); err != nil {
+		return nil, err
+	}
+	key := sipKey{binary.LittleEndian.Uint64(sip[:8]), binary.LittleEndian.Uint64(sip[8:])}
+	j.ids = idTable{hash: func(s string) uint64 { return siphash(key, s) }, match: j.matches}
+	r, err := j.account.Reserve(openCost(ledger.limit))
+	if err != nil {
+		j.paused, j.pausedAt, j.reason = true, clock.Now(), PauseWaiting
+		return j, nil
+	}
+	defer r.Rollback()
+	records, objects := indexes(ledger.limit)
+	j.chunks = make([]*[chunkRecords]Record, 0, records)
+	j.objects = make([]*[chunkObjects]object, 0, objects)
+	j.proj.ready()
+	r.Commit()
 	return j, nil
+}
+
+func (j *Journal) matches(ref int32, uid string) bool {
+	return j.object(ref).hasUID(uid)
+}
+
+func (j *Journal) object(ref int32) *object {
+	return &j.objects[ref/chunkObjects][ref%chunkObjects]
 }
 
 func (j *Journal) Upsert(obj any) error {
@@ -168,104 +306,178 @@ func hasMetadata(obj any) bool {
 func (j *Journal) refuse(err error) error {
 	switch {
 	case errors.Is(err, ErrForbidden):
-		j.refused[0]++
+		j.refused[0] = saturate(j.refused[0])
 	case errors.Is(err, ErrUnsupported):
-		j.refused[1]++
+		j.refused[1] = saturate(j.refused[1])
 	default:
-		j.refused[2]++
+		j.refused[2] = saturate(j.refused[2])
 	}
 	return err
 }
 
-func (j *Journal) observe(op Op, p projection) error {
+func saturate(n uint64) uint64 {
+	if n == math.MaxUint64 {
+		return n
+	}
+	return n + 1
+}
+
+func (j *Journal) stopped(kind Kind) error {
+	if j.closed {
+		j.drop(kind)
+		return ErrClosed
+	}
 	if j.paused {
-		j.dropped++
+		j.drop(kind)
 		return ErrPaused
 	}
-	id, known := j.ids[p.uid]
-	var o *object
+	return nil
+}
+
+func (j *Journal) drop(kind Kind) {
+	i := int(kind)
+	if i >= kindSlots {
+		i = int(KindUnknown)
+	}
+	j.dropped[i] = saturate(j.dropped[i])
+}
+
+func (j *Journal) observe(op Op, p projection) error {
+	if err := j.stopped(p.kind); err != nil {
+		return err
+	}
+	ref, known := j.ids.lookup(p.uid)
 	if known {
-		o = j.objects[id]
+		o := j.object(ref)
 		last := j.record(o.last)
 		if last.Op == op && last.Facts == p.facts && last.Omitted == p.omitted && o.kind == p.kind && p.omitted&OmitTruncated == 0 {
-			if p.name != "" && p.name != o.name {
-				o.name = strings.Clone(p.name)
-			}
+			o.rename(p)
 			return nil
 		}
 	}
-	cost := int64(0)
-	if !known {
-		cost += objectCost
+	var cost Cost
+	if !known && j.nobjects%chunkObjects == 0 {
+		cost[ClassObjects] = objectChunkCost
 	}
 	if j.count%chunkRecords == 0 {
-		cost += recordChunkCost
+		cost[ClassRecords] = recordChunkCost
 	}
-	if j.used+cost > j.budget {
-		j.pause()
-		return ErrPaused
+	if (cost[ClassObjects] > 0 && len(j.objects) == cap(j.objects)) || (cost[ClassRecords] > 0 && len(j.chunks) == cap(j.chunks)) {
+		return j.pause(PauseBudget, p.kind)
 	}
+	r, err := j.account.Reserve(cost)
+	if err != nil {
+		return j.pause(PauseBudget, p.kind)
+	}
+	defer r.Rollback()
+	var id ObjectID
 	if !known {
 		if _, err := rand.Read(id[:]); err != nil {
-			j.pause()
-			return ErrPaused
+			return j.pause(PauseBudget, p.kind)
+		}
+		ref = int32(j.nobjects)
+		switch err := j.ids.admit(j.account, p.uid, ref); {
+		case errors.Is(err, errTableFull):
+			return j.pause(PauseIdentity, p.kind)
+		case err != nil:
+			return j.pause(PauseBudget, p.kind)
+		}
+		if cost[ClassObjects] > 0 {
+			j.objects = append(j.objects, new([chunkObjects]object))
 		}
 		j.aliases[p.kind]++
-		o = &object{kind: p.kind, alias: j.aliases[p.kind], last: -1}
-		j.ids[strings.Clone(p.uid)] = id
-		j.objects[id] = o
+		o := j.object(ref)
+		*o = object{id: id, kind: p.kind, alias: j.aliases[p.kind], last: -1}
+		o.uidLen = uint8(copy(o.uid[:], p.uid))
+		j.nobjects++
 	}
-	if p.name != "" && p.name != o.name {
-		o.name = strings.Clone(p.name)
-	}
-	if j.count%chunkRecords == 0 {
+	o := j.object(ref)
+	o.rename(p)
+	if cost[ClassRecords] > 0 {
 		j.chunks = append(j.chunks, new([chunkRecords]Record))
 	}
-	j.used += cost
+	r.Commit()
 	j.seq++
-	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Object: id, Kind: p.kind, Op: op, Facts: p.facts, Omitted: p.omitted, prev: o.last}
-	o.last = j.count
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Object: o.id, Kind: p.kind, Op: op, Facts: p.facts, Omitted: p.omitted, ref: ref, prev: o.last}
+	o.last = int32(j.count)
 	j.count++
 	return nil
 }
 
 func (j *Journal) gap() error {
-	if j.paused {
-		j.dropped++
-		return ErrPaused
+	if err := j.stopped(KindUnknown); err != nil {
+		return err
 	}
-	cost := int64(0)
+	var cost Cost
 	if j.count%chunkRecords == 0 {
-		cost = recordChunkCost
+		if len(j.chunks) == cap(j.chunks) {
+			return j.pause(PauseBudget, KindUnknown)
+		}
+		cost[ClassRecords] = recordChunkCost
 	}
-	if j.used+cost > j.budget {
-		j.pause()
-		return ErrPaused
+	r, err := j.account.Reserve(cost)
+	if err != nil {
+		return j.pause(PauseBudget, KindUnknown)
 	}
-	if cost > 0 {
+	if cost[ClassRecords] > 0 {
 		j.chunks = append(j.chunks, new([chunkRecords]Record))
 	}
-	j.used += cost
+	r.Commit()
 	j.seq++
-	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Op: OpGap, prev: -1}
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Op: OpGap, ref: -1, prev: -1}
 	j.count++
 	return nil
 }
 
-func (j *Journal) pause() {
-	j.paused, j.pausedAt = true, j.clock.Now()
-	j.dropped++
+func (j *Journal) pause(reason PauseReason, kind Kind) error {
+	j.paused, j.pausedAt, j.reason = true, j.clock.Now(), reason
+	j.drop(kind)
+	if j.count%chunkRecords == 0 {
+		if j.lossSpent || len(j.chunks) == cap(j.chunks) {
+			return ErrPaused
+		}
+		j.lossSpent = true
+		j.chunks = append(j.chunks, new([chunkRecords]Record))
+	}
+	j.seq++
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.pausedAt, Op: OpPause, ref: -1, prev: -1}
+	j.count++
+	return ErrPaused
 }
 
 func (j *Journal) slot(i int) *Record {
 	return &j.chunks[i/chunkRecords][i%chunkRecords]
 }
 
-func (j *Journal) record(i int) Record {
+func (j *Journal) record(i int32) Record {
 	if i < 0 {
 		return Record{}
 	}
-	return *j.slot(i)
+	return *j.slot(int(i))
+}
+
+func (j *Journal) Close(ctx context.Context) error {
+	j.mu.Lock()
+	closed := j.closed
+	j.mu.Unlock()
+	if closed {
+		return nil
+	}
+	if err := j.ledger.beginClose(ctx); err != nil {
+		return err
+	}
+	defer j.ledger.endClose()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return nil
+	}
+	j.closed, j.paused, j.reason = true, true, PauseClosed
+	j.pausedAt = j.clock.Now()
+	j.chunks, j.objects, j.ids.entries = nil, nil, nil
+	j.count, j.nobjects, j.ids.live, j.ids.dead = 0, 0, 0, 0
+	j.account.close()
+	return nil
 }
 
 func (j *Journal) Records(from, limit int) []Record {
@@ -275,7 +487,7 @@ func (j *Journal) Records(from, limit int) []Record {
 	n := min(max(limit, 0), MaxPage, max(j.count-from, 0))
 	out := make([]Record, n)
 	for i := range out {
-		out[i] = j.record(from + i)
+		out[i] = j.record(int32(from + i))
 	}
 	return out
 }
@@ -283,5 +495,16 @@ func (j *Journal) Records(from, limit int) []Record {
 func (j *Journal) Usage() Usage {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	return Usage{Budget: j.budget, Used: j.used, Records: j.count, Objects: len(j.objects), Synthetic: j.synthetic, Paused: j.paused, PausedAt: j.pausedAt, Dropped: j.dropped, Forbidden: j.refused[0], Unsupported: j.refused[1], Invalid: j.refused[2]}
+	classes, used, peak := j.account.snapshot()
+	budget := j.ledger.limit - MeasureAllowance
+	u := Usage{Budget: budget, Used: used, Peak: peak, Classes: classes, Warning: used >= budget/5*4, Records: j.count, Objects: j.nobjects, Synthetic: j.synthetic,
+		Paused: j.paused, PausedAt: j.pausedAt, Reason: j.reason, DroppedBy: j.dropped, Forbidden: j.refused[0], Unsupported: j.refused[1], Invalid: j.refused[2]}
+	for _, n := range j.dropped {
+		if u.Dropped > math.MaxUint64-n {
+			u.Dropped = math.MaxUint64
+			break
+		}
+		u.Dropped += n
+	}
+	return u
 }

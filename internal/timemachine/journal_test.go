@@ -2,6 +2,7 @@ package timemachine
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -123,7 +124,7 @@ func TestInvalidIdentityStoresNothing(t *testing.T) {
 	if err := j.Delete(testPod("web-0", "a b", 0)); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Invalid != 2 || u.Used != readReserve {
+	if u := j.Usage(); u.Records != 0 || u.Objects != 0 || u.Invalid != 2 || u.Used != openUsed(j) {
 		t.Fatalf("%+v", u)
 	}
 }
@@ -131,7 +132,8 @@ func TestInvalidIdentityStoresNothing(t *testing.T) {
 func TestUnsafeNamesFallBackToAliases(t *testing.T) {
 	j := newTestJournal(t, 0)
 	mustUpsert(t, j, testPod("bad\x1b]8;;evil\x07", "uid-a", 0), testPod("ok", "uid-b", 0), testDeploy("uid-c", 1, "i"))
-	j.objects[j.ids["uid-c"]].name = ""
+	ref, _ := j.ids.lookup("uid-c")
+	j.object(ref).nameLen = 0
 	labels := map[string]bool{}
 	for _, c := range j.Changes(10) {
 		labels[c.Label] = true
@@ -204,11 +206,14 @@ func TestBudgetIsCheckedBeforeAllocating(t *testing.T) {
 	j := newTestJournal(t, MinBudget())
 	mustUpsert(t, j, testPod("a", "uid-a", 0))
 	before := j.Usage()
-	if before.Used != MinBudget() {
+	if before.Used != MinBudget()-MeasureAllowance || before.Used != before.Budget {
 		t.Fatal(before)
 	}
+	for i := 1; i < chunkObjects; i++ {
+		mustUpsert(t, j, testPod("p", fmt.Sprintf("uid-%d", i), 0))
+	}
 	if err := j.Upsert(testPod("b", "uid-b", 0)); !errors.Is(err, ErrPaused) {
-		t.Fatal(err)
+		t.Fatal("the object past the first block needs a block the budget does not have", err)
 	}
 	if err := j.Upsert(testPod("a", "uid-a", 1)); !errors.Is(err, ErrPaused) {
 		t.Fatal("paused stays paused", err)
@@ -217,11 +222,12 @@ func TestBudgetIsCheckedBeforeAllocating(t *testing.T) {
 		t.Fatal(err)
 	}
 	u := j.Usage()
-	if !u.Paused || u.Dropped != 3 || u.Used != before.Used || u.Records != 1 || u.Objects != 1 || len(j.ids) != 1 || u.PausedAt.IsZero() {
+	if !u.Paused || u.Reason != PauseBudget || u.Dropped != 3 || u.DroppedBy[KindPod] != 2 || u.DroppedBy[KindUnknown] != 1 || u.Used != before.Used || u.Records != chunkObjects+1 || u.Objects != chunkObjects || j.ids.live != chunkObjects || u.PausedAt.IsZero() {
 		t.Fatalf("%+v", u)
 	}
-	if allRecords(j)[0].Facts.Restarts != 0 {
-		t.Fatal("the recorded history is never overwritten to make room")
+	records := allRecords(j)
+	if records[0].Facts.Restarts != 0 || records[len(records)-1].Op != OpPause {
+		t.Fatal("the recorded history is never overwritten to make room, and the pause is recorded")
 	}
 }
 
@@ -233,8 +239,8 @@ func TestBudgetCoversNewChunks(t *testing.T) {
 	if err := j.Upsert(testPod("a", "uid-a", 9999)); !errors.Is(err, ErrPaused) {
 		t.Fatal(err)
 	}
-	if u := j.Usage(); len(j.chunks) != 1 || u.Records != chunkRecords || u.Used > u.Budget {
-		t.Fatalf("%+v chunks=%d", u, len(j.chunks))
+	if u := j.Usage(); len(j.chunks) != 2 || !j.lossSpent || u.Records != chunkRecords+1 || u.Used > u.Budget || u.Classes[ClassLoss] != lossCost {
+		t.Fatalf("the pause record uses the block reserved for loss: %+v chunks=%d", u, len(j.chunks))
 	}
 	g := newTestJournal(t, MinBudget())
 	mustUpsert(t, g, testPod("a", "uid-a", 0))
@@ -243,13 +249,13 @@ func TestBudgetCoversNewChunks(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := g.Delete(cache.DeletedFinalStateUnknown{}); !errors.Is(err, ErrPaused) || len(g.chunks) != 1 {
+	if err := g.Delete(cache.DeletedFinalStateUnknown{}); !errors.Is(err, ErrPaused) || len(g.chunks) != 2 {
 		t.Fatal("gaps respect the budget too", err)
 	}
 }
 
 func TestUsedNeverExceedsBudget(t *testing.T) {
-	budget := MinBudget() + 3*objectCost + recordChunkCost
+	budget := MinBudget() + recordChunkCost
 	j := newTestJournal(t, budget)
 	for i := range 2000 {
 		_ = j.Upsert(testPod("p", "uid-"+strings.Repeat("x", i%7), int32(i)))

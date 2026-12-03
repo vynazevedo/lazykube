@@ -1,0 +1,222 @@
+package timemachine
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"math"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+func worstPod(i int) *corev1.Pod {
+	pod := manyContainers(maxImages, func(k int) string { return fmt.Sprintf("%s-%04d-%02d", strings.Repeat("i", maxImageBytes-8), i, k) })
+	pod.Namespace = strings.Repeat("n", 63)
+	pod.Name = fmt.Sprintf("%s-%08d", strings.Repeat("p", 244), i)
+	pod.UID = types.UID(fmt.Sprintf("%s-%08d", strings.Repeat("u", 119), i))
+	for range maxConditions {
+		pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: "Other", Status: corev1.ConditionTrue})
+	}
+	return pod
+}
+
+func TestWorstCaseProjectionAllocatesNothing(t *testing.T) {
+	var p projector
+	p.ready()
+	pod := worstPod(1)
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "n", UID: "u"}, Status: corev1.NodeStatus{
+		Capacity: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("8"), corev1.ResourceMemory: resource.MustParse("32Gi")}}}
+	for name, obj := range map[string]any{"pod": pod, "node": node} {
+		if n := testing.AllocsPerRun(50, func() { _, _ = p.project(obj) }); n != 0 {
+			t.Fatalf("%s: the worker projection allocates %v times; its work budget would not cover it", name, n)
+		}
+	}
+	if got, _ := p.project(pod); got.omitted&OmitCutImages != 0 || got.facts.Image == ([8]byte{}) {
+		t.Fatal("the worst case is inside the limits and hashed", got.omitted)
+	}
+	for _, e := range p.scan.entries {
+		if e.name != "" || e.image != "" {
+			t.Fatal("the worker keeps no reference to the source after a projection")
+		}
+	}
+}
+
+func TestMacStateFitsItsWorkBudget(t *testing.T) {
+	var before, after runtime.MemStats
+	const n = 64
+	held := make([]any, n)
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range held {
+		held[i] = hmac.New(sha256.New, make([]byte, 32))
+	}
+	runtime.ReadMemStats(&after)
+	runtime.KeepAlive(held)
+	if per := (after.TotalAlloc - before.TotalAlloc) / n; per > macCost {
+		t.Fatalf("the HMAC state takes %d bytes, the work budget charges %d", per, macCost)
+	}
+	j := newTestJournal(t, 0)
+	if u := j.Usage(); u.Classes[ClassWork] != workCost || u.Classes[ClassLoss] != lossCost {
+		t.Fatal(u.Classes)
+	}
+}
+
+func TestLossCountersSaturate(t *testing.T) {
+	j := newTestJournal(t, MinBudget())
+	j.mu.Lock()
+	j.paused = true
+	j.dropped[KindPod] = math.MaxUint64 - 1
+	j.dropped[KindNode] = 5
+	j.refused[0] = math.MaxUint64
+	j.mu.Unlock()
+	for range 3 {
+		_ = j.Upsert(testPod("a", "uid-a", 0))
+	}
+	_ = j.Upsert(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", UID: "u"}})
+	u := j.Usage()
+	if u.DroppedBy[KindPod] != math.MaxUint64 || u.Dropped != math.MaxUint64 || u.Forbidden != math.MaxUint64 {
+		t.Fatalf("%+v", u)
+	}
+	if saturate(math.MaxUint64) != math.MaxUint64 || saturate(1) != 2 {
+		t.Fatal("saturate")
+	}
+	j.drop(Kind(200))
+	if j.dropped[KindUnknown] != 1 {
+		t.Fatal("an unknown kind is counted as other, never by its value")
+	}
+}
+
+func TestCollidingIdentitiesPauseWithoutLosingHistory(t *testing.T) {
+	for _, tc := range []struct {
+		budget int64
+		reason PauseReason
+	}{
+		{64 << 20, PauseIdentity},
+		{MinBudget() + 4*objectChunkCost, PauseBudget},
+	} {
+		j := newTestJournal(t, tc.budget)
+		j.ids.hash = func(string) uint64 { return 3 }
+		var err error
+		n := 0
+		for ; n < 1000; n++ {
+			if err = j.Upsert(testPod("p", fmt.Sprintf("uid-%d", n), 0)); err != nil {
+				break
+			}
+		}
+		u := j.Usage()
+		if !errors.Is(err, ErrPaused) || u.Reason != tc.reason || u.Objects != n || u.Used > u.Budget {
+			t.Fatalf("%d objects, %v: %+v", n, err, u)
+		}
+		if tc.reason == PauseIdentity && (n != probeLimit || j.ids.capacity() != lastStep || u.Classes[ClassIdentity] != int64(lastStep)*entryCost) {
+			t.Fatal(n, j.ids.capacity())
+		}
+		for i := range n {
+			if _, ok := j.ids.lookup(fmt.Sprintf("uid-%d", i)); !ok {
+				t.Fatal("a refused identity loses nothing already recorded", i)
+			}
+		}
+		if records := allRecords(j); len(records) != n+1 || records[n].Op != OpPause {
+			t.Fatal(len(records))
+		}
+	}
+}
+
+func TestCloseGivesBackTheWholeSession(t *testing.T) {
+	l := testLedger(t, 8<<20)
+	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		mustUpsert(t, j, testPod("p", fmt.Sprintf("uid-%d", i), 0))
+	}
+	if l.Usage().Used <= MeasureAllowance {
+		t.Fatal("charged")
+	}
+	other, err := NewJournal(fixedClock(), Options{Ledger: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := other.account.Reserve(Cost{ClassRecords: l.Usage().Limit - l.Usage().Used})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Commit()
+	waiting, err := NewJournal(fixedClock(), Options{Ledger: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u := waiting.Usage(); !u.Paused || u.Reason != PauseWaiting || u.Used != 0 {
+		t.Fatalf("a session without room for its fixed reservations starts paused: %+v", u)
+	}
+	if err := waiting.Upsert(testPod("p", "uid-w", 0)); !errors.Is(err, ErrPaused) {
+		t.Fatal(err)
+	}
+	held := l.Usage().Used
+	if err := j.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	u := j.Usage()
+	if u.Used != 0 || u.Records != 0 || u.Objects != 0 || u.Reason != PauseClosed || l.Usage().Used >= held || l.Usage().Closing {
+		t.Fatalf("%+v %+v", u, l.Usage())
+	}
+	if err := j.Upsert(testPod("p", "uid-0", 1)); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	if err := j.Delete(testPod("p", "uid-0", 1)); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+	if err := other.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := waiting.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if l.Usage().Used != MeasureAllowance {
+		t.Fatal(l.Usage())
+	}
+}
+
+func TestCloseWaitsForAnotherSessionClosing(t *testing.T) {
+	l := testLedger(t, 8<<20)
+	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.beginClose(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := j.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("a second session waits for the one already closing", err)
+	}
+	if j.Usage().Reason == PauseClosed {
+		t.Fatal("a close that never started changes nothing")
+	}
+	l.endClose()
+	if err := j.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPauseReasons(t *testing.T) {
+	for r := PauseNone; r <= PauseClosed+1; r++ {
+		_ = r.String()
+	}
+	if PauseWaiting.String() != "aguardando liberar o historico anterior" || PauseReason(99).String() != PauseClosed.String() {
+		t.Fatal(PauseWaiting.String())
+	}
+}

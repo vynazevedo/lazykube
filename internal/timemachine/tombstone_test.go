@@ -22,7 +22,7 @@ func TestUnsupportedTombstoneIsCountedNotGap(t *testing.T) {
 	} {
 		j := newTestJournal(t, 0)
 		err := j.Delete(cache.DeletedFinalStateUnknown{Key: "ns/x", Obj: obj})
-		if u := j.Usage(); !errors.Is(err, ErrUnsupported) || u.Records != 0 || u.Unsupported != 1 || u.Used != readReserve {
+		if u := j.Usage(); !errors.Is(err, ErrUnsupported) || u.Records != 0 || u.Unsupported != 1 || u.Used != openUsed(j) {
 			t.Fatalf("%T: %v %+v", obj, err, u)
 		}
 	}
