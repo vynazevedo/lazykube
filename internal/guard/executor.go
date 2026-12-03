@@ -119,13 +119,17 @@ func (e *Executor) Unfinished() []string {
 }
 
 func (e *Executor) dispatch(send func() error) error {
-	e.dispatchMu.Lock()
-	err := send()
-	e.dispatchMu.Unlock()
+	err := e.serialized(send)
 	if e.afterDispatch != nil {
 		e.afterDispatch()
 	}
 	return err
+}
+
+func (e *Executor) serialized(send func() error) error {
+	e.dispatchMu.Lock()
+	defer e.dispatchMu.Unlock()
+	return send()
 }
 
 func (e *Executor) Dispatch(id string) Dispatch {
