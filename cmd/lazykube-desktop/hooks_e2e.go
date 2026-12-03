@@ -54,6 +54,10 @@ func guardInstalled() {
 	e2eLog("E2E-GUARD")
 }
 
+func profileReady(dir string) {
+	e2eLog("E2E-PROFILE %s", dir)
+}
+
 func afterReady(app *application.App, win *application.WebviewWindow) {
 	report := func(uri string) {
 		e2eLog("E2E-BLOCKED %s", uri)

@@ -78,6 +78,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	profile, err := isolateProfile()
+	if err != nil {
+		return err
+	}
+	defer profile.remove()
+	profileReady(profile.dir)
 	facade := desktop.NewDemoFacade(version, time.Now())
 	services := append([]application.Service{application.NewService(facade)}, extraServices()...)
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))

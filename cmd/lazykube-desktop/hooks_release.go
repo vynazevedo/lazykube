@@ -18,4 +18,6 @@ func beforeGuard() error {
 
 func guardInstalled() {}
 
+func profileReady(string) {}
+
 func afterReady(*application.App, *application.WebviewWindow) {}
