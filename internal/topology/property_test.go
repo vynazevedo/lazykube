@@ -154,9 +154,21 @@ var edits = []edit{
 		}
 		in.App.Controller = &c
 	}},
+	{"alvo hostil", func(r *rand.Rand, in *Input) {
+		switch r.IntN(3) {
+		case 0:
+			in.App.Target.UID = "dep\n1"
+		case 1:
+			in.App.Target.Kind = appdiag.KindJob
+		default:
+			c := *in.App.Controller
+			c.UID = "dep\n1"
+			in.App.Controller = &c
+		}
+	}},
 	{"referencias em excesso", func(r *rand.Rand, in *Input) {
 		s := &in.Specs[r.IntN(len(in.Specs))]
-		for i := range maxReferences + r.IntN(3) {
+		for i := range pick(r, []int{maxReferences, maxRefsPerKind - 1, maxRefsPerKind + 1}) + r.IntN(3) {
 			s.Secrets = append(s.Secrets, fmt.Sprintf("s-%03d", i))
 		}
 	}},
@@ -189,9 +201,15 @@ func shuffled(r *rand.Rand, in Input) Input {
 	in.Specs = slices.Clone(in.Specs)
 	mix(len(in.Specs), func(i, j int) { in.Specs[i], in.Specs[j] = in.Specs[j], in.Specs[i] })
 	for k := range in.Specs {
-		in.Specs[k].ConfigMaps = slices.Clone(in.Specs[k].ConfigMaps)
-		slices.Reverse(in.Specs[k].ConfigMaps)
+		for _, refs := range []*[]string{&in.Specs[k].ConfigMaps, &in.Specs[k].Secrets, &in.Specs[k].Claims} {
+			*refs = slices.Clone(*refs)
+			mix(len(*refs), func(i, j int) { (*refs)[i], (*refs)[j] = (*refs)[j], (*refs)[i] })
+		}
 	}
+	in.Secrets = slices.Clone(in.Secrets)
+	mix(len(in.Secrets), func(i, j int) { in.Secrets[i], in.Secrets[j] = in.Secrets[j], in.Secrets[i] })
+	in.Claims = slices.Clone(in.Claims)
+	mix(len(in.Claims), func(i, j int) { in.Claims[i], in.Claims[j] = in.Claims[j], in.Claims[i] })
 	in.ConfigMaps = slices.Clone(in.ConfigMaps)
 	mix(len(in.ConfigMaps), func(i, j int) { in.ConfigMaps[i], in.ConfigMaps[j] = in.ConfigMaps[j], in.ConfigMaps[i] })
 	for _, s := range []*netpath.Set{&in.Network.Services, &in.Network.Slices, &in.Network.Ingresses, &in.Network.Nodes, &in.Network.Pods} {
@@ -223,6 +241,12 @@ func allowedPods(in Input) map[string]bool {
 
 func checkInvariants(t *testing.T, in Input, g Graph) {
 	t.Helper()
+	if !validTarget(in.App.Target) {
+		if len(g.Nodes) != 1 || len(g.Edges) != 0 || !g.Partial || g.Nodes[0].UID != "" {
+			t.Fatalf("alvo hostil: %v", names(g))
+		}
+		return
+	}
 	ids := map[string]Node{}
 	worst := appdiag.StateNotApplicable
 	rows := map[Column]int{}
