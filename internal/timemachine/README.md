@@ -83,7 +83,10 @@ e o limite global de 64 MiB da spec (fila, indices e replay): a integracao com d
 ## Demo e lista de mudancas
 
 `Journal.Changes(n)` devolve as ultimas mudancas, da mais nova para a mais antiga, com o
-diff apenas dos campos do tipo. `NewDemo` monta um journal sintetico com horarios fixos:
+diff apenas dos campos do tipo. A mudanca e decidida pelos valores exatos, nunca pelo texto
+formatado, e os formatos nao perdem informacao: memoria na maior unidade binaria que divide o
+valor (`8193Mi`, `8Gi`, ou bytes), CPU em cores ou millicores, contagens inteiras, e
+"sem valor" so para o -1 de ausencia. Um byte ou um millicore de diferenca aparece. `NewDemo` monta um journal sintetico com horarios fixos:
 escala, troca de imagem, restarts, pressao de no, delete e recriacao com o mesmo nome,
 fase fora do enum, tombstone sem identidade e uma Secret recusada. `ui.RecentChanges`
 desenha essa lista; ela ainda nao esta ligada a nenhuma tela.
