@@ -239,7 +239,7 @@ func TestBudgetCoversNewChunks(t *testing.T) {
 	if err := j.Upsert(testPod("a", "uid-a", 9999)); !errors.Is(err, ErrPaused) {
 		t.Fatal(err)
 	}
-	if u := j.Usage(); len(j.chunks) != 2 || !j.lossSpent || u.Records != chunkRecords+1 || u.Used > u.Budget || u.Classes[ClassLoss] != lossCost {
+	if u := j.Usage(); len(j.chunks) != 2 || u.Records != chunkRecords+1 || u.Used > u.Budget || u.Classes[ClassLoss] != lossCost {
 		t.Fatalf("the pause record uses the block reserved for loss: %+v chunks=%d", u, len(j.chunks))
 	}
 	g := newTestJournal(t, MinBudget())

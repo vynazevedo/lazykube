@@ -166,7 +166,6 @@ type Journal struct {
 	aliases   [kindSlots]int32
 	chunks    []*[chunkRecords]Record
 	count     int
-	lossSpent bool
 	paused    bool
 	pausedAt  time.Time
 	reason    PauseReason
@@ -452,10 +451,9 @@ func (j *Journal) pause(reason PauseReason, kind Kind) error {
 	j.paused, j.pausedAt, j.reason = true, j.clock.Now(), reason
 	j.drop(kind)
 	if j.count%chunkRecords == 0 {
-		if j.lossSpent || len(j.chunks) == cap(j.chunks) {
+		if len(j.chunks) == cap(j.chunks) {
 			return ErrPaused
 		}
-		j.lossSpent = true
 		j.chunks = append(j.chunks, new([chunkRecords]Record))
 	}
 	j.seq++

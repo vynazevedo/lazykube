@@ -261,7 +261,7 @@ func (l *ReadLease) Read(ctx context.Context, req ReadRequest, fn func(*View) er
 		return err
 	}
 	l.s.mu.Lock()
-	gen := l.s.gen.Add(1)
+	gen := l.s.gen.Load()
 	session := l.j.fill(l.s, req)
 	l.s.mu.Unlock()
 	defer l.expire()

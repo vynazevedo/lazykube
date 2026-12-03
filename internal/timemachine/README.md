@@ -122,8 +122,8 @@ registro) abre um emprestimo (`Consumer.Open`) num dos 2 slots da sessao; sem sl
 com uma `View` valida so durante a funcao. Cada linha (`Row`) e um valor de tamanho fixo sem
 ponteiros: horario em nanossegundos, enums, valores tipados do diff e o rotulo copiado para
 um array. Copiar uma linha nao prende nada do journal, e um nome alterado depois nao a muda.
-A geracao do slot muda no inicio e no fim de cada emprestimo, e uma `View` guardada depois
-disso responde vazia, inclusive lida de outra goroutine; em teste o slot e envenenado ao fim
+A geracao do slot muda ao fim de cada emprestimo e quando o slot e devolvido, entao nenhuma
+geracao entregue a uma `View` se repete, e uma `View` guardada depois disso responde vazia, inclusive lida de outra goroutine; em teste o slot e envenenado ao fim
 de cada emprestimo. `Close` do emprestimo e idempotente, espera a leitura em curso e limpa o
 slot antes de devolve-lo. O consumidor tem no maximo uma mensagem em voo (geracao e cursor),
 e a mais nova substitui a anterior. O texto do diff e gerado no desenho, a partir dos valores
