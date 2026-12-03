@@ -91,7 +91,7 @@ func ptraceChild() {
 				var regs unix.PtraceRegs
 				if unix.PtraceGetRegs(tid, &regs) == nil {
 					nr := uint32(regs.Orig_rax)
-					if _, watched := watchedSyscalls[nr]; watched || nr&x32SyscallBit != 0 {
+					if _, watched := watchedSyscalls[nr]; (watched && (nr != unix.SYS_SENDTO || regs.R8 != 0)) || nr&x32SyscallBit != 0 {
 						ev := describe(seccompNotif{Pid: uint32(tid), Nr: int32(nr), Args: [6]uint64{regs.Rdi, regs.Rsi, regs.Rdx, regs.R10, regs.R8, regs.R9}})
 						_ = out.Encode(ev)
 					}

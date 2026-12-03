@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,7 +34,13 @@ var watchedSyscalls = map[uint32]string{
 	unix.SYS_ACCEPT:         "accept",
 	unix.SYS_ACCEPT4:        "accept4",
 	unix.SYS_IO_URING_SETUP: "io_uring_setup",
+	unix.SYS_SENDTO:         "sendto",
 }
+
+const (
+	seccompDataArg4Lo = 16 + 8*4
+	seccompDataArg4Hi = seccompDataArg4Lo + 4
+)
 
 type seccompNotif struct {
 	ID    uint64
@@ -72,19 +79,31 @@ func (e netEvent) String() string {
 func seccompProgram() []unix.SockFilter {
 	nrs := make([]uint32, 0, len(watchedSyscalls))
 	for nr := range watchedSyscalls {
-		nrs = append(nrs, nr)
+		if nr != unix.SYS_SENDTO {
+			nrs = append(nrs, nr)
+		}
 	}
+	slices.Sort(nrs)
+	n := len(nrs)
+	sendto, allow, notify := 7+n, 11+n, 12+n
+	jump := func(from, to int) uint8 { return uint8(to - from - 1) }
 	prog := []unix.SockFilter{
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 4},
 		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 1, K: unix.AUDIT_ARCH_X86_64},
 		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_KILL_PROCESS},
 		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
-		{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, Jt: uint8(len(nrs) + 1), K: x32SyscallBit},
+		{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, Jt: jump(4, notify), K: x32SyscallBit},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jump(5, sendto), K: unix.SYS_SENDTO},
 	}
 	for i, nr := range nrs {
-		prog = append(prog, unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: uint8(len(nrs) - i), K: nr})
+		prog = append(prog, unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jump(6+i, notify), K: nr})
 	}
 	return append(prog,
+		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataArg4Lo},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jf: jump(8+n, notify), K: 0},
+		unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: seccompDataArg4Hi},
+		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: jump(10+n, allow), Jf: jump(10+n, notify), K: 0},
 		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
 		unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_USER_NOTIF},
 	)
@@ -425,13 +444,16 @@ func describe(req seccompNotif) netEvent {
 		if !localFamily(ev.Family) || (nr == unix.SYS_SOCKETPAIR && ev.Family != unix.AF_UNIX) {
 			ev.Problem = "socket fora de AF_UNIX/AF_NETLINK"
 		}
-	case unix.SYS_BIND, unix.SYS_CONNECT:
-		size := int(req.Args[2])
+	case unix.SYS_BIND, unix.SYS_CONNECT, unix.SYS_SENDTO:
+		addr, size := req.Args[1], int(req.Args[2])
+		if nr == unix.SYS_SENDTO {
+			addr, size = req.Args[4], int(req.Args[5])
+		}
 		if size < 2 {
 			ev.Detail = "endereco curto"
 			break
 		}
-		raw, err := readTarget(pid, req.Args[1], min(size, 2+108))
+		raw, err := readTarget(pid, addr, min(size, 2+108))
 		if err != nil {
 			ev.Detail = "endereco ilegivel: " + err.Error()
 			break

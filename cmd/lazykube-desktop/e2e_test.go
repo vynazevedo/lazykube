@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -20,6 +22,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
@@ -592,4 +596,120 @@ func assertNoFrameSurvives(t *testing.T, r map[string]any) {
 		}
 		t.Logf("frame %s: window in the creating task %v, parent %v, handler %v", name, c["sync"], c["syncParent"], c["syncHandler"])
 	}
+}
+
+func TestObserverAgainstDescriptorsHandedInOverSCMRights(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Fatal("python3 is required for the descriptor passing target")
+	}
+	served, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer served.Close()
+	connected, err := net.Dial("tcp", served.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connected.Close()
+	peer, err := served.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	ready, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ready.Close()
+	sender, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	sink, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	files := make([]*os.File, 0, 3)
+	for _, c := range []interface{ File() (*os.File, error) }{connected.(*net.TCPConn), ready.(*net.TCPListener), sender.(*net.UDPConn)} {
+		f, err := c.File()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	path := filepath.Join(t.TempDir(), "entrega.sock")
+	handoff, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handoff.Close()
+	script := `import socket, os, sys
+x = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+x.connect(sys.argv[1])
+_, fds, _, _ = socket.recv_fds(x, 16, 3)
+c, l, u = fds
+os.write(c, b"write;")
+socket.socket(fileno=c).send(b"send;")
+ls = socket.socket(fileno=l)
+ls.setblocking(False)
+try:
+    ls.accept()
+except BlockingIOError:
+    pass
+us = socket.socket(fileno=u)
+port = int(sys.argv[2])
+us.sendto(b"sendto", ("127.0.0.1", port))
+us.sendmsg([b"sendmsg"], [], 0, ("127.0.0.1", port))
+`
+	cmd := exec.Command("/bin/sh", "-c", "python3 -I -c \"$0\" \"$1\" \"$2\"", script, path, strconv.Itoa(sink.LocalAddr().(*net.UDPAddr).Port))
+	w, err := startWatched(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = handoff.SetDeadline(time.Now().Add(20 * time.Second))
+	conn, err := handoff.AcceptUnix()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fds := []int{int(files[0].Fd()), int(files[1].Fd()), int(files[2].Fd())}
+	if _, _, err := conn.WriteMsgUnix([]byte("x"), unix.UnixRights(fds...), nil); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if err := w.Wait(30 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("descriptor target exit %d", code)
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(5 * time.Second))
+	stream := make([]byte, 64)
+	n, _ := io.ReadAtLeast(peer, stream, len("write;send;"))
+	var datagrams []string
+	_ = sink.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for range 2 {
+		buf := make([]byte, 64)
+		m, _, err := sink.ReadFrom(buf)
+		if err != nil {
+			break
+		}
+		datagrams = append(datagrams, string(buf[:m]))
+	}
+	slices.Sort(datagrams)
+	if string(stream[:n]) != "write;send;" || !slices.Equal(datagrams, []string{"sendmsg", "sendto"}) {
+		t.Fatalf("the target did not use every received descriptor: stream %q, datagrams %v", stream[:n], datagrams)
+	}
+	var got []string
+	for _, v := range w.Violations() {
+		got = append(got, v.Call+" "+strconv.Itoa(v.Family))
+	}
+	slices.Sort(got)
+	if want := []string{"accept4 -1", "sendto 2"}; !slices.Equal(got, want) {
+		t.Fatalf("observer verdict on handed-in descriptors: %v, want exactly %v", got, want)
+	}
+	t.Logf("modo %s: detectado accept4 no listener recebido e sendto com endereco inet; nao detectado recvmsg com SCM_RIGHTS, write e send no TCP recebido ja conectado, sendmsg com endereco no UDP recebido", w.Mode)
 }
