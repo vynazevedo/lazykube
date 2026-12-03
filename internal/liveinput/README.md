@@ -16,7 +16,8 @@ So uma lista inteira e recente e completa:
 | desligada por politica | Disabled | SetUnknown | nao lido por politica |
 | desligada nesta versao | Disabled | SetUnknown | fonte nao lida nesta versao |
 | de outra geracao da sessao | Stale | SetUnknown | leitura de outra geracao |
-| corte por trabalho, `Truncated` ou cursor, com lista (completa, ListOnly ou parcial) | Partial | SetUnknown | o motivo do corte |
+| corte por trabalho, `Truncated` ou cursor, com ListOnly vencida, sem horario, no futuro ou sem relogio monotonico | Stale | SetUnknown | o motivo do prazo |
+| corte por trabalho, `Truncated` ou cursor, com lista (completa, ListOnly dentro do prazo ou parcial) | Partial | SetUnknown | o motivo do corte |
 | corte em qualquer outro estado, assinada ou nao | Unknown | SetUnknown | o motivo do corte |
 | sem assinatura, catalogo ausente | NotServed | SetAbsent | recurso ausente no catalogo |
 | sem assinatura, catalogo negado | Denied | SetDenied | recurso negado no catalogo |
@@ -34,8 +35,10 @@ So uma lista inteira e recente e completa:
 | desligada na origem | Disabled | SetUnknown | fonte desligada na origem |
 | qualquer outro estado | Unknown | SetUnknown | estado desconhecido |
 
-- A ordem dos testes e a da tabela: desligada vence geracao, que vence o corte,
-  que vence assinatura e estado. O corte vale para todos os estados e catalogos:
+- A ordem dos testes e a da tabela: desligada vence geracao, que vence o prazo da
+  ListOnly, que vence o corte, que vence assinatura e estado. Toda condicao que
+  torna a leitura nao atual vence as que a tornam parcial: corte nunca devolve
+  atualidade a uma leitura vencida. O corte vale para todos os estados e catalogos:
   depois dele nada e completo, ausente, negado ou nao servido.
 - Ausencia (`SetAbsent`) so sai da prova propria do catalogo, sem assinatura e sem
   corte. Nao servido so sai do catalogo ausente ou de discovery sem verbo de leitura.
@@ -50,3 +53,11 @@ So uma lista inteira e recente e completa:
   calcula em `netgraph.Source.Read` e `netgraph.Unsubscribed`. Com corte o desktop e
   mais estrito: o conjunto fica desconhecido mesmo onde a TUI mostra negado. O teste
   `TestAgreesWithTheTerminalOutsideListOnly` confere as duas coisas sobre o enum.
+
+## Conjunto de rede
+
+`Verdict.NetworkSet(rows)` monta o `netpath.Set` com `Current` igual a
+`appdiag.Current(Coverage)` e so guarda as linhas quando o conjunto tem leitura
+atual: conhecido, ou desconhecido vindo de leitura parcial ou coletando. Negado,
+ausente, desligado, desatualizado, indisponivel e nao servido chegam sem linhas,
+entao nenhum fato retido vira causa nem ligacao na topologia.

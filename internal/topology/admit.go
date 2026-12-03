@@ -258,6 +258,7 @@ type admission struct {
 	rejected map[string]int
 	over     map[string]int
 	budget   *budget
+	held     []heldFacts
 }
 
 func newAdmission(ctx context.Context) *admission {
@@ -412,7 +413,7 @@ func (a *admission) network(g netpath.Graph, namespace string) netpath.Graph {
 func anything[T any](T) bool { return true }
 
 func (a *admission) normalSource(label string, s *appdiag.Source) {
-	if s.Coverage < appdiag.CoverageUnknown || s.Coverage > appdiag.CoverageDenied || !validVersion(s.Revision) {
+	if s.Coverage < appdiag.CoverageUnknown || s.Coverage > appdiag.CoverageDisabled || !validVersion(s.Revision) {
 		a.rejected["fontes de "+label]++
 		*s = appdiag.Source{Coverage: appdiag.CoverageUnknown, ObservedAt: s.ObservedAt}
 	}
@@ -423,6 +424,7 @@ func (a *admission) input(in Input) Input {
 	for label, s := range map[string]*appdiag.Source{"controlador": &in.App.ControllerSource, "ReplicaSets": &in.App.ReplicaSetSource, "Jobs": &in.App.JobSource, "pods": &in.App.PodSource, "eventos": &in.App.EventSource, "HPAs": &in.App.HPASource, "PDBs": &in.App.PDBSource, "ResourceQuotas": &in.App.QuotaSource, "LimitRanges": &in.App.LimitSource, "rede": &in.App.NetworkSource, "specs de pod": &in.SpecSource, "ConfigMaps": &in.ConfigSource, "Secrets": &in.SecretSource, "PVCs": &in.ClaimSource} {
 		a.normalSource(label, s)
 	}
+	in, a.held = quarantine(in)
 	if c := in.App.Controller; c != nil && !validController(c) {
 		a.rejected["controladores"]++
 		in.App.Controller = nil
@@ -481,6 +483,9 @@ func (a *admission) gaps(add func(string)) (partial, truncated bool) {
 		add(fmt.Sprintf("%s: %d itens acima do orçamento de entrada; fonte tratada como desconhecida", label, a.over[label]))
 		partial, truncated = true, true
 	}
+	for _, h := range a.held {
+		add(h.text())
+	}
 	for _, what := range sortedKeys(a.budget.cut) {
 		add("orçamento de trabalho esgotado em " + what)
 		partial, truncated = true, true
@@ -498,5 +503,6 @@ func invalidTarget(t appdiag.Target) Graph {
 	}
 	n := Node{ID: "alvo|fora do contrato", Kind: kind, Name: appdiag.Sanitize(t.Name), State: appdiag.StateUnknown, Coverage: appdiag.CoverageUnknown, Text: "alvo fora do contrato de identidade; nada foi lido nem associado", Copies: 1}
 	nodes := layout([]Node{n}, nil)
-	return Graph{Target: appdiag.Target{Session: t.Session}, Nodes: nodes, Columns: columns(nodes), State: appdiag.StateUnknown, Partial: true, Gaps: []string{"alvo fora do contrato de identidade"}}
+	const gap = "alvo fora do contrato de identidade"
+	return Graph{Target: appdiag.Target{Session: t.Session}, Nodes: nodes, Columns: columns(nodes), State: appdiag.StateUnknown, Reason: gap, Partial: true, Gaps: []string{gap}}
 }

@@ -322,7 +322,7 @@ func (b *builder) controller() error {
 		} else {
 			b.gap("controlador não lido ou de outra identidade")
 		}
-		b.ctlID = b.add(workloadKind(t.Kind), t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "controlador não lido"}, appdiag.LinkRollout)
+		b.ctlID = b.add(workloadKind(t.Kind), t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: unread(src), text: "controlador não lido"}, appdiag.LinkRollout)
 		return nil
 	}
 	b.ctl = c
@@ -492,7 +492,7 @@ func (b *builder) podsAndOwners() error {
 	}
 	if t := b.in.App.Target; t.Kind == appdiag.KindPod && len(b.pods) == 0 {
 		b.gap("pod alvo não lido")
-		b.add(KindPod, t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "pod alvo não lido"}, appdiag.LinkPods)
+		b.add(KindPod, t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: unread(src), text: "pod alvo não lido"}, appdiag.LinkPods)
 	}
 	for _, key := range sortedKeys(b.pods) {
 		if err := b.tick(); err != nil {

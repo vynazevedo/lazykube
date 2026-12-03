@@ -145,7 +145,7 @@ var edits = []edit{
 		}
 		for _, s := range []*netpath.Set{&in.Network.Services, &in.Network.Slices, &in.Network.Ingresses, &in.Network.Nodes, &in.Network.Pods} {
 			if r.IntN(5) == 0 {
-				s.State = pick(r, setStates)
+				s.State, s.Current = pick(r, setStates), r.IntN(2) == 0
 			}
 		}
 	}},
@@ -265,6 +265,48 @@ func allowedPods(in Input) map[string]bool {
 	return out
 }
 
+func checkReason(t *testing.T, g Graph) {
+	t.Helper()
+	if g.Partial && g.State == appdiag.StateReady {
+		t.Fatalf("grafo parcial pronto: %q", g.Reason)
+	}
+	if (g.Reason != "") != (g.Partial && g.State == appdiag.StateUnknown) {
+		t.Fatalf("motivo incoerente: %v %q parcial=%v", g.State, g.Reason, g.Partial)
+	}
+}
+
+func TestInvalidTargetsKeepTheReasonContract(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 2026))
+	edits := []func(*appdiag.Target){
+		func(x *appdiag.Target) { x.Kind = "Bucket" },
+		func(x *appdiag.Target) { x.Kind = "" },
+		func(x *appdiag.Target) { x.Name = "" },
+		func(x *appdiag.Target) { x.Name = strings.Repeat("a", 300) },
+		func(x *appdiag.Target) { x.Namespace = "" },
+		func(x *appdiag.Target) { x.Namespace = "Loja\n" },
+		func(x *appdiag.Target) { x.Name = "web\u202e" },
+		func(x *appdiag.Target) { x.UID = strings.Repeat("u", 300) },
+	}
+	seen := 0
+	for range 300 {
+		in := pick(r, []func() Input{healthy, func() Input { return rollout(healthy()) }})()
+		for range 1 + r.IntN(3) {
+			pick(r, edits)(&in.App.Target)
+		}
+		g := build(t, in)
+		checkReason(t, g)
+		if slices.Contains(g.Gaps, "alvo fora do contrato de identidade") {
+			seen++
+			if g.Reason != "alvo fora do contrato de identidade" || g.State != appdiag.StateUnknown || !g.Partial {
+				t.Fatalf("alvo inválido: %v %q %v", g.State, g.Reason, g.Gaps)
+			}
+		}
+	}
+	if seen < 100 {
+		t.Fatalf("poucos alvos inválidos exercitados: %d", seen)
+	}
+}
+
 func checkInvariants(t *testing.T, in Input, g Graph) {
 	t.Helper()
 	if !validTarget(in.App.Target) {
@@ -306,6 +348,9 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 	}
 	netCopies := map[string]map[string]bool{}
 	for _, row := range in.Network.Pods.Rows {
+		if !in.Network.Pods.CurrentRows() || !appdiag.Current(in.App.NetworkSource.Coverage) {
+			break
+		}
 		if row.Ref.Namespace != "loja" || row.Ref.UID == "" || row.Network == nil || row.Network.Pod == nil || row.Network.Truncated || !validName(row.Ref.Name, maxName) || !validUID(row.Ref.UID) || !validVersion(row.Ref.ResourceVersion) {
 			continue
 		}
@@ -338,6 +383,13 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 			}
 		}
 	}
+	if worst == appdiag.StateReady && g.Partial {
+		worst = appdiag.StateUnknown
+	}
+	if g.Partial && g.State == appdiag.StateReady {
+		t.Fatalf("grafo parcial pronto: %q", g.Reason)
+	}
+	checkReason(t, g)
 	if len(g.Nodes) > limitOf(in.MaxNodes) || len(g.Edges) > MaxEdges || g.State != worst || partial && !g.Partial {
 		t.Fatalf("limites ou estado: %d nós, %d arestas, %v/%v parcial=%v", len(g.Nodes), len(g.Edges), g.State, worst, g.Partial)
 	}

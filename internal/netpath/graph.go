@@ -21,8 +21,13 @@ const (
 )
 
 type Set struct {
-	Rows  []data.ResourceRow
-	State SetState
+	Rows    []data.ResourceRow
+	State   SetState
+	Current bool
+}
+
+func (s Set) CurrentRows() bool {
+	return s.State == SetKnown || s.State == SetUnknown && s.Current
 }
 
 type Graph struct {

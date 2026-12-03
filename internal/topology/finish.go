@@ -264,6 +264,10 @@ func (b *builder) finish(limit int) Graph {
 	g.Nodes = layout(kept, edges)
 	g.Columns = columns(g.Nodes)
 	g.Sources = b.sources(all)
+	network := b.hiddenNetwork(g)
+	if network != "" {
+		b.gap(network)
+	}
 	g.State = appdiag.StateNotApplicable
 	for _, n := range g.Nodes {
 		g.State = max(g.State, n.State)
@@ -281,7 +285,45 @@ func (b *builder) finish(limit int) Graph {
 	if len(g.Gaps) > MaxGaps {
 		g.Gaps, g.Truncated, g.Partial = g.Gaps[:MaxGaps], true, true
 	}
+	if g.Partial && g.State <= appdiag.StateUnknown {
+		g.State, g.Reason = appdiag.StateUnknown, partialReason(g, network)
+	}
 	return g
+}
+
+var networkKinds = []Kind{KindIngress, KindService, KindEndpointSlice}
+
+func (b *builder) hiddenNetwork(g Graph) string {
+	l, ok := b.diag.Link(appdiag.LinkNetwork)
+	if !ok || l.State == appdiag.StateReady || l.State == appdiag.StateNotApplicable {
+		return ""
+	}
+	for _, n := range g.Nodes {
+		if slices.Contains(n.Links, appdiag.LinkNetwork) {
+			return ""
+		}
+	}
+	for _, s := range g.Sources {
+		if slices.Contains(networkKinds, s.Kind) && s.Coverage != appdiag.CoverageComplete {
+			return fmt.Sprintf("elo de rede %s: %s com cobertura %s", l.State, s.Kind, s.Coverage)
+		}
+	}
+	return fmt.Sprintf("elo de rede %s: cobertura %s", l.State, l.Coverage)
+}
+
+func partialReason(g Graph, network string) string {
+	if network != "" {
+		return network
+	}
+	for _, s := range g.Sources {
+		if s.Coverage != appdiag.CoverageComplete {
+			return fmt.Sprintf("%s com cobertura %s", s.Kind, s.Coverage)
+		}
+	}
+	if len(g.Gaps) > 0 {
+		return g.Gaps[0]
+	}
+	return "leitura parcial"
 }
 
 func columns(nodes []Node) []ColumnInfo {

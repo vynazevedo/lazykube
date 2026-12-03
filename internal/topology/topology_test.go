@@ -206,7 +206,9 @@ func TestCoverageStatesStayDistinct(t *testing.T) {
 		}, KindSecret, "checkout-db", appdiag.StateUnknown, appdiag.CoverageNotServed},
 		{"pvc parcial presente", func(in *Input) { in.ClaimSource = appdiag.Source{Coverage: appdiag.CoveragePartial} }, KindPVC, "checkout-cache", appdiag.StateUnknown, appdiag.CoveragePartial},
 		{"pods coletando", func(in *Input) { in.App.PodSource = appdiag.Source{Coverage: appdiag.CoverageCollecting} }, KindPod, "checkout-a", appdiag.StateUnknown, appdiag.CoverageCollecting},
-		{"services negados", func(in *Input) { in.Network.Services.State = netpath.SetDenied }, KindService, "checkout", appdiag.StateUnknown, appdiag.CoverageDenied},
+		{"services parciais atuais", func(in *Input) {
+			in.Network.Services = netpath.Set{State: netpath.SetUnknown, Current: true, Rows: in.Network.Services.Rows}
+		}, KindService, "checkout", appdiag.StateUnknown, appdiag.CoverageUnknown},
 		{"node truncado", func(in *Input) { in.Network.Nodes.Rows[0].Network.Truncated = true }, KindNode, "node-1", appdiag.StateUnknown, appdiag.CoveragePartial},
 	}
 	for _, c := range cases {

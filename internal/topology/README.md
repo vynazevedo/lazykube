@@ -67,6 +67,53 @@ sobre o valor bruto. O escape e reversivel, entao identidades distintas nunca
 compartilham ID; grupos usam `grupo|tipo`, que nunca comeca com aspas. O ID serve
 para desenhar e ligar arestas, nao para autorizar acao.
 
+## Fontes sem leitura atual
+
+Logo depois de validar o enum de cada fonte, e antes de inspecionar qualquer linha,
+a admissao aplica a mesma quarentena do appdiag. Fonte desligada, desatualizada,
+desconhecida, nao servida ou negada tem os fatos postos de lado: controlador e
+anterior, ReplicaSets, Jobs, pods, eventos, HPAs, PDBs, quotas, LimitRanges, specs
+de pod, ConfigMaps, Secrets e PVCs. Na fonte de rede, as linhas de todos os
+conjuntos saem, e conjunto conhecido passa a desconhecido; negado e ausente pelo
+catalogo ficam como estao.
+
+A mesma regra vale por conjunto de rede (Services, EndpointSlices, Ingresses,
+IngressClasses, NetworkPolicies, pods da rede e Nodes), mesmo com a fonte de rede
+agregada atual. So mantem linhas o conjunto conhecido ou o desconhecido marcado
+`Current`, que representa uma leitura atual parcial ou coletando. Negado, ausente
+e desconhecido sem `Current` tem as linhas postas de lado antes da admissao, com
+a lacuna da cobertura do conjunto. Como `Current` vale falso por padrao, quem nao
+informa a origem falha fechado. `liveinput.Verdict.NetworkSet` monta o conjunto
+ja com essa marca.
+
+- Nenhum no ou aresta e montado a partir desses fatos, entao nada fica quebrado,
+  em atencao ou pronto por eles, e nada prova ausencia.
+- Para cada fonte com fatos descartados, o grafo fica parcial e ganha a lacuna
+  "N fatos retidos de <fonte> ignorados: cobertura X, nao autoritativa".
+- A cobertura dos pods herda a dos ReplicaSets quando o alvo e um Deployment e os
+  ReplicaSets nao tem leitura atual (CronJob nao e alvo da topologia). Pods associados so por um dono
+  nao autoritativo nunca ficam prontos nem dados como ausentes.
+- Nos nao lidos (controlador, pod alvo, node, ConfigMap, Secret, PVC) mantem a
+  cobertura da fonte quando ela nao tem leitura atual, inclusive desligada. Com
+  leitura parcial ou coletando ficam desconhecidos.
+- Descarte nunca vira "nao aplicavel".
+
+## Estado do grafo
+
+`Graph.State` e o pior estado dos nos, com uma excecao: grafo parcial nunca e
+pronto. Parcial e pronto, ou parcial e indeterminado, vira indeterminado com
+`Graph.Reason`, que diz o porque:
+
+- o elo de rede do diagnostico, quando ele nao esta pronto nem e nao aplicavel e
+  nenhum no o carrega (por exemplo, Services negados sem linhas). Esse elo tambem
+  entra nas lacunas, como "elo de rede indeterminado: Service com cobertura
+  negada", para nunca ficar so na flag;
+- senao, a primeira fonte sem cobertura completa;
+- senao, a primeira lacuna.
+
+Estado pior que indeterminado (atencao, drenando, quebrado) vem de fato observado
+e fica, sem motivo de grafo.
+
 ## Orcamento de trabalho
 
 Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado

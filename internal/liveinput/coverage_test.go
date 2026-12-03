@@ -288,3 +288,111 @@ func TestAgreesWithTheTerminalOutsideListOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkSetKeepsRowsOnlyForCurrentReads(t *testing.T) {
+	rows := []data.ResourceRow{{Ref: data.ResourceMetadataRef{Name: "a", UID: "u", ResourceVersion: "1"}}}
+	now := time.Now()
+	for _, state := range states {
+		for _, a := range availabilities {
+			for _, subscribed := range []bool{false, true} {
+				for _, truncated := range []bool{false, true} {
+					o := fresh(state)
+					o.Subscribed, o.Availability, o.Truncated = subscribed, a, truncated
+					v := Classify(o, 7, now)
+					s := v.NetworkSet(rows)
+					current := appdiag.Current(v.Coverage)
+					if s.State != v.Set || s.Current != current || (len(s.Rows) > 0) != (current && (v.Set == netpath.SetKnown || v.Set == netpath.SetUnknown)) {
+						t.Fatalf("%q %q assinada=%v truncado=%v: %+v -> %+v", state, a, subscribed, truncated, v, s)
+					}
+				}
+			}
+		}
+	}
+	for _, v := range []Verdict{{Coverage: appdiag.CoverageComplete, Set: netpath.SetDenied}, {Coverage: appdiag.CoveragePartial, Set: netpath.SetAbsent}, {Coverage: appdiag.CoverageStale, Set: netpath.SetKnown}} {
+		if s := v.NetworkSet(rows); s.Rows != nil && v.Set != netpath.SetKnown {
+			t.Fatalf("veredito incoerente manteve linhas: %+v", v)
+		}
+	}
+}
+
+var cutters = map[Reason]func(*Observation){
+	ReasonWork:      func(o *Observation) { o.WorkCut = true },
+	ReasonTruncated: func(o *Observation) { o.Truncated = true },
+	ReasonCursor:    func(o *Observation) { o.Continue = "c" },
+}
+
+func TestVigiaExpiredListOnlyNeverBecomesCurrentWhenCut(t *testing.T) {
+	now := time.Now()
+	rows := []data.ResourceRow{{Ref: data.ResourceMetadataRef{Name: "a", UID: "u", ResourceVersion: "1"}}}
+	times := map[string]struct {
+		at     time.Time
+		reason Reason
+	}{
+		"vencida":        {now.Add(-2 * time.Minute), ReasonListExpired},
+		"no limite":      {now.Add(-ListOnlyTTL), ReasonListExpired},
+		"sem horario":    {time.Time{}, ReasonListExpired},
+		"no futuro":      {now.Add(time.Second), ReasonListExpired},
+		"sem monotonico": {now.Add(-time.Second).Round(0), ReasonNoMonotonic},
+	}
+	for want, apply := range cutters {
+		for name, at := range times {
+			o := fresh(data.CoverageListOnly)
+			o.ListedAt = at.at
+			apply(&o)
+			v := Classify(o, 7, now)
+			if appdiag.Current(v.Coverage) || v.Coverage != appdiag.CoverageStale || v.Reason != at.reason {
+				t.Fatalf("%s %s: leitura vencida virou %+v", want, name, v)
+			}
+			if s := v.NetworkSet(rows); s.Rows != nil || s.CurrentRows() {
+				t.Fatalf("%s %s: linhas vencidas mantidas %+v", want, name, s)
+			}
+		}
+		recent := fresh(data.CoverageListOnly)
+		recent.ListedAt = now.Add(-ListOnlyTTL + time.Millisecond)
+		apply(&recent)
+		if v := Classify(recent, 7, now); v.Coverage != appdiag.CoveragePartial || v.Reason != want || v.NetworkSet(rows).Rows == nil {
+			t.Fatalf("%s: controle recente %+v", want, v)
+		}
+		other := recent
+		other.Generation = 6
+		if v := Classify(other, 7, now); v.Coverage != appdiag.CoverageStale || v.Reason != ReasonGeneration {
+			t.Fatalf("%s: troca de geração %+v", want, v)
+		}
+		if v := Classify(recent, 7, now.Add(time.Minute)); appdiag.Current(v.Coverage) {
+			t.Fatalf("%s: mesma leitura depois do prazo %+v", want, v)
+		}
+	}
+}
+
+func TestCutNeverRevivesANonCurrentRead(t *testing.T) {
+	now := time.Now()
+	listed := []time.Time{{}, now, now.Add(-time.Second), now.Add(-ListOnlyTTL), now.Add(-2 * time.Minute), now.Add(time.Second), now.Add(-time.Second).Round(0)}
+	for _, state := range states {
+		for _, a := range availabilities {
+			for _, subscribed := range []bool{false, true} {
+				for _, at := range listed {
+					for _, gen := range []uint64{6, 7} {
+						for _, disabled := range []Disabled{Enabled, DisabledByPolicy, Disabled(9)} {
+							base := Observation{Subscribed: subscribed, Generation: gen, Coverage: data.Coverage{State: state}, Availability: a, ListedAt: at, Disabled: disabled}
+							plain := Classify(base, 7, now)
+							for reason, apply := range cutters {
+								o := base
+								apply(&o)
+								v := Classify(o, 7, now)
+								if !appdiag.Current(plain.Coverage) && appdiag.Current(v.Coverage) {
+									t.Fatalf("%+v: corte %s reviveu %+v em %+v", base, reason, plain, v)
+								}
+								if appdiag.Current(v.Coverage) && (v.Coverage != appdiag.CoveragePartial || v.Reason != reason) {
+									t.Fatalf("%+v: corte %s atual sem ressalva %+v", base, reason, v)
+								}
+								if v.Coverage == appdiag.CoverageComplete || v.Set == netpath.SetKnown || v.Set == netpath.SetAbsent {
+									t.Fatalf("%+v: corte %s concluiu %+v", base, reason, v)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
