@@ -127,8 +127,6 @@ func (o *object) rename(p projection) {
 }
 
 type Options struct {
-	Budget    int64
-	Ledger    *Ledger
 	Synthetic bool
 }
 
@@ -225,24 +223,21 @@ func MinBudget() int64 {
 }
 
 func NewJournal(clock Clock, opts Options) (*Journal, error) {
-	if clock == nil {
+	ledger, err := processLedger()
+	if err != nil {
+		return nil, err
+	}
+	return openJournal(clock, opts, ledger)
+}
+
+func openJournal(clock Clock, opts Options, ledger *Ledger) (*Journal, error) {
+	if clock == nil || ledger == nil {
 		return nil, ErrInvalid
 	}
-	ledger := opts.Ledger
-	if ledger == nil {
-		budget := opts.Budget
-		if budget == 0 {
-			budget = DefaultBudget
-		}
-		if budget < MinBudget() {
-			return nil, ErrBudgetSmall
-		}
-		var err error
-		if ledger, err = NewLedger(budget); err != nil {
-			return nil, err
-		}
+	if ledger.limit < MinBudget() {
+		return nil, ErrBudgetSmall
 	}
-	j := &Journal{clock: clock, synthetic: opts.Synthetic, ledger: ledger, account: ledger.Open()}
+	j := &Journal{clock: clock, synthetic: opts.Synthetic, ledger: ledger, account: ledger.open()}
 	if _, err := rand.Read(j.proj.key[:]); err != nil {
 		return nil, err
 	}

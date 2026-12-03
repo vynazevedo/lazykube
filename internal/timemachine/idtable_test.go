@@ -19,7 +19,7 @@ type tableFixture struct {
 func newTableFixture(t *testing.T, limit int64, hash func(string) uint64) *tableFixture {
 	t.Helper()
 	f := &tableFixture{l: testLedger(t, limit)}
-	f.a = f.l.Open()
+	f.a = f.l.open()
 	f.t = &idTable{hash: hash, match: func(ref int32, uid string) bool { return f.uids[ref] == uid }}
 	return f
 }

@@ -206,7 +206,7 @@ func TestCloseDuringReadWaitsThenFrees(t *testing.T) {
 
 func TestStuckReaderIsRetainedAndChargedUntilItEnds(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,13 +386,13 @@ func TestConsumerIsRegisteredAndCharged(t *testing.T) {
 
 func TestWaitingSessionHasNoReaders(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	full := l.Open()
+	full := l.open()
 	r, err := full.Reserve(Cost{ClassRecords: l.Usage().Limit - l.Usage().Used})
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.Commit()
-	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}

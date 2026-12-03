@@ -152,10 +152,10 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 	base := liveHeap()
 	if history {
 		var err error
-		if ledger, err = NewLedger(limit); err != nil {
+		if ledger, err = newLedger(limit); err != nil {
 			return measureResult{}, err
 		}
-		if j, err = NewJournal(clock, Options{Ledger: ledger}); err != nil {
+		if j, err = openJournal(clock, Options{}, ledger); err != nil {
 			return measureResult{}, err
 		}
 		for i := range consumers {

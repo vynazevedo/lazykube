@@ -33,7 +33,14 @@ func openUsed(j *Journal) int64 {
 
 func newTestJournal(t *testing.T, budget int64) *Journal {
 	t.Helper()
-	j, err := NewJournal(fixedClock(), Options{Budget: budget})
+	if budget == 0 {
+		budget = DefaultBudget
+	}
+	l, err := newLedger(budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}

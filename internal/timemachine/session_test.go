@@ -137,7 +137,7 @@ func TestCollidingIdentitiesPauseWithoutLosingHistory(t *testing.T) {
 
 func TestCloseGivesBackTheWholeSession(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +147,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 	if l.Usage().Used <= MeasureAllowance {
 		t.Fatal("charged")
 	}
-	other, err := NewJournal(fixedClock(), Options{Ledger: l})
+	other, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +156,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Commit()
-	waiting, err := NewJournal(fixedClock(), Options{Ledger: l})
+	waiting, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +196,7 @@ func TestCloseGivesBackTheWholeSession(t *testing.T) {
 
 func TestCloseWaitsForAnotherSessionClosing(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	j, err := NewJournal(fixedClock(), Options{Ledger: l})
+	j, err := openJournal(fixedClock(), Options{}, l)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,5 +312,41 @@ func TestBlockIndexesNeverGrowUncharged(t *testing.T) {
 	}
 	if err := h.Delete(cache.DeletedFinalStateUnknown{}); !errors.Is(err, ErrPaused) || cap(h.chunks) != 1 {
 		t.Fatal("a gap past a full record index pauses", err)
+	}
+}
+
+func TestEveryJournalSharesTheProcessLedger(t *testing.T) {
+	l, err := processLedger()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := l.Usage()
+	if before.Limit != DefaultBudget {
+		t.Fatalf("the process ceiling is %d", before.Limit)
+	}
+	first, err := NewJournal(fixedClock(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := NewJournal(fixedClock(), Options{Synthetic: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ledger != l || second.ledger != l {
+		t.Fatal("a journal built by the public API has a ledger of its own")
+	}
+	open, _ := openCost(DefaultBudget).sum()
+	if got := l.Usage().Used - before.Used; got < 2*open {
+		t.Fatalf("both sessions are charged to the one process ledger: %d for %d each", got, open)
+	}
+	usage, err := ProcessUsage()
+	if err != nil || usage.Limit != DefaultBudget || usage.Used != l.Usage().Used {
+		t.Fatal(usage, err)
+	}
+	if err := first.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Close(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

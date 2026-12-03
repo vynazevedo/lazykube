@@ -10,7 +10,7 @@ import (
 
 func testLedger(t *testing.T, limit int64) *Ledger {
 	t.Helper()
-	l, err := NewLedger(limit)
+	l, err := newLedger(limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +28,7 @@ func ledgerIntact(t *testing.T, l *Ledger, a *Account, want int64) {
 func TestMeasureAllowanceIsInsideTheLimit(t *testing.T) {
 	for _, limit := range []int64{8 << 20, 64 << 20} {
 		l := testLedger(t, limit)
-		a := l.Open()
+		a := l.open()
 		if u := l.Usage(); u.Used != MeasureAllowance || u.Limit != limit {
 			t.Fatalf("%+v", u)
 		}
@@ -45,7 +45,7 @@ func TestMeasureAllowanceIsInsideTheLimit(t *testing.T) {
 		}
 	}
 	for _, limit := range []int64{0, -1, MeasureAllowance} {
-		if _, err := NewLedger(limit); !errors.Is(err, ErrLimitSmall) {
+		if _, err := newLedger(limit); !errors.Is(err, ErrLimitSmall) {
 			t.Fatal(limit, err)
 		}
 	}
@@ -53,7 +53,7 @@ func TestMeasureAllowanceIsInsideTheLimit(t *testing.T) {
 
 func TestInvalidCostsLeaveTheLedgerUnchanged(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	a := l.Open()
+	a := l.open()
 	r, err := a.Reserve(Cost{ClassObjects: 100})
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +100,7 @@ func TestInvalidCostsLeaveTheLedgerUnchanged(t *testing.T) {
 
 func TestReservationIsTransactional(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	a := l.Open()
+	a := l.open()
 	r, err := a.Reserve(Cost{ClassRecords: 10, ClassObjects: 20, ClassIdentity: 30})
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +141,7 @@ func reserveThen(a *Account, work func()) error {
 
 func TestRollbackOnPanicAndCancel(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	a := l.Open()
+	a := l.open()
 	func() {
 		defer func() { _ = recover() }()
 		_ = reserveThen(a, func() { panic("projection") })
@@ -171,7 +171,7 @@ func TestRollbackOnPanicAndCancel(t *testing.T) {
 
 func TestSessionsShareTheProcessLimit(t *testing.T) {
 	l := testLedger(t, 8<<20)
-	a, b := l.Open(), l.Open()
+	a, b := l.open(), l.open()
 	ra, err := a.Reserve(Cost{ClassRecords: 5 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -247,11 +247,11 @@ func TestClassNames(t *testing.T) {
 }
 
 func TestAwaitedCostStaysChargedPastCloseUntilCollected(t *testing.T) {
-	l, err := NewLedger(8 << 20)
+	l, err := newLedger(8 << 20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := l.Open()
+	a := l.open()
 	r, err := a.Reserve(Cost{ClassIdentity: 4096, ClassRecords: 1024})
 	if err != nil {
 		t.Fatal(err)
@@ -278,7 +278,7 @@ func TestAwaitedCostStaysChargedPastCloseUntilCollected(t *testing.T) {
 }
 
 func TestCloseWaitsForTheCollectorOnlyWithinItsLimit(t *testing.T) {
-	a := testLedger(t, 8<<20).Open()
+	a := testLedger(t, 8<<20).open()
 	r, err := a.Reserve(Cost{ClassIdentity: 4096})
 	if err != nil {
 		t.Fatal(err)

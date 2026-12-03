@@ -69,7 +69,19 @@ type Ledger struct {
 	closing chan struct{}
 }
 
-func NewLedger(limit int64) (*Ledger, error) {
+var processLedger = sync.OnceValues(func() (*Ledger, error) {
+	return newLedger(DefaultBudget)
+})
+
+func ProcessUsage() (LedgerUsage, error) {
+	l, err := processLedger()
+	if err != nil {
+		return LedgerUsage{}, err
+	}
+	return l.Usage(), nil
+}
+
+func newLedger(limit int64) (*Ledger, error) {
 	if limit <= MeasureAllowance {
 		return nil, ErrLimitSmall
 	}
@@ -82,7 +94,7 @@ func (l *Ledger) Usage() LedgerUsage {
 	return LedgerUsage{Limit: l.limit, Used: l.used, Peak: l.peak, Closing: l.closing != nil}
 }
 
-func (l *Ledger) Open() *Account {
+func (l *Ledger) open() *Account {
 	return &Account{ledger: l}
 }
 

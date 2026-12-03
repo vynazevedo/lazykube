@@ -75,9 +75,11 @@ inferido. Tombstone de tipo fora da allowlist com metadados e descartado e conta
 
 ## Livro de memoria
 
-Toda memoria do historico e reservada antes de alocar num livro por processo (`Ledger`,
-64 MiB por padrao) com um sub-livro por sessao (`Account`); a soma das sessoes nunca passa do
-teto. Ate 1 MiB do teto fica reservado desde a criacao como verba de medicao: nao e
+Toda memoria do historico e reservada antes de alocar num unico livro por processo (`Ledger`,
+64 MiB) com um sub-livro por sessao (`Account`); a soma das sessoes nunca passa do teto. O
+livro e criado uma vez por processo e `NewJournal` sempre usa esse livro: a API nao cria,
+recebe nem devolve outro livro, e `ProcessUsage` mostra o uso do processo. So os testes do
+pacote abrem livros menores. Ate 1 MiB do teto fica reservado desde a criacao como verba de medicao: nao e
 tolerancia acima do teto, e o que as classes podem reservar e o restante. `Reserve` devolve
 uma reserva que `Commit` efetiva e `Rollback` desfaz; a reserva de varias classes e atomica,
 e custo negativo, soma com overflow ou acima do que resta e recusada sem mudar o livro. As

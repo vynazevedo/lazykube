@@ -197,7 +197,14 @@ func TestNodeAndNamespaceDiffs(t *testing.T) {
 }
 
 func TestBudgetIsCheckedBeforeAllocating(t *testing.T) {
-	if _, err := NewJournal(fixedClock(), Options{Budget: MinBudget() - 1}); !errors.Is(err, ErrBudgetSmall) {
+	small, err := newLedger(MinBudget() - 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openJournal(fixedClock(), Options{}, small); !errors.Is(err, ErrBudgetSmall) {
+		t.Fatal(err)
+	}
+	if _, err := openJournal(fixedClock(), Options{}, nil); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 	if _, err := NewJournal(nil, Options{}); !errors.Is(err, ErrInvalid) {
