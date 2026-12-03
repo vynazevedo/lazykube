@@ -223,16 +223,25 @@ func quantityBytes(s string) data.Amount {
 	return data.Amount{}
 }
 
-func phase(s data.PodStatus) data.PodPhase {
-	switch s {
-	case data.StatusRunning:
-		return data.PodPhaseRunning
-	case data.StatusCompleted:
-		return data.PodPhaseSucceeded
-	case data.StatusFailed:
-		return data.PodPhaseFailed
-	case data.StatusPending, data.StatusContainerCreating:
-		return data.PodPhasePending
+var demoPhases = map[string]data.PodPhase{
+	"bilibili-raffle/bilibili-raffle-5d8f9c7b4-x2kqp": data.PodPhaseRunning,
+	"bilibili-raffle/bilibili-live-7f6b8d9c5-mn4tz":   data.PodPhaseRunning,
+	"lgo/lgo-7c5d97584-hq8wd":                         data.PodPhaseRunning,
+	"ys-odoo/psql-6bc7744f9-r7zlc":                    data.PodPhaseRunning,
+	"ys-odoo/odoo-7575bf6d8-9wjvk":                    data.PodPhaseRunning,
+	"xcx/qiandao-1605400800-k8f2m":                    data.PodPhaseSucceeded,
+	"xcx/lingqu-1605486000-4tq8n":                     data.PodPhaseSucceeded,
+	"xcx/lingqu-1605489600-b7xsd":                     data.PodPhasePending,
+	"kube-system/coredns-6799fbcd5-w9t4p":             data.PodPhaseRunning,
+	"kube-system/metrics-server-67c658944b-lm2x":      data.PodPhaseRunning,
+	"kube-system/traefik-f4564c4f4-zq7rn":             data.PodPhaseRunning,
+	"kube-system/local-path-provisioner-84db5d-h4":    data.PodPhasePending,
+	"kube-system/svclb-traefik-8c2f1-6n2vb":           data.PodPhaseRunning,
+}
+
+func demoPhase(p data.Pod) data.PodPhase {
+	if phase, ok := demoPhases[p.Key()]; ok {
+		return phase
 	}
 	return data.PodPhaseUnknown
 }
@@ -260,7 +269,7 @@ func demoCapacity(s data.Snapshot, now time.Time) data.CapacitySnapshot {
 			Namespace: p.Namespace,
 			Name:      p.Name,
 			NodeName:  p.Node,
-			Phase:     phase(p.Status),
+			Phase:     demoPhase(p),
 			SpecKnown: true,
 			Containers: []data.ContainerResources{{
 				Name:     "app",

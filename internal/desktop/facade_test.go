@@ -10,6 +10,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/vynazevedo/lazykube/internal/data"
 )
 
 var testNow = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
@@ -80,11 +82,13 @@ func TestDemoOverviewIsReadOnlyAndBounded(t *testing.T) {
 	if o.Incidents[0].Name != "svclb-traefik-8c2f1-6n2vb" || o.Incidents[0].Tone != ToneBad {
 		t.Fatalf("the worst incident comes first: %+v", o.Incidents[0])
 	}
-	if c := o.Capacity[0]; c.Resource != "CPU" || c.Requests != "90m" || c.Allocatable != "? desconhecido" || c.RequestsOfA != "--" {
-		t.Fatalf("the demo never invents a CPU allocatable: %+v", c)
+	cpu := CapacityRow{Resource: "CPU", Requests: "110m", Limits: "550m", Allocatable: "? desconhecido", RequestsOfA: "--", LimitsOfA: "--", Tone: o.Capacity[0].Tone}
+	if o.Capacity[0] != cpu {
+		t.Fatalf("CPU keeps the reservation of waiting pods and never invents an allocatable: %+v", o.Capacity[0])
 	}
-	if c := o.Capacity[1]; c.Resource != "Memória" || c.Allocatable != "3.8Gi" || c.RequestsOfA != "15%" {
-		t.Fatalf("memory comes from the same aggregator as the terminal: %+v", c)
+	mem := CapacityRow{Resource: "Memória", Requests: "704Mi", Limits: "1.38Gi", Allocatable: "3.8Gi", RequestsOfA: "18%", LimitsOfA: "36%", Tone: o.Capacity[1].Tone}
+	if o.Capacity[1] != mem {
+		t.Fatalf("memory keeps the reservation of waiting pods: %+v", o.Capacity[1])
 	}
 	if !reflect.DeepEqual(o, NewDemoFacade("v0.10.0-dev", testNow).Overview()) {
 		t.Fatal("the demo overview is deterministic")
@@ -179,5 +183,43 @@ func TestFacadeCannotReachTheClusterOrTheShell(t *testing.T) {
 				t.Errorf("the facade imports %s", dep)
 			}
 		}
+	}
+}
+
+func TestDemoPhaseIsTheKubernetesPhaseNotTheVisualStatus(t *testing.T) {
+	snap := data.NewDemo().Snapshot()
+	if len(snap.Pods) != len(demoPhases) {
+		t.Fatalf("every demo pod needs an explicit phase: %d pods, %d phases", len(snap.Pods), len(demoPhases))
+	}
+	waiting := 0
+	for _, p := range snap.Pods {
+		phase, ok := demoPhases[p.Key()]
+		if !ok {
+			t.Fatalf("demo pod %s has no explicit phase", p.Key())
+		}
+		if demoPhase(p) != phase {
+			t.Fatalf("%s: phase %s, want %s", p.Key(), demoPhase(p), phase)
+		}
+		if p.Status == data.StatusFailed {
+			waiting++
+			if phase == data.PodPhaseFailed || phase == data.PodPhaseSucceeded {
+				t.Errorf("%s shows %s (%s) but its pod is not terminal: phase %s", p.Key(), p.Status, p.Reason, phase)
+			}
+		}
+	}
+	if waiting != 2 {
+		t.Fatalf("the demo has two failing-but-waiting pods, saw %d", waiting)
+	}
+	if got := demoPhase(data.Pod{Namespace: "x", Name: "novo"}); got != data.PodPhaseUnknown {
+		t.Fatalf("a pod without a declared phase must stay unknown, got %s", got)
+	}
+	reserved := 0
+	for _, p := range demoCapacity(snap, testNow).Pods {
+		if !p.Terminal() {
+			reserved++
+		}
+	}
+	if reserved != 11 {
+		t.Fatalf("eleven non-terminal demo pods reserve capacity, saw %d", reserved)
 	}
 }
