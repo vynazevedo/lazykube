@@ -1,6 +1,6 @@
 module github.com/vynazevedo/lazykube/cmd/lazykube-desktop
 
-go 1.26.0
+go 1.26.11
 
 require (
 	github.com/vynazevedo/lazykube v0.0.0
@@ -16,9 +16,9 @@ require (
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
 	golang.org/x/term v0.46.0 // indirect
-	k8s.io/apimachinery v0.36.5 // indirect
+	k8s.io/apimachinery v0.36.7 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect
-	k8s.io/utils v0.0.0-20260210185600-b8788abfbbc2 // indirect
+	k8s.io/utils v0.0.0-20260626114624-be93311217bd // indirect
 )
 
 replace github.com/vynazevedo/lazykube => ../..
