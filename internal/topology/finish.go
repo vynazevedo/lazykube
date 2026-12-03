@@ -10,14 +10,22 @@ import (
 	"github.com/vynazevedo/lazykube/internal/appdiag"
 )
 
-func (n *nodeAcc) node(id string) Node {
+func cheapOrder(a, b version) int {
+	return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.uid, b.uid), cmp.Compare(a.rv, b.rv), cmp.Compare(a.state, b.state), cmp.Compare(a.coverage, b.coverage), cmp.Compare(a.text, b.text))
+}
+
+func (n *nodeAcc) node(id string, bud *budget) Node {
 	vs := slices.Clone(n.versions)
-	if len(vs) > 1 {
+	switch {
+	case len(vs) > 1 && len(vs) <= maxCopies && bud.dump(len(vs), "cópias da mesma identidade"):
 		for i := range vs {
 			vs[i].key = dumpKey(vs[i].src)
 		}
 		slices.SortFunc(vs, func(a, b version) int { return cmp.Compare(a.key, b.key) })
 		vs = slices.CompactFunc(vs, func(a, b version) bool { return a.key == b.key })
+	case len(vs) > 1:
+		bud.cut["cópias da mesma identidade"] = true
+		slices.SortFunc(vs, cheapOrder)
 	}
 	worstAt := 0
 	out := Node{ID: id, Kind: n.kind, Namespace: n.namespace, UID: n.uid, State: appdiag.StateNotApplicable, Coverage: appdiag.CoverageComplete, Copies: max(len(vs), n.extra)}
@@ -84,6 +92,9 @@ func capNodes(nodes []Node, limit int) ([]Node, map[string]string) {
 			order = append(order, n.Kind)
 		}
 		g.Hidden++
+		if n.Conflict() {
+			g.Conflicts++
+		}
 		g.State = max(g.State, n.State)
 		g.Coverage = appdiag.WorstCoverage(g.Coverage, n.Coverage)
 		moved[n.ID] = g.ID
@@ -93,6 +104,7 @@ func capNodes(nodes []Node, limit int) ([]Node, map[string]string) {
 		mixed := &Node{ID: groupID(KindMixed), Kind: KindMixed, State: appdiag.StateNotApplicable, Coverage: appdiag.CoverageComplete}
 		for _, k := range order[room-1:] {
 			mixed.Hidden += groups[k].Hidden
+			mixed.Conflicts += groups[k].Conflicts
 			mixed.State = max(mixed.State, groups[k].State)
 			mixed.Coverage = appdiag.WorstCoverage(mixed.Coverage, groups[k].Coverage)
 			for id, to := range moved {
@@ -109,6 +121,13 @@ func capNodes(nodes []Node, limit int) ([]Node, map[string]string) {
 		g := groups[k]
 		g.Name = fmt.Sprintf("mais %d", g.Hidden)
 		g.Text = fmt.Sprintf("%d objetos %s agrupados pelo limite de nós", g.Hidden, k)
+		if g.Conflict() {
+			g.Coverage = appdiag.WorstCoverage(g.Coverage, appdiag.CoveragePartial)
+			if g.State == appdiag.StateReady {
+				g.State = appdiag.StateUnknown
+			}
+			g.Text = fmt.Sprintf("%s; %d com cópias conflitantes", g.Text, g.Conflicts)
+		}
 		kept = append(kept, *g)
 	}
 	return kept, moved
@@ -132,10 +151,7 @@ func (b *builder) finalEdges(nodes map[string]Node, moved map[string]string) ([]
 		if from == to {
 			continue
 		}
-		sources := make([]string, 0, len(e.sources))
-		for s := range e.sources {
-			sources = append(sources, s)
-		}
+		sources := slices.Clone(e.sources)
 		slices.Sort(sources)
 		k := edgeKey{from, to, key.kind}
 		out := merged[k]
@@ -176,6 +192,7 @@ func (b *builder) sources(nodes []Node) []SourceCoverage {
 		count[n.Kind]++
 	}
 	ctlKind := workloadKind(b.in.App.Target.Kind)
+	spec := b.in.SpecSource.Coverage
 	out := []SourceCoverage{
 		{Kind: KindIngress, Coverage: setCoverage(b.in.Network.Ingresses)},
 		{Kind: KindService, Coverage: setCoverage(b.in.Network.Services)},
@@ -183,10 +200,10 @@ func (b *builder) sources(nodes []Node) []SourceCoverage {
 		{Kind: KindHPA, Coverage: b.in.App.HPASource.Coverage},
 		{Kind: KindPDB, Coverage: b.in.App.PDBSource.Coverage},
 		{Kind: KindPod, Coverage: b.in.App.PodSource.Coverage},
-		{Kind: KindNode, Coverage: setCoverage(b.in.Network.Nodes)},
-		{Kind: KindConfigMap, Coverage: b.in.ConfigSource.Coverage},
-		{Kind: KindSecret, Coverage: b.in.SecretSource.Coverage},
-		{Kind: KindPVC, Coverage: b.in.ClaimSource.Coverage},
+		{Kind: KindNode, Coverage: appdiag.WorstCoverage(spec, setCoverage(b.in.Network.Nodes))},
+		{Kind: KindConfigMap, Coverage: appdiag.WorstCoverage(spec, b.in.ConfigSource.Coverage)},
+		{Kind: KindSecret, Coverage: appdiag.WorstCoverage(spec, b.in.SecretSource.Coverage)},
+		{Kind: KindPVC, Coverage: appdiag.WorstCoverage(spec, b.in.ClaimSource.Coverage)},
 	}
 	if b.in.App.Target.Kind != appdiag.KindPod {
 		out = append(out, SourceCoverage{Kind: ctlKind, Coverage: b.in.App.ControllerSource.Coverage})
@@ -204,15 +221,16 @@ func (b *builder) sources(nodes []Node) []SourceCoverage {
 func (b *builder) finish(limit int) Graph {
 	all := make([]Node, 0, len(b.nodes))
 	for _, id := range sortedKeys(b.nodes) {
-		all = append(all, b.nodes[id].node(id))
+		all = append(all, b.nodes[id].node(id, b.budget))
 	}
-	kept, moved := capNodes(all, limit)
+	kept, moved := capNodes(slices.Clone(all), limit)
 	index := make(map[string]Node, len(kept))
 	for _, n := range kept {
 		index[n.ID] = n
 	}
 	edges, dropped := b.finalEdges(index, moved)
-	g := Graph{Target: b.diag.Target, Edges: edges, Truncated: len(moved) > 0 || dropped > 0 || b.diag.Truncated || b.rep.Truncated}
+	admPartial, admTruncated := b.adm.gaps(b.gap)
+	g := Graph{Target: b.diag.Target, Edges: edges, Truncated: len(moved) > 0 || dropped > 0 || b.diag.Truncated || b.rep.Truncated || b.truncated || admTruncated}
 	if len(moved) > 0 {
 		b.gap(fmt.Sprintf("%d nós agrupados pelo limite de %d", len(moved), limit))
 	}
@@ -237,7 +255,7 @@ func (b *builder) finish(limit int) Graph {
 			g.Partial = true
 		}
 	}
-	g.Partial = g.Partial || g.Truncated || b.diag.Partial
+	g.Partial = g.Partial || g.Truncated || b.diag.Partial || admPartial || len(b.gaps) > 0
 	g.Gaps = sortedKeys(b.gaps)
 	if len(g.Gaps) > MaxGaps {
 		g.Gaps, g.Truncated, g.Partial = g.Gaps[:MaxGaps], true, true

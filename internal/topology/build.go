@@ -15,13 +15,17 @@ import (
 	"github.com/vynazevedo/lazykube/internal/netpath"
 )
 
-const cancelStride = 256
+const (
+	cancelStride = 256
+	tickStride   = 8
+)
 
 func Build(ctx context.Context, in Input, now time.Time) (Graph, error) {
 	if err := ctx.Err(); err != nil {
 		return Graph{}, err
 	}
-	in.Network = normalGraph(in.Network, in.App.Target.Namespace)
+	adm := newAdmission()
+	in = adm.input(in)
 	rep, err := netpath.AccessContext(ctx, in.Network, netTarget(in))
 	if err != nil {
 		return Graph{}, err
@@ -33,7 +37,7 @@ func Build(ctx context.Context, in Input, now time.Time) (Graph, error) {
 	if err != nil {
 		return Graph{}, err
 	}
-	b := newBuilder(ctx, in, rep, diag)
+	b := newBuilder(ctx, in, rep, diag, adm)
 	if err := b.run(); err != nil {
 		return Graph{}, err
 	}
@@ -89,35 +93,6 @@ func dumpKey(v any) string {
 	return string(b)
 }
 
-func compareRow(a, b data.ResourceRow) int {
-	if c := cmp.Or(cmp.Compare(a.Ref.Namespace, b.Ref.Namespace), cmp.Compare(a.Ref.Name, b.Ref.Name), cmp.Compare(a.Ref.UID, b.Ref.UID), cmp.Compare(a.Ref.ResourceVersion, b.Ref.ResourceVersion)); c != 0 {
-		return c
-	}
-	return cmp.Compare(dumpKey(a), dumpKey(b))
-}
-
-func normalSet(s netpath.Set, namespace string, scoped bool) netpath.Set {
-	rows := make([]data.ResourceRow, 0, len(s.Rows))
-	for _, r := range s.Rows {
-		if !scoped || r.Ref.Namespace == namespace {
-			rows = append(rows, r)
-		}
-	}
-	slices.SortFunc(rows, compareRow)
-	s.Rows = slices.CompactFunc(rows, func(a, b data.ResourceRow) bool { return compareRow(a, b) == 0 })
-	return s
-}
-
-func normalGraph(g netpath.Graph, namespace string) netpath.Graph {
-	for _, s := range []*netpath.Set{&g.Services, &g.Slices, &g.Ingresses, &g.Policies, &g.Pods} {
-		*s = normalSet(*s, namespace, true)
-	}
-	for _, s := range []*netpath.Set{&g.Classes, &g.Nodes} {
-		*s = normalSet(*s, namespace, false)
-	}
-	return g
-}
-
 func identity(uid, namespace, name string) string {
 	if uid != "" {
 		return "uid:" + uid
@@ -129,7 +104,7 @@ func identity(uid, namespace, name string) string {
 }
 
 func nodeID(k Kind, namespace, ident string) string {
-	return string(k) + "|" + strconv.QuoteToASCII(appdiag.Sanitize(namespace)) + "|" + strconv.QuoteToASCII(appdiag.Sanitize(ident))
+	return strconv.QuoteToASCII(string(k)) + "|" + strconv.QuoteToASCII(namespace) + "|" + strconv.QuoteToASCII(ident)
 }
 
 type version struct {
@@ -160,7 +135,7 @@ type edgeKey struct {
 
 type edgeAcc struct {
 	state   appdiag.State
-	sources map[string]bool
+	sources []string
 }
 
 type builder struct {
@@ -181,10 +156,14 @@ type builder struct {
 	ctlID     string
 	ctl       *appdiag.Controller
 	svcByName map[string]string
+	adm       *admission
+	budget    *budget
+	ticks     int
+	truncated bool
 }
 
-func newBuilder(ctx context.Context, in Input, rep netpath.Report, diag appdiag.Report) *builder {
-	b := &builder{ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
+func newBuilder(ctx context.Context, in Input, rep netpath.Report, diag appdiag.Report, adm *admission) *builder {
+	b := &builder{adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
 	for _, l := range append(slices.Clone(diag.Path), diag.Conditions...) {
 		for _, e := range l.Evidence {
 			if e.UID == "" {
@@ -209,6 +188,10 @@ func (b *builder) add(k Kind, namespace, uid, name string, v version, links ...a
 	id := nodeID(k, namespace, identity(uid, namespace, name))
 	n := b.nodes[id]
 	if n == nil {
+		if len(b.nodes) >= maxPendingNodes {
+			b.budget.cut["nós intermediários"] = true
+			return ""
+		}
 		n = &nodeAcc{kind: k, namespace: appdiag.Sanitize(namespace), uid: appdiag.Sanitize(uid), links: map[appdiag.LinkID]bool{}}
 		b.nodes[id] = n
 	}
@@ -235,11 +218,17 @@ func (b *builder) link(from, to string, k EdgeKind, st appdiag.State, source str
 	key := edgeKey{from, to, k}
 	e := b.edges[key]
 	if e == nil {
-		e = &edgeAcc{state: st, sources: map[string]bool{}}
+		if len(b.edges) >= maxPendingEdges {
+			b.budget.cut["arestas intermediárias"] = true
+			return
+		}
+		e = &edgeAcc{state: st}
 		b.edges[key] = e
 	}
 	e.state = max(e.state, st)
-	e.sources[source] = true
+	if !slices.Contains(e.sources, source) {
+		e.sources = append(e.sources, source)
+	}
 }
 
 func (b *builder) citedState(uid string, own appdiag.State) appdiag.State {
@@ -251,6 +240,14 @@ func (b *builder) citedState(uid string, own appdiag.State) appdiag.State {
 
 func (b *builder) canceled(i int) bool {
 	return i%cancelStride == 0 && b.ctx.Err() != nil
+}
+
+func (b *builder) tick() error {
+	b.ticks++
+	if b.ticks%tickStride == 0 {
+		return b.ctx.Err()
+	}
+	return nil
 }
 
 func (b *builder) run() error {
@@ -288,13 +285,20 @@ func generation(g int64) appdiag.Count {
 func (b *builder) controller() error {
 	t := b.in.App.Target
 	if t.Kind == appdiag.KindPod {
+		if t.UID == "" {
+			b.gap("alvo sem UID; nenhum objeto é associado")
+		}
 		return nil
 	}
 	rollout, _ := b.diag.Link(appdiag.LinkRollout)
 	c := b.in.App.Controller
 	src := b.in.App.ControllerSource.Coverage
-	if c == nil || c.UID != t.UID && t.UID != "" || c.Namespace != t.Namespace {
-		b.gap("controlador não lido ou de outra identidade")
+	if t.UID == "" || c == nil || c.UID != t.UID || c.Namespace != t.Namespace || c.Name != t.Name || c.Kind != t.Kind {
+		if t.UID == "" {
+			b.gap("alvo sem UID; nenhum objeto é associado")
+		} else {
+			b.gap("controlador não lido ou de outra identidade")
+		}
 		b.ctlID = b.add(workloadKind(t.Kind), t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "controlador não lido"}, appdiag.LinkRollout)
 		return nil
 	}
@@ -305,13 +309,11 @@ func (b *builder) controller() error {
 		text = rollout.Text
 	}
 	b.ctlID = b.add(workloadKind(c.Kind), c.Namespace, c.UID, c.Name, version{src: c, rv: c.ResourceVersion, generation: generation(c.Generation), state: st, coverage: appdiag.WorstCoverage(src, rollout.Coverage), text: text}, appdiag.LinkRollout)
-	if c.UID != "" {
-		b.owners[c.UID] = b.ctlID
-	}
+	b.owners[c.UID] = b.ctlID
 	return nil
 }
 
-func groupBy[T any](items []T, id func(T) string) [][]T {
+func groupBy[T any](bud *budget, items []T, id func(T) string) [][]T {
 	index := map[string]int{}
 	var out [][]T
 	for _, it := range items {
@@ -328,6 +330,10 @@ func groupBy[T any](items []T, id func(T) string) [][]T {
 	}
 	for i, g := range out {
 		if len(g) == 1 {
+			continue
+		}
+		if len(g) > maxCopies || !bud.dump(len(g), "cópias da mesma identidade") {
+			bud.cut["cópias da mesma identidade"] = true
 			continue
 		}
 		keys := make([]string, len(g))
@@ -369,7 +375,7 @@ func (b *builder) replicaSets() error {
 		return nil
 	}
 	src := b.in.App.ReplicaSetSource.Coverage
-	for _, g := range groupBy(inNamespace(b.in.App.ReplicaSets, b.ns, func(r appdiag.ReplicaSet) string { return r.Namespace }), func(r appdiag.ReplicaSet) string { return identity(r.UID, r.Namespace, r.Name) }) {
+	for _, g := range groupBy(b.budget, b.in.App.ReplicaSets, func(r appdiag.ReplicaSet) string { return identity(r.UID, r.Namespace, r.Name) }) {
 		if !slices.ContainsFunc(g, func(r appdiag.ReplicaSet) bool { return b.owners[r.OwnerUID] == b.ctlID }) {
 			continue
 		}
@@ -425,16 +431,6 @@ func podText(p appdiag.Pod) string {
 	return strings.Join(parts, " · ")
 }
 
-func inNamespace[T any](items []T, namespace string, ns func(T) string) []T {
-	out := make([]T, 0, len(items))
-	for _, it := range items {
-		if ns(it) == namespace {
-			out = append(out, it)
-		}
-	}
-	return out
-}
-
 func (b *builder) mine(p appdiag.Pod) bool {
 	t := b.in.App.Target
 	if t.Kind == appdiag.KindPod {
@@ -447,7 +443,7 @@ func (b *builder) mine(p appdiag.Pod) bool {
 func (b *builder) podsAndOwners() error {
 	uids := map[string]bool{}
 	src := b.in.App.PodSource.Coverage
-	for _, g := range groupBy(inNamespace(b.in.App.Pods, b.ns, func(p appdiag.Pod) string { return p.Namespace }), func(p appdiag.Pod) string { return identity(p.UID, p.Namespace, p.Name) }) {
+	for _, g := range groupBy(b.budget, b.in.App.Pods, func(p appdiag.Pod) string { return identity(p.UID, p.Namespace, p.Name) }) {
 		if !slices.ContainsFunc(g, b.mine) {
 			continue
 		}
@@ -464,7 +460,18 @@ func (b *builder) podsAndOwners() error {
 			b.podFacts[r.Ref.UID] = r.Network.Pod
 		}
 	}
+	if len(b.pods) > appdiag.MaxPods {
+		src = appdiag.WorstCoverage(src, appdiag.CoveragePartial)
+		b.gap(fmt.Sprintf("%d pods associados; o diagnóstico avalia só %d, então nenhum pod fica pronto por ele", len(b.pods), appdiag.MaxPods))
+	}
+	if t := b.in.App.Target; t.Kind == appdiag.KindPod && len(b.pods) == 0 {
+		b.gap("pod alvo não lido")
+		b.add(KindPod, t.Namespace, t.UID, t.Name, version{src: "alvo", rv: t.ResourceVersion, state: appdiag.StateUnknown, coverage: appdiag.WorstCoverage(src, appdiag.CoverageUnknown), text: "pod alvo não lido"}, appdiag.LinkPods)
+	}
 	for _, key := range sortedKeys(b.pods) {
+		if err := b.tick(); err != nil {
+			return err
+		}
 		g := b.pods[key]
 		var id string
 		for _, p := range g {
@@ -521,7 +528,14 @@ func (b *builder) routeGap() appdiag.Coverage {
 func (b *builder) services() error {
 	set := b.in.Network.Services
 	src := setCoverage(set)
-	for _, g := range groupBy(set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	keys := sortedKeys(b.pods)
+	labels := make(map[string][]data.Labels, len(keys))
+	for _, key := range keys {
+		for _, p := range b.pods[key] {
+			labels[key] = append(labels[key], labelsOf(p, b.podFacts[p.UID]))
+		}
+	}
+	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
 		var selected []string
 		readable := true
 		for _, r := range g {
@@ -529,9 +543,15 @@ func (b *builder) services() error {
 				readable = false
 				continue
 			}
-			for _, key := range sortedKeys(b.pods) {
-				for _, p := range b.pods[key] {
-					if netpath.Selects(r.Network.Service.Selector, labelsOf(p, b.podFacts[p.UID])) {
+			if err := b.tick(); err != nil {
+				return err
+			}
+			if !b.budget.charge(len(keys)*(1+len(r.Network.Service.Selector)), "seletores de Service") {
+				return nil
+			}
+			for _, key := range keys {
+				for _, l := range labels[key] {
+					if netpath.Selects(r.Network.Service.Selector, l) {
 						selected = append(selected, key)
 						break
 					}
@@ -563,6 +583,17 @@ func (b *builder) services() error {
 	return nil
 }
 
+func selectorSize(s *appdiag.Selector) int {
+	if s == nil {
+		return 0
+	}
+	n := len(s.MatchLabels)
+	for _, e := range s.Expressions {
+		n += 1 + len(e.Values)
+	}
+	return n
+}
+
 func readiness(p appdiag.Pod, facts *data.PodFacts) appdiag.State {
 	st := podOwn(p, facts)
 	if st == appdiag.StateBroken || st == appdiag.StateNotApplicable {
@@ -591,7 +622,7 @@ func (b *builder) endpointState(service string) (appdiag.State, bool) {
 func (b *builder) endpointSlices() error {
 	set := b.in.Network.Slices
 	src := setCoverage(set)
-	for _, g := range groupBy(set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
 		var owners []string
 		for _, r := range g {
 			if r.Network == nil || r.Network.Slice == nil || r.Network.Truncated {
@@ -611,7 +642,7 @@ func (b *builder) endpointSlices() error {
 			if r.Network != nil && r.Network.Slice != nil && !r.Network.Truncated {
 				s := r.Network.Slice
 				st, found := b.endpointState(s.Service)
-				v.state, v.coverage, v.text = st, src, fmt.Sprintf("%s · %d de %d endpoints prontos", cmp.Or(s.AddressType, "família não lida"), s.Ready, s.Total)
+				v.state, v.coverage, v.text = st, src, fmt.Sprintf("%s · %d de %d endpoints prontos · pods dos endpoints não ligados: targetRef sem UID", cmp.Or(s.AddressType, "família não lida"), s.Ready, s.Total)
 				if !found {
 					v.state, v.coverage = appdiag.StateUnknown, appdiag.WorstCoverage(src, b.routeGap())
 				}
@@ -626,6 +657,9 @@ func (b *builder) endpointSlices() error {
 }
 
 func (b *builder) versionState(id string) appdiag.State {
+	if b.nodes[id] == nil {
+		return appdiag.StateUnknown
+	}
 	st := appdiag.StateNotApplicable
 	for _, v := range b.nodes[id].versions {
 		st = max(st, v.state)
@@ -686,7 +720,7 @@ func ingressRoutes(routes []appdiag.RouteVerdict, namespace, name, service strin
 func (b *builder) ingresses() error {
 	set := b.in.Network.Ingresses
 	src := setCoverage(set)
-	for _, g := range groupBy(set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
+	for _, g := range groupBy(b.budget, set.Rows, func(r data.ResourceRow) string { return identity(r.Ref.UID, r.Ref.Namespace, r.Ref.Name) }) {
 		type hop struct{ service, source string }
 		var hops []hop
 		for _, r := range g {
@@ -727,7 +761,7 @@ func (b *builder) hpas() error {
 		return nil
 	}
 	src := b.in.App.HPASource.Coverage
-	for _, g := range groupBy(b.in.App.HPAs, func(h appdiag.HPA) string { return identity(h.UID, "", h.Name) }) {
+	for _, g := range groupBy(b.budget, b.in.App.HPAs, func(h appdiag.HPA) string { return identity(h.UID, "", h.Name) }) {
 		if !slices.ContainsFunc(g, func(h appdiag.HPA) bool {
 			return h.TargetKind == string(b.ctl.Kind) && h.TargetName == b.ctl.Name
 		}) {
@@ -748,14 +782,21 @@ func (b *builder) hpas() error {
 
 func (b *builder) pdbs() error {
 	src := b.in.App.PDBSource.Coverage
-	for _, g := range groupBy(b.in.App.PDBs, func(p appdiag.PDB) string { return identity(p.UID, "", p.Name) }) {
+	keys := sortedKeys(b.pods)
+	for _, g := range groupBy(b.budget, b.in.App.PDBs, func(p appdiag.PDB) string { return identity(p.UID, "", p.Name) }) {
 		type hit struct {
 			pod   string
 			state appdiag.State
 		}
 		var hits []hit
 		for _, d := range g {
-			for _, key := range sortedKeys(b.pods) {
+			if err := b.tick(); err != nil {
+				return err
+			}
+			if !b.budget.charge(len(keys)*(1+selectorSize(d.Selector)), "seletores de PDB") {
+				return nil
+			}
+			for _, key := range keys {
 				for _, p := range b.pods[key] {
 					ok, known := d.Selector.Matches(p.Labels)
 					switch {

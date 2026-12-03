@@ -1,21 +1,35 @@
 package topology
 
 import (
+	"fmt"
 	"slices"
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
 	"github.com/vynazevedo/lazykube/internal/data"
 )
 
-func clipRefs(refs []string) []string {
+func (b *builder) clipRefs(refs []string) ([]string, bool) {
+	cut := len(refs) > maxRefsPerKind
+	if cut {
+		refs = refs[:maxRefsPerKind]
+	}
+	if !b.budget.charge(len(refs), "referências de pod") {
+		return nil, true
+	}
 	out := slices.Clone(refs)
 	slices.Sort(out)
 	out = slices.Compact(out)
-	out = slices.DeleteFunc(out, func(s string) bool { return s == "" })
+	out = slices.DeleteFunc(out, func(s string) bool {
+		if s != "" && !validName(s, maxName) {
+			b.adm.rejected["referências de pod"]++
+			return true
+		}
+		return s == ""
+	})
 	if len(out) > maxReferences {
-		out = out[:maxReferences]
+		out, cut = out[:maxReferences], true
 	}
-	return out
+	return out, cut
 }
 
 func (b *builder) specs() error {
@@ -34,50 +48,86 @@ func (b *builder) specs() error {
 		}
 		nodes[r.Ref.Name] = append(nodes[r.Ref.Name], r)
 	}
-	configs, secrets, claims := byName(b.ns, b.in.ConfigMaps, func(o Object) Object { return o }), byName(b.ns, b.in.Secrets, func(o Object) Object { return o }), byName(b.ns, b.in.Claims, func(c Claim) Object { return c.Object })
-	for _, g := range groupBy(b.in.Specs, func(s PodSpec) string { return identity(s.UID, s.Namespace, s.Name) }) {
+	m := mounter{b: b, ids: map[string]string{}, configs: byName(b.in.ConfigMaps, func(o Object) Object { return o }), secrets: byName(b.in.Secrets, func(o Object) Object { return o }), claims: byName(b.in.Claims, func(c Claim) Object { return c.Object }), nodes: nodes}
+	withSpec := map[string]bool{}
+	for _, g := range groupBy(b.budget, b.in.Specs, func(s PodSpec) string { return identity(s.UID, s.Namespace, s.Name) }) {
+		if err := b.tick(); err != nil {
+			return err
+		}
 		key, ok := podByUID[g[0].UID]
 		if !ok || g[0].UID == "" {
 			continue
 		}
+		withSpec[key] = true
 		pod := b.podIDs[key]
-		mine := slices.DeleteFunc(slices.Clone(g), func(s PodSpec) bool { return s.Namespace != b.ns })
-		if len(mine) == 0 {
+		if pod == "" {
 			continue
 		}
-		if len(mine) > 1 {
-			b.nodes[pod].extra = max(b.nodes[pod].extra, len(mine))
-			b.gap("spec do pod " + mine[0].Name + " com cópias conflitantes")
+		if len(g) > 1 {
+			b.nodes[pod].extra = max(b.nodes[pod].extra, len(g))
+			b.gap("spec do pod " + minName(g) + " com cópias conflitantes")
 		}
-		for _, s := range mine {
+		for _, s := range g {
 			if s.Node != "" {
-				b.scheduled(pod, s.Node, nodes[s.Node])
+				m.scheduled(pod, s.Node)
 			}
-			for _, name := range clipRefs(s.ConfigMaps) {
-				b.mount(pod, KindConfigMap, name, configs[name], nil, b.in.ConfigSource.Coverage, "spec.volumes ou env")
+			cms, cut1 := b.clipRefs(s.ConfigMaps)
+			secs, cut2 := b.clipRefs(s.Secrets)
+			pvcs, cut3 := b.clipRefs(s.Claims)
+			for _, name := range cms {
+				m.mount(pod, KindConfigMap, name, b.in.ConfigSource.Coverage, "spec.volumes ou env")
 			}
-			for _, name := range clipRefs(s.Secrets) {
-				b.mount(pod, KindSecret, name, secrets[name], nil, b.in.SecretSource.Coverage, "spec.volumes ou env, somente o nome")
+			for _, name := range secs {
+				m.mount(pod, KindSecret, name, b.in.SecretSource.Coverage, "spec.volumes ou env, somente o nome")
 			}
-			for _, name := range clipRefs(s.Claims) {
-				b.mount(pod, KindPVC, name, nil, claims[name], b.in.ClaimSource.Coverage, "spec.volumes[].persistentVolumeClaim")
+			for _, name := range pvcs {
+				m.mount(pod, KindPVC, name, b.in.ClaimSource.Coverage, "spec.volumes[].persistentVolumeClaim")
 			}
-			if len(s.ConfigMaps) > maxReferences || len(s.Secrets) > maxReferences || len(s.Claims) > maxReferences {
+			if cut1 || cut2 || cut3 {
+				b.truncated = true
 				b.gap("pod " + s.Name + " com referências acima do limite")
 			}
 		}
 	}
+	missing := 0
+	for key := range b.pods {
+		if !withSpec[key] {
+			missing++
+		}
+	}
+	if missing > 0 && b.in.SpecSource.Coverage == appdiag.CoverageComplete {
+		b.gap(fmt.Sprintf("%d pods sem spec lida", missing))
+	}
+	if c := b.in.SpecSource.Coverage; c != appdiag.CoverageComplete {
+		b.gap("specs de pod com cobertura " + c.String() + "; nodes e configuração podem faltar")
+	}
 	return nil
 }
 
-func byName[T any](namespace string, items []T, obj func(T) Object) map[string][]T {
+func minName(g []PodSpec) string {
+	name := g[0].Name
+	for _, s := range g[1:] {
+		name = min(name, s.Name)
+	}
+	return name
+}
+
+func byName[T any](items []T, obj func(T) Object) map[string][]T {
 	out := map[string][]T{}
 	for _, it := range items {
-		if o := obj(it); o.Namespace == namespace {
-			out[o.Name] = append(out[o.Name], it)
-		}
+		o := obj(it)
+		out[o.Name] = append(out[o.Name], it)
 	}
 	return out
+}
+
+type mounter struct {
+	b       *builder
+	ids     map[string]string
+	configs map[string][]Object
+	secrets map[string][]Object
+	claims  map[string][]Claim
+	nodes   map[string][]data.ResourceRow
 }
 
 func nodeState(r data.ResourceRow) (appdiag.State, string) {
@@ -93,7 +143,17 @@ func nodeState(r data.ResourceRow) (appdiag.State, string) {
 	return appdiag.StateUnknown, "Ready não lido"
 }
 
-func (b *builder) scheduled(pod, name string, rows []data.ResourceRow) {
+func (m mounter) scheduled(pod, name string) {
+	key := string(KindNode) + "|" + name
+	id, ok := m.ids[key]
+	if !ok {
+		id = m.b.addNode(name, m.nodes[name])
+		m.ids[key] = id
+	}
+	m.b.link(pod, id, EdgeSchedules, m.b.versionState(id), "spec.nodeName")
+}
+
+func (b *builder) addNode(name string, rows []data.ResourceRow) string {
 	set := b.in.Network.Nodes
 	src := setCoverage(set)
 	var id string
@@ -104,13 +164,13 @@ func (b *builder) scheduled(pod, name string, rows []data.ResourceRow) {
 		}
 		id = b.add(KindNode, "", "", name, v)
 	}
-	for _, r := range groupBy(rows, func(r data.ResourceRow) string { return r.Ref.Name }) {
+	for _, r := range groupBy(b.budget, rows, func(r data.ResourceRow) string { return r.Ref.Name }) {
 		for _, c := range r {
 			st, text := nodeState(c)
 			id = b.add(KindNode, "", "", name, version{src: c, uid: c.Ref.UID, rv: c.Ref.ResourceVersion, state: st, coverage: src, text: text})
 		}
 	}
-	b.link(pod, id, EdgeSchedules, b.versionState(id), "spec.nodeName")
+	return id
 }
 
 func claimState(phase string) (appdiag.State, string) {
@@ -125,7 +185,27 @@ func claimState(phase string) (appdiag.State, string) {
 	return appdiag.StateUnknown, "fase não lida"
 }
 
-func (b *builder) mount(pod string, k Kind, name string, objs []Object, claims []Claim, src appdiag.Coverage, source string) {
+func (m mounter) mount(pod string, k Kind, name string, src appdiag.Coverage, source string) {
+	key := string(k) + "|" + name
+	id, ok := m.ids[key]
+	if !ok {
+		var objs []Object
+		var claims []Claim
+		switch k {
+		case KindConfigMap:
+			objs = m.configs[name]
+		case KindSecret:
+			objs = m.secrets[name]
+		default:
+			claims = m.claims[name]
+		}
+		id = m.b.addObject(k, name, objs, claims, src)
+		m.ids[key] = id
+	}
+	m.b.link(pod, id, EdgeMounts, m.b.versionState(id), source)
+}
+
+func (b *builder) addObject(k Kind, name string, objs []Object, claims []Claim, src appdiag.Coverage) string {
 	type found struct {
 		obj   Object
 		src   any
@@ -151,5 +231,5 @@ func (b *builder) mount(pod string, k Kind, name string, objs []Object, claims [
 	for _, h := range hits {
 		id = b.add(k, b.ns, "", name, version{src: h.src, uid: h.obj.UID, rv: h.obj.ResourceVersion, state: h.state, coverage: src, text: h.text})
 	}
-	b.link(pod, id, EdgeMounts, b.versionState(id), source)
+	return id
 }

@@ -107,11 +107,12 @@ type Node struct {
 	Text            string
 	Links           []appdiag.LinkID
 	Copies          int
+	Conflicts       int
 	Hidden          int
 	Position        Position
 }
 
-func (n Node) Conflict() bool { return n.Copies > 1 }
+func (n Node) Conflict() bool { return n.Copies > 1 || n.Conflicts > 0 }
 
 func (n Node) Group() bool { return n.Hidden > 0 }
 
