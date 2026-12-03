@@ -2,7 +2,11 @@
 
 package main
 
-import "github.com/wailsapp/wails/v3/pkg/application"
+import (
+	"net/http"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+)
 
 func extraServices() []application.Service {
 	return nil
@@ -23,3 +27,7 @@ func profileReady(string) {}
 func runtimeReadySeen() {}
 
 func afterReady(*application.App, *application.WebviewWindow) {}
+
+func testAssets(next http.Handler) http.Handler {
+	return next
+}

@@ -45,7 +45,7 @@ func TestReleaseBuildCarriesNoTestCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, marker := range []string{"E2E-BLOCKED", "E2E-SERVED", "e2e-report", "LAZYKUBE_DESKTOP_E2E", "LAZYKUBE_E2E_GUARD", "navegacao-externa"} {
+	for _, marker := range []string{"E2E-BLOCKED", "E2E-SERVED", "e2e-report", "LAZYKUBE_DESKTOP_E2E", "LAZYKUBE_E2E_GUARD", "navegacao-externa", "e2e-marker", "e2e-frame-"} {
 		if bytes.Contains(b, []byte(marker)) {
 			t.Errorf("release binary contains test marker %q", marker)
 		}

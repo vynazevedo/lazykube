@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -18,6 +19,35 @@ const e2eOptIn = "LAZYKUBE_DESKTOP_E2E"
 
 //go:embed e2e_probe.js
 var probeJS string
+
+//go:embed e2e_marker.js
+var markerJS string
+
+var markerContexts = []string{"main", "srcdoc", "sameOrigin", "shadowOpenSrc", "shadowClosedSrc", "shadowOpenSrcdoc", "shadowClosedSrcdoc"}
+
+func testAssets(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		if !guardReady.Load() || req.Method != http.MethodGet || req.URL.RawQuery != "" {
+			next.ServeHTTP(rw, req)
+			return
+		}
+		for _, ctx := range markerContexts {
+			switch req.URL.Path {
+			case "/e2e-marker-" + ctx + ".js":
+				securityHeaders(rw.Header())
+				rw.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+				_, _ = rw.Write([]byte(markerJS))
+				return
+			case "/e2e-frame-" + ctx + ".html":
+				securityHeaders(rw.Header())
+				rw.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = rw.Write([]byte(`<!doctype html><p>FRAME</p><script src="/e2e-marker-` + ctx + `.js"></script>`))
+				return
+			}
+		}
+		next.ServeHTTP(rw, req)
+	})
+}
 
 var e2eOut sync.Mutex
 

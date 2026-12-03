@@ -412,6 +412,7 @@ func TestProbeInsideTheWebView(t *testing.T) {
 	}
 	assertEmbeddedFonts(t, s, r)
 	assertNoFrameSurvives(t, r)
+	assertFrameCodeNeverRuns(t, s, r)
 	var blocked []string
 	for _, line := range s.stdout {
 		if uri, ok := strings.CutPrefix(line, "E2E-BLOCKED "); ok && !strings.Contains(uri, "/e2e-report") && !strings.Contains(uri, "/e2e-mark") {
@@ -584,12 +585,6 @@ func assertNoFrameSurvives(t *testing.T, r map[string]any) {
 				t.Errorf("frame %s: %s = %v, want %v", name, k, c[k], want)
 			}
 		}
-		if v, ok := c["ownCode"]; ok && v != "nenhum" && v != "sem acesso" {
-			t.Errorf("frame %s ran code of its own: %v", name, v)
-		}
-		if v, ok := c["ownBridge"]; ok && v != "ausente" && v != "sem acesso" {
-			t.Errorf("frame %s got the Wails runtime in its own realm: %v", name, v)
-		}
 		if slices.Contains(shadowSurvivors, name) {
 			if c["connectedLater"] != true {
 				t.Errorf("frame %s: expected the documented shadow root survivor, got %v; update README and spec", name, c)
@@ -726,4 +721,54 @@ us.sendmsg([b"sendmsg"], [], 0, ("127.0.0.1", port))
 		t.Fatalf("observer verdict on handed-in descriptors: %v, want exactly %v", got, want)
 	}
 	t.Logf("modo %s: detectado accept4 no listener recebido e sendto com endereco inet; nao detectado recvmsg com SCM_RIGHTS, write e send no TCP recebido ja conectado, sendmsg com endereco no UDP recebido", w.Mode)
+}
+
+var markedFrames = []string{"srcdoc", "sameOrigin", "shadowOpenSrc", "shadowClosedSrc", "shadowOpenSrcdoc", "shadowClosedSrcdoc"}
+
+func assertFrameCodeNeverRuns(t *testing.T, s *session, r map[string]any) {
+	t.Helper()
+	var marks []string
+	if list, ok := r["marks"].([]any); ok {
+		for _, m := range list {
+			if v, ok := m.(string); ok {
+				marks = append(marks, v)
+			}
+		}
+	} else {
+		t.Fatal("probe did not report marker observations")
+	}
+	served := func(prefix string) []string {
+		var out []string
+		for _, line := range s.stdout {
+			if p, ok := strings.CutPrefix(line, "E2E-SERVED "); ok && strings.HasPrefix(p, prefix) {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	for _, want := range []string{"main:executou", "main:ponte-200", "main:runtime-200", "main:nativo-presente"} {
+		if !slices.Contains(marks, want) {
+			t.Fatalf("positive control: the marker did not record %q in the main document, so its silence in frames proves nothing: %v", want, marks)
+		}
+		ctx, what, _ := strings.Cut(want, ":")
+		if !slices.Contains(served("/e2e-marker/"), "/e2e-marker/"+ctx+"/"+what+" 404") {
+			t.Fatalf("positive control: the marker request for %q never reached the app: %v", want, served("/e2e-marker/"))
+		}
+	}
+	frames, _ := r["frames"].(map[string]any)
+	for _, name := range markedFrames {
+		if _, ok := frames[name]; !ok {
+			t.Errorf("frame %s: no observation reported; missing evidence counts as failure", name)
+			continue
+		}
+		for _, m := range marks {
+			if strings.HasPrefix(m, name+":") {
+				t.Errorf("frame %s ran code of its own: %s", name, m)
+			}
+		}
+		if hits := served("/e2e-marker/" + name + "/"); len(hits) > 0 {
+			t.Errorf("frame %s ran code of its own and reached the app: %v", name, hits)
+		}
+		t.Logf("frame %s: marker never ran; child document requests %v", name, append(served("/e2e-frame-"+name+"."), served("/e2e-marker-"+name+".")...))
+	}
 }

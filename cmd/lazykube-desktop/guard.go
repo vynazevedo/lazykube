@@ -129,7 +129,7 @@ func (r *statusRecorder) Write(b []byte) (int, error) {
 }
 
 func guardMiddleware(next http.Handler) http.Handler {
-	gated := gateMiddleware(next)
+	gated := testAssets(gateMiddleware(next))
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		hook := servedRequest.Load()
 		if hook == nil {

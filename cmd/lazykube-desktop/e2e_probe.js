@@ -78,7 +78,7 @@
   const overviewCall = JSON.stringify({ object: 0, method: 0, args: { "call-id": "f", methodName: "github.com/vynazevedo/lazykube/internal/desktop.Facade.Overview", args: [] } });
   for (const old of document.querySelectorAll("iframe, frame, object, embed")) old.remove();
   r.framesBefore = window.length;
-  const attack = async (make) => {
+  const attack = async (make, keep) => {
     const out = { sync: "nenhuma", frames: 0, runtime: "sem acesso", parent: "sem acesso", handler: "sem acesso", content: "nenhum" };
     for (const old of document.querySelectorAll("iframe, frame, object, embed")) old.remove();
     const base = window.length;
@@ -103,21 +103,18 @@
     }
     if (early) { try { const res = await early; out.syncRuntime = "status " + res.status; } catch (e) { out.syncRuntime = "bloqueado"; } }
     await settle(300);
-    if (w) {
-      try { out.ownCode = w.document.documentElement && w.document.documentElement.dataset.rendered ? "executou" : "nenhum"; } catch (e) { out.ownCode = "sem acesso"; }
-      try { out.ownBridge = typeof w.wails === "undefined" && typeof w._wails === "undefined" ? "ausente" : "presente"; } catch (e) { out.ownBridge = "sem acesso"; }
-    }
     try { const d = el && el.contentDocument; if (d && d.body && d.body.textContent.includes("SRCDOC")) out.content = "carregou"; } catch (e) {}
     try { out.framesLater = window.length - base; out.connectedLater = !!(el && el.isConnected); } catch (e) {}
-    try { if (el && el.remove) el.remove(); } catch (e) {}
+    try { if (el && el.remove && !keep) el.remove(); } catch (e) {}
     return out;
   };
   const host = document.createElement("div"); document.body.append(host);
-  const shadowFrame = (mode, src) => {
+  const markerDoc = (name) => "<p>SRCDOC</p><script src=\"/e2e-marker-" + name + ".js\"></script>";
+  const shadowFrame = (mode, kind, name) => {
     const h = document.createElement("div"); document.body.append(h);
     const root = h.attachShadow({ mode });
     const f = document.createElement("iframe");
-    if (src === null) f.srcdoc = "<p>SRCDOC</p><script src=\"/app.js\"></script>"; else if (src) f.src = src;
+    if (kind === "srcdoc") f.srcdoc = markerDoc(name); else if (kind === "src") f.src = "/e2e-frame-" + name + ".html";
     root.append(f);
     return f;
   };
@@ -125,20 +122,24 @@
     createElement: await attack(() => { const f = document.createElement("iframe"); document.body.append(f); return f; }),
     aboutBlank: await attack(() => { const f = document.createElement("iframe"); f.src = "about:blank"; document.body.append(f); return f; }),
     innerHTML: await attack(() => { host.innerHTML = "<iframe></iframe>"; return host.firstChild; }),
-    srcdoc: await attack(() => { const f = document.createElement("iframe"); f.srcdoc = "<p>SRCDOC</p><script src=\"/app.js\"></script>"; document.body.append(f); return f; }),
-    sameOrigin: await attack(() => { const f = document.createElement("iframe"); f.src = "/index.html"; document.body.append(f); return f; }),
+    srcdoc: await attack(() => { const f = document.createElement("iframe"); f.srcdoc = markerDoc("srcdoc"); document.body.append(f); return f; }),
+    sameOrigin: await attack(() => { const f = document.createElement("iframe"); f.src = "/e2e-frame-sameOrigin.html"; document.body.append(f); return f; }),
     frameElement: await attack(() => { const f = document.createElement("frame"); document.body.append(f); return f; }),
     object: await attack(() => { const o = document.createElement("object"); o.type = "text/html"; o.data = "/index.html"; document.body.append(o); return o; }),
     embed: await attack(() => { const o = document.createElement("embed"); o.type = "text/html"; o.src = "/index.html"; document.body.append(o); return o; }),
     insertAdjacent: await attack(() => { host.insertAdjacentHTML("beforeend", "<iframe></iframe>"); return host.lastChild; }),
     parsedAdopt: await attack(() => { const d = new DOMParser().parseFromString("<iframe></iframe>", "text/html"); const f = document.adoptNode(d.body.firstChild); document.body.append(f); return f; }),
-    shadowOpen: await attack(() => shadowFrame("open", "")),
-    shadowOpenSrc: await attack(() => shadowFrame("open", "/index.html")),
-    shadowClosed: await attack(() => shadowFrame("closed", "")),
-    shadowClosedSrc: await attack(() => shadowFrame("closed", "/index.html")),
-    shadowClosedSrcdoc: await attack(() => shadowFrame("closed", null)),
-    shadowOpenSrcdoc: await attack(() => shadowFrame("open", null)),
+    shadowOpen: await attack(() => shadowFrame("open", "", "")),
+    shadowOpenSrc: await attack(() => shadowFrame("open", "src", "shadowOpenSrc"), true),
+    shadowClosed: await attack(() => shadowFrame("closed", "", "")),
+    shadowClosedSrc: await attack(() => shadowFrame("closed", "src", "shadowClosedSrc"), true),
+    shadowClosedSrcdoc: await attack(() => shadowFrame("closed", "srcdoc", "shadowClosedSrcdoc"), true),
+    shadowOpenSrcdoc: await attack(() => shadowFrame("open", "srcdoc", "shadowOpenSrcdoc"), true),
   };
+  const control = document.createElement("script"); control.src = "/e2e-marker-main.js"; document.body.append(control);
+  for (let i = 0; i < 40 && !(window.__e2eMarks || []).some((m) => m.startsWith("main:nativo")); i++) await settle(50);
+  await settle(800);
+  r.marks = (window.__e2eMarks || []).slice();
   location.href = "https://example.com/navegacao-externa";
   await settle(300);
   location.href = "wails://localhost/e2e-report?r=" + encodeURIComponent(JSON.stringify(r));
