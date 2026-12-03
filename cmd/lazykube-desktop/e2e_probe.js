@@ -8,9 +8,14 @@
   r.changes = document.querySelectorAll("#changes li").length;
   r.capacity = document.querySelectorAll("#capacity tr").length;
   r.nodes = document.getElementById("nodes").textContent;
-  r.fontTitle = document.fonts.check('700 16px "Space Grotesk"');
-  r.fontText = document.fonts.check('400 16px "Inter"');
-  r.fontMono = document.fonts.check('400 16px "JetBrains Mono"');
+  try { await document.fonts.ready; } catch (e) {}
+  try { await Promise.allSettled([...document.fonts].map((face) => face.load())); } catch (e) {}
+  r.fontFaces = [];
+  try { document.fonts.forEach((face) => r.fontFaces.push(face.family.replace(/["']/g, "") + " " + face.weight + " " + face.status)); } catch (e) {}
+  r.fontFaces.sort();
+  const used = (sel) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).fontFamily : "ausente"; };
+  r.fontUsed = { title: used(".brand-name"), text: used("body"), mono: used(".badge strong") };
+  r.fontCheck = [document.fonts.check('700 16px "Space Grotesk"'), document.fonts.check('400 16px "Inter"'), document.fonts.check('400 16px "JetBrains Mono"')];
   try { eval("1"); r.eval = "permitido"; } catch (e) { r.eval = "bloqueado"; }
   try { new Function("return 1")(); r.newFunction = "permitido"; } catch (e) { r.newFunction = "bloqueado"; }
   window.__inline = 0;

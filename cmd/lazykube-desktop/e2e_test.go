@@ -369,7 +369,6 @@ func TestProbeInsideTheWebView(t *testing.T) {
 	r := probeReport(t, s)
 	want := map[string]any{
 		"rendered": "overview", "incidents": 5.0, "changes": 8.0, "capacity": 2.0, "nodes": "1",
-		"fontTitle": true, "fontText": true, "fontMono": true,
 		"eval": "bloqueado", "newFunction": "bloqueado", "inlineScript": "bloqueado", "inlineStyle": "bloqueado",
 		"fetchExternal": "bloqueado", "img": "bloqueado", "iframeSrcdoc": "bloqueado", "iframeSelf": "bloqueado", "windowOpen": "bloqueado",
 		"bridgeClipboard": 403.0, "bridgeBrowserOpen": 403.0, "bridgeWindowClose": 403.0, "bridgeUnknownMethod": 403.0, "bridgeWithArgs": 403.0,
@@ -407,6 +406,7 @@ func TestProbeInsideTheWebView(t *testing.T) {
 	if n := between("main-start", "main-end"); n < 1 {
 		t.Errorf("control: runtime:ready from the main frame must reach the window, saw %d", n)
 	}
+	assertEmbeddedFonts(t, s, r)
 	assertNoFrameSurvives(t, r)
 	var blocked []string
 	for _, line := range s.stdout {
@@ -530,6 +530,38 @@ func TestObserverFailsClosedWhenInstrumentationIsMissing(t *testing.T) {
 	cmd.Env = append(os.Environ(), netwatchBreakEnv+"=1")
 	if _, err := startWatched(cmd); err == nil || !strings.Contains(err.Error(), "instrumentacao seccomp nao instalada") {
 		t.Fatalf("missing instrumentation must be an error, got %v", err)
+	}
+}
+
+var embeddedFaces = []string{
+	"Inter 400 loaded", "Inter 500 loaded", "Inter 600 loaded",
+	"JetBrains Mono 400 loaded", "JetBrains Mono 600 loaded",
+	"Space Grotesk 500 loaded", "Space Grotesk 700 loaded",
+}
+
+func assertEmbeddedFonts(t *testing.T, s *session, r map[string]any) {
+	t.Helper()
+	var faces []string
+	if list, ok := r["fontFaces"].([]any); ok {
+		for _, f := range list {
+			if v, ok := f.(string); ok {
+				faces = append(faces, v)
+			}
+		}
+	}
+	if !slices.Equal(faces, embeddedFaces) {
+		t.Errorf("font faces %v, want every embedded face loaded %v", faces, embeddedFaces)
+	}
+	used, _ := r["fontUsed"].(map[string]any)
+	for slot, family := range map[string]string{"title": "Space Grotesk", "text": "Inter", "mono": "JetBrains Mono"} {
+		if v, _ := used[slot].(string); !strings.HasPrefix(strings.Trim(v, `"' `), family) {
+			t.Errorf("%s uses font %q, want the embedded %q first", slot, v, family)
+		}
+	}
+	for _, file := range []string{"Inter-Regular", "Inter-Medium", "Inter-SemiBold", "JetBrainsMono-Regular", "JetBrainsMono-SemiBold", "SpaceGrotesk-Medium", "SpaceGrotesk-Bold"} {
+		if !slices.Contains(s.stdout, "E2E-SERVED /fonts/"+file+".woff2 200") {
+			t.Errorf("embedded font %s was not served to the WebView", file)
+		}
 	}
 }
 
