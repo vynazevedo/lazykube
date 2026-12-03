@@ -379,6 +379,9 @@ func TestProbeInsideTheWebView(t *testing.T) {
 		"bridgeOverview": 200.0, "callInfo": "ok", "customJS": 404.0, "unknownAsset": 404.0, "cspHeader": contentSecurityPolicy,
 		"nativeHandler": "presente", "nativeSent": 22.0, "nativeFlood": 20000.0, "nativeHuge": "enviado",
 		"afterNative": "ok", "afterNativeRendered": "overview", "framesBefore": 0.0,
+		"topology": "ready", "topoOverviewHidden": true, "topoColumns": "Entrada,Serviço,Workload,Revisões,Pods",
+		"topoNodes": 9.0, "topoEdges": 10.0, "topoVisible": true, "topoBrokenNodes": 3.0, "topoAttentionEdges": 1.0,
+		"topoLinks": 13.0, "topoDetail": "checkout-9c2d-x", "topoSelectedEdges": 2.0, "topoBack": true,
 	}
 	for k, v := range want {
 		if r[k] != v {
@@ -758,7 +761,7 @@ func assertFrameCodeNeverRuns(t *testing.T, s *session, r map[string]any) {
 		}
 		return out
 	}
-	for _, want := range []string{"main:executou", "main:ponte-200", "main:runtime-200", "main:nativo-presente"} {
+	for _, want := range []string{"main:executou", "main:ponte-200", "main:topologia-200", "main:runtime-200", "main:nativo-presente"} {
 		if !slices.Contains(marks, want) {
 			t.Fatalf("positive control: the marker did not record %q in the main document, so its silence in frames proves nothing: %v", want, marks)
 		}
