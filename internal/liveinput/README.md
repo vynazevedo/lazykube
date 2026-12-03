@@ -50,3 +50,11 @@ So uma lista inteira e recente e completa:
   calcula em `netgraph.Source.Read` e `netgraph.Unsubscribed`. Com corte o desktop e
   mais estrito: o conjunto fica desconhecido mesmo onde a TUI mostra negado. O teste
   `TestAgreesWithTheTerminalOutsideListOnly` confere as duas coisas sobre o enum.
+
+## Conjunto de rede
+
+`Verdict.NetworkSet(rows)` monta o `netpath.Set` com `Current` igual a
+`appdiag.Current(Coverage)` e so guarda as linhas quando o conjunto tem leitura
+atual: conhecido, ou desconhecido vindo de leitura parcial ou coletando. Negado,
+ausente, desligado, desatualizado, indisponivel e nao servido chegam sem linhas,
+entao nenhum fato retido vira causa nem ligacao na topologia.

@@ -77,6 +77,15 @@ de pod, ConfigMaps, Secrets e PVCs. Na fonte de rede, as linhas de todos os
 conjuntos saem, e conjunto conhecido passa a desconhecido; negado e ausente pelo
 catalogo ficam como estao.
 
+A mesma regra vale por conjunto de rede (Services, EndpointSlices, Ingresses,
+IngressClasses, NetworkPolicies, pods da rede e Nodes), mesmo com a fonte de rede
+agregada atual. So mantem linhas o conjunto conhecido ou o desconhecido marcado
+`Current`, que representa uma leitura atual parcial ou coletando. Negado, ausente
+e desconhecido sem `Current` tem as linhas postas de lado antes da admissao, com
+a lacuna da cobertura do conjunto. Como `Current` vale falso por padrao, quem nao
+informa a origem falha fechado. `liveinput.Verdict.NetworkSet` monta o conjunto
+ja com essa marca.
+
 - Nenhum no ou aresta e montado a partir desses fatos, entao nada fica quebrado,
   em atencao ou pronto por eles, e nada prova ausencia.
 - Para cada fonte com fatos descartados, o grafo fica parcial e ganha a lacuna
