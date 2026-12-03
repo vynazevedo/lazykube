@@ -5,6 +5,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/vynazevedo/lazykube/internal/appdiag"
@@ -111,7 +112,7 @@ var edits = []edit{
 		in.Specs = append(in.Specs, pick(r, in.Specs))
 	}},
 	{"cobertura", func(r *rand.Rand, in *Input) {
-		for _, s := range []*appdiag.Source{&in.App.PodSource, &in.App.ReplicaSetSource, &in.App.HPASource, &in.App.PDBSource, &in.ConfigSource, &in.SecretSource, &in.ClaimSource, &in.App.ControllerSource} {
+		for _, s := range []*appdiag.Source{&in.App.PodSource, &in.App.ReplicaSetSource, &in.App.HPASource, &in.App.PDBSource, &in.ConfigSource, &in.SecretSource, &in.ClaimSource, &in.App.ControllerSource, &in.SpecSource} {
 			if r.IntN(4) == 0 {
 				s.Coverage = pick(r, coverages)
 			}
@@ -140,6 +141,37 @@ var edits = []edit{
 		in.Network.Pods.Rows = append(in.Network.Pods.Rows, row)
 	}},
 	{"limite", func(r *rand.Rand, in *Input) { in.MaxNodes = pick(r, []int{1, 4, 9, 16, 0}) }},
+	{"alvo sem identidade", func(r *rand.Rand, in *Input) {
+		c := *in.App.Controller
+		switch r.IntN(3) {
+		case 0:
+			in.App.Target.UID = ""
+		case 1:
+			c.Name, c.UID = "outro", "dep-outro"
+			in.App.Pods[0].OwnerUID = "dep-outro"
+		default:
+			c.UID = "dep-trocado"
+		}
+		in.App.Controller = &c
+	}},
+	{"referencias em excesso", func(r *rand.Rand, in *Input) {
+		s := &in.Specs[r.IntN(len(in.Specs))]
+		for i := range maxReferences + r.IntN(3) {
+			s.Secrets = append(s.Secrets, fmt.Sprintf("s-%03d", i))
+		}
+	}},
+	{"identidade hostil", func(r *rand.Rand, in *Input) {
+		bad := pick(r, []string{"x\ny", "a/b", "c\u202ed", strings.Repeat("u", maxUID+1)})
+		switch r.IntN(3) {
+		case 0:
+			p := pod("hostil", bad, "rs-41", "True")
+			in.App.Pods = append(in.App.Pods, p)
+		case 1:
+			in.Network.Services.Rows = append(in.Network.Services.Rows, serviceRow(bad, "svc-hostil", appLabel))
+		default:
+			in.Secrets = append(in.Secrets, Object{Namespace: "loja", Name: bad, UID: "sec-hostil"})
+		}
+	}},
 }
 
 func shuffled(r *rand.Rand, in Input) Input {
@@ -170,6 +202,10 @@ func shuffled(r *rand.Rand, in Input) Input {
 }
 
 func allowedPods(in Input) map[string]bool {
+	t, c := in.App.Target, in.App.Controller
+	if t.UID == "" || c == nil || c.UID != t.UID || c.Name != t.Name || c.Kind != t.Kind || c.Namespace != t.Namespace {
+		return map[string]bool{}
+	}
 	owners := map[string]bool{"dep-1": true}
 	for _, rs := range in.App.ReplicaSets {
 		if rs.OwnerUID == "dep-1" && rs.Namespace == "loja" {
@@ -216,6 +252,21 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 			t.Fatalf("fora do namespace: %+v", n)
 		case n.Kind == KindPod && !allowed[n.UID]:
 			t.Fatalf("pod sem dono por UID: %+v", n)
+		}
+	}
+	for _, s := range g.Sources {
+		if s.Coverage != appdiag.CoverageComplete {
+			partial = true
+		}
+	}
+	if len(g.Gaps) > 0 || g.Truncated {
+		partial = true
+	}
+	if in.App.Target.UID == "" {
+		for _, n := range g.Nodes {
+			if n.Kind == KindPod || n.Kind == KindReplicaSet || n.Kind == KindHPA || n.Kind == KindPDB {
+				t.Fatalf("alvo sem UID associou %+v", n)
+			}
 		}
 	}
 	if len(g.Nodes) > limitOf(in.MaxNodes) || len(g.Edges) > MaxEdges || g.State != worst || partial && !g.Partial {
