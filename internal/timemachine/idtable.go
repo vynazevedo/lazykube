@@ -155,6 +155,8 @@ func (t *idTable) rehash(entries []tableEntry) bool {
 	return true
 }
 
+var tableProbe = func() {}
+
 func (t *idTable) grow(a *Account, probed bool) error {
 	capacity, ok := t.next(probed)
 	for ok {
@@ -171,7 +173,10 @@ func (t *idTable) grow(a *Account, probed bool) error {
 		if err := hold(a, &entries[0], ClassIdentity, cost); err != nil {
 			return err
 		}
-		if t.rehash(entries) {
+		tableProbe()
+		placed := t.rehash(entries)
+		tableProbe()
+		if placed {
 			return nil
 		}
 		capacity, ok = capacity*2, capacity < lastStep

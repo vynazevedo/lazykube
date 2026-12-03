@@ -34,8 +34,13 @@ const (
 type measureResult struct {
 	Base       int64
 	Live       int64
-	Peak       int64
 	Points     []int64
+	ObjPeak    int64
+	LivePeak   int64
+	ObjBase    int64
+	LiveBase   int64
+	ObjAbove   int64
+	LiveAbove  int64
 	LedgerAt   []int64
 	LedgerUsed int64
 	LedgerPeak int64
@@ -81,21 +86,29 @@ func (g *generator) pod(id, restarts int, worst bool) *corev1.Pod {
 }
 
 type sampler struct {
-	samples []metrics.Sample
-	peak    int64
-	points  []int64
-	ledger  []int64
+	samples   []metrics.Sample
+	book      *Ledger
+	objPeak   int64
+	livePeak  int64
+	objAbove  int64
+	liveAbove int64
+	points    []int64
+	ledger    []int64
 }
 
 func newSampler() *sampler {
 	n := maxSteps/readEvery + 2
-	return &sampler{samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}, points: make([]int64, 0, n), ledger: make([]int64, 0, n)}
+	return &sampler{objAbove: math.MinInt64, liveAbove: math.MinInt64, samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/live:bytes"}}, points: make([]int64, 0, n), ledger: make([]int64, 0, n)}
 }
 
 func (s *sampler) read() int64 {
 	metrics.Read(s.samples)
-	if v := s.samples[0].Value; v.Kind() == metrics.KindUint64 {
-		return int64(min(v.Uint64(), math.MaxInt64))
+	return value(s.samples[0])
+}
+
+func value(m metrics.Sample) int64 {
+	if m.Value.Kind() == metrics.KindUint64 {
+		return int64(min(m.Value.Uint64(), math.MaxInt64))
 	}
 	return 0
 }
@@ -112,7 +125,13 @@ func (s *sampler) point(l *Ledger) {
 }
 
 func (s *sampler) sample() {
-	s.peak = max(s.peak, s.read())
+	obj := s.read()
+	live := value(s.samples[1])
+	s.objPeak, s.livePeak = max(s.objPeak, obj), max(s.livePeak, live)
+	if s.book != nil {
+		used := s.book.Usage().Used
+		s.objAbove, s.liveAbove = max(s.objAbove, obj-used), max(s.liveAbove, live-used)
+	}
 }
 
 func statusKB(field string) int64 {
@@ -150,6 +169,9 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 	control.ready()
 	s := newSampler()
 	base := liveHeap()
+	s.sample()
+	objBase, liveBase := s.objPeak, s.livePeak
+	s.objPeak, s.livePeak = 0, 0
 	if history {
 		var err error
 		if ledger, err = newLedger(limit); err != nil {
@@ -167,12 +189,17 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 			}
 		}
 	}
+	if history {
+		s.book = ledger
+		tableProbe = s.sample
+	}
 	s.point(ledger)
 	var res measureResult
 	cursor := uint64(0)
 	pausedAt := -1
 	for step := 0; step < maxSteps; step++ {
 		clock.now = clock.now.Add(1e9)
+		s.sample()
 		id := step
 		del := false
 		switch {
@@ -223,8 +250,9 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 	s.point(ledger)
 	res.Base = base
 	res.Live = liveHeap() - base
-	res.Peak = s.peak
 	res.Points, res.LedgerAt = s.points, s.ledger
+	res.ObjPeak, res.LivePeak, res.ObjBase, res.LiveBase = s.objPeak, s.livePeak, objBase, liveBase
+	res.ObjAbove, res.LiveAbove = s.objAbove-objBase, s.liveAbove-liveBase
 	if history {
 		u := j.Usage()
 		lu := ledger.Usage()
@@ -335,13 +363,17 @@ func pointNoise(controls []measureResult) int64 {
 	return noise
 }
 
-func peakNoise(controls []measureResult) (lo, spread int64) {
+func peakNoise(controls []measureResult, peak func(measureResult) int64) (lo, spread int64) {
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
 	for _, c := range controls {
-		lo, hi = min(lo, c.Peak-c.Base), max(hi, c.Peak-c.Base)
+		lo, hi = min(lo, peak(c)), max(hi, peak(c))
 	}
 	return lo, hi - lo
 }
+
+func objectsPeak(r measureResult) int64 { return r.ObjPeak - r.ObjBase }
+
+func livePeak(r measureResult) int64 { return r.LivePeak - r.LiveBase }
 
 func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	if raceBuild {
@@ -366,20 +398,21 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 			}
 			cMean, cLo, cHi, cSD := spread(controls)
 			noise := pointNoise(controlRuns)
-			garbageLo, garbageSpread := peakNoise(controlRuns)
-			t.Logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico com lixo %d com incerteza %d", cMean, cLo, cHi, cSD, noise, garbageLo, garbageSpread)
-			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance {
-				t.Fatalf("fail closed: the control varies %d bytes at the end and %d at one point, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, MeasureAllowance)
+			objLo, objSpread := peakNoise(controlRuns, objectsPeak)
+			liveLo, liveSpread := peakNoise(controlRuns, livePeak)
+			t.Logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
+			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance || objSpread > MeasureAllowance || liveSpread > MeasureAllowance {
+				t.Fatalf("fail closed: the control varies %d bytes at the end, %d at one point, %d in the objects peak and %d in the collector live peak, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, objSpread, liveSpread, MeasureAllowance)
 			}
 			var measured []int64
 			for i, r := range runs {
 				inc := r.Live - cMean
 				measured = append(measured, inc)
 				reserved := r.LedgerUsed - MeasureAllowance
-				worst, livePeak := worstPoint(r, controlRuns)
-				peakInc := r.Peak - r.Base - garbageLo
-				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico com lixo %d, registros %d, objetos %d, passos %d, RSS %d, HWM %d",
-					i, inc, r.LedgerUsed, r.LedgerPeak, livePeak, worst.at, worst.inc, worst.reserved, peakInc, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
+				worst, pointPeak := worstPoint(r, controlRuns)
+				objInc, liveInc := objectsPeak(r)-objLo, livePeak(r)-liveLo
+				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico incremental de objetos %d e do vivo do coletor %d, maior excesso sobre o livro do instante %d em objetos e %d no vivo do coletor, registros %d, objetos %d, passos %d, RSS %d, HWM %d",
+					i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objInc, liveInc, r.ObjAbove-objLo, r.LiveAbove-liveLo, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
 				switch {
 				case r.Over:
 					t.Fatalf("the ledger passed %d", limit)
@@ -389,13 +422,18 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 					t.Fatalf("the live history heap %d passed the %d cap", inc, limit)
 				case inc-reserved > MeasureAllowance:
 					t.Fatalf("the live heap %d exceeds the ledger %d by more than the %d allowance", inc, reserved, MeasureAllowance)
-				case livePeak > limit:
-					t.Fatalf("the live history heap reached %d at a sampled point, past the %d cap", livePeak, limit)
+				case pointPeak > limit:
+					t.Fatalf("the live history heap reached %d at a sampled point, past the %d cap", pointPeak, limit)
 				case worst.inc-worst.reserved > MeasureAllowance:
 					t.Fatalf("at point %d the live heap %d exceeds the ledger %d by more than the %d allowance", worst.at, worst.inc, worst.reserved, MeasureAllowance)
-				}
-				if peakInc-garbageSpread > r.LedgerPeak {
-					t.Logf("historico %d: o pico com lixo %d passa do pico reservado %d mesmo descontada a incerteza %d; registrado, sem gate: depende do ritmo do coletor", i, peakInc, r.LedgerPeak, garbageSpread)
+				case objInc > r.LedgerPeak:
+					t.Fatalf("the sampled objects peak of the history less the smallest control peak is %d, above the ledger peak %d with its allowance", objInc, r.LedgerPeak)
+				case liveInc > r.LedgerPeak:
+					t.Fatalf("the collector live peak of the history less the smallest control peak is %d, above the ledger peak %d with its allowance", liveInc, r.LedgerPeak)
+				case r.ObjAbove-objLo > 0:
+					t.Fatalf("at one sample the objects heap of the history, less the smallest control peak, was %d above the ledger of that instant", r.ObjAbove-objLo)
+				case r.LiveAbove-liveLo > 0:
+					t.Fatalf("at one sample the collector live heap of the history, less the smallest control peak, was %d above the ledger of that instant", r.LiveAbove-liveLo)
 				}
 			}
 			mean, _, hi, sd := spread(measured)

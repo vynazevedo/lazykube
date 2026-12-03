@@ -189,10 +189,24 @@ historico menos a media dos controles no mesmo ponto, cada um contra a propria b
 o livro passar do teto, se a carga nao chegar a pausa, se o incremental final ou de qualquer
 ponto passar do teto, se em qualquer ponto o heap vivo incremental passar do livro daquele
 ponto em mais que a verba de medicao, ou, fechado, se os controles variarem entre si mais que a
-verba no fim ou em algum ponto. O pico com lixo (amostrado em `runtime/metrics` sem forcar GC)
-depende do ritmo do coletor e varia mais que a verba entre execucoes iguais: e so registrado,
-com a incerteza medida entre controles, sem gate. Os pontos sao amostras: provam o heap vivo
-naqueles instantes, nao entre eles; entre pontos vale a reserva antes de alocar. RSS (`VmRSS`,
+verba no fim ou em algum ponto.
+
+Pico (secao 9.3 do desenho): os dois processos rodam com o mesmo `GOGC=1`, a mesma carga e os
+mesmos pontos de amostragem, e leem `runtime/metrics` sem forcar GC antes e depois de cada
+passo, dentro de cada leitura e em cada ponto; o historico le tambem antes e depois de cada
+rehash da tabela (`tableProbe`, uma funcao vazia fora da medicao), entao a tabela velha e a
+nova estao vivas na amostra. Sao dois instrumentos, sem chamar um do outro:
+`/memory/classes/heap/objects:bytes` (objetos, incluindo lixo ainda nao varrido) e
+`/gc/heap/live:bytes` (heap vivo marcado no ultimo ciclo). Para cada um, a base e lida antes de
+qualquer coisa do historico, e o pico do historico acima da base, menos o menor pico do
+controle entre as 5 repeticoes, tem de ficar no pico do livro, que inclui a verba de 1 MiB.
+Alem do pico global, cada amostra do historico e comparada ao livro daquele instante, porque um
+temporario num rehash no meio da carga nao aparece no pico final. Falha fechada se os picos dos
+controles variarem entre si mais que a verba. Com 2 MiB, 1,5 MiB e 1,25 MiB de temporario fora
+do livro num Upsert, ou uma copia temporaria da tabela no rehash, a medicao falha. Os pontos e
+as amostras sao amostras: provam a memoria naqueles instantes, nao entre eles; entre amostras
+vale a reserva antes de alocar, e um temporario que nasce e morre entre duas amostras sem um
+ciclo do coletor no meio nao e visto. RSS (`VmRSS`,
 `VmHWM`) e so registrado no Linux; nao ha gate de RSS e nao ha medida de RSS em Darwin e
 Windows. Sob `-race` a medicao e pulada: o detector muda tamanhos e memoria, e os testes de
 concorrencia rodam la.
