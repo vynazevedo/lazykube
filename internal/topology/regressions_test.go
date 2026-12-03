@@ -1090,3 +1090,132 @@ func TestDegradedMountKeepsTheWorseDeclaredCoverage(t *testing.T) {
 		t.Fatalf("rebaixamento parcial melhorou a fonte desconhecida: %+v", n)
 	}
 }
+
+func TestLynxNetworkPodConflict(t *testing.T) {
+	in := healthy()
+	r := podRow("checkout-a", "pod-a", data.TriTrue)
+	r.Ref.ResourceVersion = "2"
+	r.Network.Pod.Labels = data.Labels{{Key: "app", Value: "outro"}}
+	in.Network.Pods.Rows = append(in.Network.Pods.Rows, r)
+	g := build(t, in)
+	p := find(t, g, KindPod, "checkout-a")
+	if !p.Conflict() || p.State == appdiag.StateReady {
+		t.Errorf("conflito de Pod perdido: %+v", p)
+	}
+	svc := find(t, g, KindService, "checkout")
+	if e, ok := edge(g, svc.ID, p.ID, EdgeSelects); !ok || !e.Conflict {
+		t.Errorf("associação de uma cópia perdida: exists=%v edge=%+v", ok, e)
+	}
+}
+
+func TestLynxManyHPACopiesStableGeneration(t *testing.T) {
+	in := healthy()
+	h := in.App.HPAs[0]
+	in.App.HPAs = nil
+	for i := range 9 {
+		h.Generation = int64(i + 1)
+		in.App.HPAs = append(in.App.HPAs, h)
+	}
+	a := build(t, in)
+	slices.Reverse(in.App.HPAs)
+	b := build(t, in)
+	if !reflect.DeepEqual(a, b) {
+		t.Fatalf("ordem muda HPA: antes=%+v depois=%+v", find(t, a, KindHPA, "checkout"), find(t, b, KindHPA, "checkout"))
+	}
+}
+
+func TestNetworkPodCopiesUnionTheirAssociations(t *testing.T) {
+	for _, swap := range []bool{false, true} {
+		in := healthy()
+		other := podRow("checkout-a", "pod-a", data.TriTrue)
+		other.Ref.ResourceVersion = "2"
+		other.Network.Pod.Labels = data.Labels{{Key: "app", Value: "outro"}}
+		rows := in.Network.Pods.Rows
+		for i := range rows {
+			if rows[i].Ref.UID == "pod-a" {
+				rows[i].Network.Pod.Labels = data.Labels{{Key: "app", Value: "outro"}}
+				other.Network.Pod.Labels = data.Labels{{Key: "app", Value: "checkout"}}
+			}
+		}
+		if swap {
+			in.Network.Pods.Rows = append([]data.ResourceRow{other}, rows...)
+		} else {
+			in.Network.Pods.Rows = append(rows, other)
+		}
+		g := build(t, in)
+		p := find(t, g, KindPod, "checkout-a")
+		svc := find(t, g, KindService, "checkout")
+		e, ok := edge(g, svc.ID, p.ID, EdgeSelects)
+		if !ok || !e.Conflict || e.State == appdiag.StateReady || !p.Conflict() || p.Copies < 2 {
+			t.Fatalf("troca=%v: seleção de uma só cópia perdida: %v %+v %+v", swap, ok, e, p)
+		}
+	}
+}
+
+func TestIdenticalNetworkPodRowsAreOneCopy(t *testing.T) {
+	in := healthy()
+	for _, r := range slices.Clone(in.Network.Pods.Rows) {
+		c := r
+		facts := *r.Network.Pod
+		c.Network = &data.NetworkFacts{Pod: &facts}
+		in.Network.Pods.Rows = append(in.Network.Pods.Rows, c)
+	}
+	want := build(t, healthy())
+	if g := build(t, in); !reflect.DeepEqual(g, want) {
+		t.Fatalf("linha de rede repetida virou conflito: %v", names(g))
+	}
+}
+
+func TestNetworkPodCopyReadinessReachesTheEdge(t *testing.T) {
+	in := healthy()
+	draining := podRow("checkout-a", "pod-a", data.TriTrue)
+	draining.Ref.ResourceVersion = "2"
+	draining.Network.Pod.Terminating = true
+	in.Network.Pods.Rows = append(in.Network.Pods.Rows, draining)
+	g := build(t, in)
+	p := find(t, g, KindPod, "checkout-a")
+	svc := find(t, g, KindService, "checkout")
+	if e, ok := edge(g, svc.ID, p.ID, EdgeSelects); !ok || e.State < appdiag.StateDraining || p.State < appdiag.StateDraining {
+		t.Fatalf("cópia drenando não chegou ao nó e à aresta: %+v %+v", e, p)
+	}
+}
+
+func TestNetworkPodCopiesAboveTheCeilingAreCounted(t *testing.T) {
+	in := healthy()
+	for i := range maxCopies + 3 {
+		c := podRow("checkout-a", "pod-a", data.TriTrue)
+		c.Ref.ResourceVersion = strconv.Itoa(10 + i)
+		in.Network.Pods.Rows = append(in.Network.Pods.Rows, c)
+	}
+	g := build(t, in)
+	p := find(t, g, KindPod, "checkout-a")
+	if !p.Conflict() || p.Copies < maxCopies+3 || p.State == appdiag.StateReady || !g.Partial || !g.Truncated {
+		t.Fatalf("cópias de rede acima do teto: %+v %v %v", p, g.Partial, g.Truncated)
+	}
+	shuffledIn := in
+	shuffledIn.Network.Pods.Rows = slices.Clone(in.Network.Pods.Rows)
+	slices.Reverse(shuffledIn.Network.Pods.Rows)
+	if !reflect.DeepEqual(build(t, shuffledIn), g) {
+		t.Fatal("cópias de rede acima do teto dependem da ordem")
+	}
+}
+
+func TestCheapOrderComparesEveryShownField(t *testing.T) {
+	base := version{name: "a", uid: "u", rv: "1", generation: appdiag.N(1), state: appdiag.StateReady, coverage: appdiag.CoverageComplete, text: "t"}
+	for name, change := range map[string]func(*version){
+		"nome":         func(v *version) { v.name = "b" },
+		"uid":          func(v *version) { v.uid = "v" },
+		"rv":           func(v *version) { v.rv = "2" },
+		"geração":      func(v *version) { v.generation = appdiag.N(2) },
+		"geração lida": func(v *version) { v.generation = appdiag.Count{Value: 1} },
+		"estado":       func(v *version) { v.state = appdiag.StateBroken },
+		"cobertura":    func(v *version) { v.coverage = appdiag.CoveragePartial },
+		"texto":        func(v *version) { v.text = "u" },
+	} {
+		other := base
+		change(&other)
+		if cheapOrder(base, other) == 0 || cheapOrder(base, other) != -cheapOrder(other, base) {
+			t.Fatalf("%s não desempata", name)
+		}
+	}
+}

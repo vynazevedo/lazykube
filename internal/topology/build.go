@@ -162,7 +162,9 @@ type builder struct {
 	gaps      map[string]bool
 	cited     map[string]appdiag.State
 	citedBy   map[string][]appdiag.LinkID
-	podFacts  map[string]*data.PodFacts
+	podFacts  map[string][]*data.PodFacts
+	podRows   map[string][]data.ResourceRow
+	podExtra  map[string]int
 	pods      map[string][]appdiag.Pod
 	podIDs    map[string]string
 	owners    map[string]string
@@ -177,7 +179,7 @@ type builder struct {
 }
 
 func newBuilder(ctx context.Context, in Input, rep netpath.Report, diag appdiag.Report, adm *admission) *builder {
-	b := &builder{degraded: map[Kind]appdiag.Coverage{}, adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string]*data.PodFacts{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
+	b := &builder{degraded: map[Kind]appdiag.Coverage{}, adm: adm, budget: adm.budget, ctx: ctx, in: in, rep: rep, diag: diag, ns: in.App.Target.Namespace, nodes: map[string]*nodeAcc{}, edges: map[edgeKey]*edgeAcc{}, gaps: map[string]bool{}, cited: map[string]appdiag.State{}, citedBy: map[string][]appdiag.LinkID{}, podFacts: map[string][]*data.PodFacts{}, podRows: map[string][]data.ResourceRow{}, podExtra: map[string]int{}, pods: map[string][]appdiag.Pod{}, podIDs: map[string]string{}, owners: map[string]string{}, svcByName: map[string]string{}}
 	for _, l := range append(slices.Clone(diag.Path), diag.Conditions...) {
 		for _, e := range l.Evidence {
 			if e.UID == "" {
@@ -478,7 +480,10 @@ func (b *builder) podsAndOwners() error {
 			return b.ctx.Err()
 		}
 		if uids[r.Ref.UID] && r.Ref.UID != "" && r.Network != nil && r.Network.Pod != nil && !r.Network.Truncated {
-			b.podFacts[r.Ref.UID] = r.Network.Pod
+			if b.podExtra[r.Ref.UID]++; len(b.podFacts[r.Ref.UID]) < maxCopies {
+				b.podFacts[r.Ref.UID] = append(b.podFacts[r.Ref.UID], r.Network.Pod)
+				b.podRows[r.Ref.UID] = append(b.podRows[r.Ref.UID], r)
+			}
 		}
 	}
 	if len(b.pods) > appdiag.MaxPods {
@@ -496,8 +501,18 @@ func (b *builder) podsAndOwners() error {
 		g := b.pods[key]
 		var id string
 		for _, p := range g {
-			st := b.citedState(p.UID, podOwn(p, b.podFacts[p.UID]))
-			id = b.add(KindPod, p.Namespace, p.UID, p.Name, version{src: p, rv: p.ResourceVersion, state: st, coverage: src, text: podText(p)}, appdiag.LinkPods)
+			for i, facts := range b.factsOf(p.UID) {
+				copied := podCopy{Pod: p}
+				if facts != nil {
+					copied.Network = &b.podRows[p.UID][i]
+				}
+				st := b.citedState(p.UID, podOwn(p, facts))
+				id = b.add(KindPod, p.Namespace, p.UID, p.Name, version{src: copied, rv: p.ResourceVersion, state: st, coverage: src, text: podText(p)}, appdiag.LinkPods)
+			}
+			if n := b.nodes[id]; n != nil && b.podExtra[p.UID] > maxCopies {
+				n.extra = max(n.extra, b.podExtra[p.UID])
+				b.budget.cut["cópias da mesma identidade"] = true
+			}
 		}
 		b.podIDs[key] = id
 		for _, p := range g {
@@ -507,6 +522,18 @@ func (b *builder) podsAndOwners() error {
 		}
 	}
 	return nil
+}
+
+type podCopy struct {
+	Pod     appdiag.Pod
+	Network *data.ResourceRow
+}
+
+func (b *builder) factsOf(uid string) []*data.PodFacts {
+	if facts := b.podFacts[uid]; len(facts) > 0 {
+		return facts
+	}
+	return []*data.PodFacts{nil}
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -553,7 +580,9 @@ func (b *builder) services() error {
 	labels := make(map[string][]data.Labels, len(keys))
 	for _, key := range keys {
 		for _, p := range b.pods[key] {
-			labels[key] = append(labels[key], labelsOf(p, b.podFacts[p.UID]))
+			for _, facts := range b.factsOf(p.UID) {
+				labels[key] = append(labels[key], labelsOf(p, facts))
+			}
 		}
 	}
 	for _, g := range groupBy(b.budget, set.Rows, rowIdentity) {
@@ -603,7 +632,9 @@ func (b *builder) services() error {
 		b.svcByName[g[0].Ref.Name] = id
 		for _, key := range selected {
 			for _, p := range b.pods[key] {
-				b.link(id, b.podIDs[key], EdgeSelects, readiness(p, b.podFacts[p.UID]), "spec.selector")
+				for _, facts := range b.factsOf(p.UID) {
+					b.link(id, b.podIDs[key], EdgeSelects, readiness(p, facts), "spec.selector")
+				}
 			}
 		}
 	}

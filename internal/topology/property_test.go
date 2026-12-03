@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"reflect"
@@ -51,6 +52,31 @@ var edits = []edit{
 			c.OwnerUID = pick(r, []string{"rs-other", "rs-41", "rs-42"})
 		}
 		in.App.Pods = append(in.App.Pods, c)
+	}},
+	{"copia de rede de pod", func(r *rand.Rand, in *Input) {
+		var rows []data.ResourceRow
+		for _, row := range in.Network.Pods.Rows {
+			if row.Network != nil && row.Network.Pod != nil {
+				rows = append(rows, row)
+			}
+		}
+		if len(rows) == 0 {
+			return
+		}
+		c := pick(r, rows)
+		facts := *c.Network.Pod
+		c.Network = &data.NetworkFacts{Pod: &facts}
+		switch r.IntN(4) {
+		case 0:
+			c.Ref.ResourceVersion = "77"
+		case 1:
+			facts.Labels = data.Labels{{Key: "app", Value: pick(r, []string{"outro", "checkout"})}}
+		case 2:
+			facts.Ready = pick(r, []data.Tri{data.TriTrue, data.TriFalse, data.TriUnknown})
+		default:
+			facts.Terminating = !facts.Terminating
+		}
+		in.Network.Pods.Rows = append(in.Network.Pods.Rows, c)
 	}},
 	{"copia de replicaset", func(r *rand.Rand, in *Input) {
 		c := pick(r, in.App.ReplicaSets)
@@ -276,6 +302,25 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 			t.Fatalf("fora do namespace: %+v", n)
 		case n.Kind == KindPod && !allowed[n.UID]:
 			t.Fatalf("pod sem dono por UID: %+v", n)
+		}
+	}
+	netCopies := map[string]map[string]bool{}
+	for _, row := range in.Network.Pods.Rows {
+		if row.Ref.Namespace != "loja" || row.Ref.UID == "" || row.Network == nil || row.Network.Pod == nil || row.Network.Truncated || !validName(row.Ref.Name, maxName) || !validUID(row.Ref.UID) || !validVersion(row.Ref.ResourceVersion) {
+			continue
+		}
+		b, err := json.Marshal(row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if netCopies[row.Ref.UID] == nil {
+			netCopies[row.Ref.UID] = map[string]bool{}
+		}
+		netCopies[row.Ref.UID][string(b)] = true
+	}
+	for _, n := range g.Nodes {
+		if n.Kind == KindPod && !n.Group() && len(netCopies[n.UID]) > 1 && !n.Conflict() {
+			t.Fatalf("cópias de rede divergentes sem conflito: %+v", n)
 		}
 	}
 	for _, s := range g.Sources {

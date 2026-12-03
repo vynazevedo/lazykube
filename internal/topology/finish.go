@@ -11,7 +11,17 @@ import (
 )
 
 func cheapOrder(a, b version) int {
-	return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.uid, b.uid), cmp.Compare(a.rv, b.rv), cmp.Compare(a.state, b.state), cmp.Compare(a.coverage, b.coverage), cmp.Compare(a.text, b.text))
+	return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.uid, b.uid), cmp.Compare(a.rv, b.rv), compareCount(a.generation, b.generation), cmp.Compare(a.state, b.state), cmp.Compare(a.coverage, b.coverage), cmp.Compare(a.text, b.text))
+}
+
+func compareCount(a, b appdiag.Count) int {
+	known := func(c appdiag.Count) int {
+		if c.Known {
+			return 1
+		}
+		return 0
+	}
+	return cmp.Or(cmp.Compare(known(a), known(b)), cmp.Compare(a.Value, b.Value))
 }
 
 func versionCost(vs []version) int {
