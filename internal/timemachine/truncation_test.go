@@ -35,11 +35,12 @@ func TestTruncatedPressureIsNotRecovery(t *testing.T) {
 	if r.Omitted&OmitTruncated == 0 || r.Facts.MemoryPressure != ConditionUnset {
 		t.Fatalf("fixture %+v", r)
 	}
-	if got != "Ready"+indeterminate+", pressao de memoria"+indeterminate {
+	allNode := "Ready" + indeterminate + ", pressao de memoria" + indeterminate + ", pressao de disco" + indeterminate + ", pressao de PID" + indeterminate
+	if got != allNode {
 		t.Fatalf("truncation is never a recovery: %q", got)
 	}
 	mustUpsert(t, j, nodeWith(0, memory, ready))
-	if got := lastSummary(t, j); got != "Ready"+indeterminate+", pressao de memoria"+indeterminate {
+	if got := lastSummary(t, j); got != allNode {
 		t.Fatalf("coming back from a truncated read is not a change either: %q", got)
 	}
 	mustUpsert(t, j, nodeWith(0, corev1.NodeCondition{Type: corev1.NodeMemoryPressure, Status: corev1.ConditionFalse}, ready))
@@ -91,7 +92,7 @@ func TestTruncatedPodFieldsAreIndeterminate(t *testing.T) {
 	}
 	j := newTestJournal(t, 0)
 	mustUpsert(t, j, pod(0, 2), pod(maxConditions, 2))
-	if got := lastSummary(t, j); got != "Ready"+indeterminate+", imagem"+indeterminate {
+	if got := lastSummary(t, j); got != "Ready"+indeterminate {
 		t.Fatalf("%q", got)
 	}
 	j = newTestJournal(t, 0)
@@ -102,7 +103,7 @@ func TestTruncatedPodFieldsAreIndeterminate(t *testing.T) {
 	}
 	j = newTestJournal(t, 0)
 	mustUpsert(t, j, pod(maxConditions, 2), pod(maxConditions, 3))
-	if got := lastSummary(t, j); got != "prontas 2 -> 3, restarts 2 -> 3, imagem"+indeterminate {
+	if got := lastSummary(t, j); got != "Ready"+indeterminate+", prontas 2 -> 3, restarts 2 -> 3" {
 		t.Fatalf("fields read in full keep their values on a truncated record: %q", got)
 	}
 }
@@ -118,5 +119,76 @@ func TestDesiredWithoutReplicasIsNotIndeterminate(t *testing.T) {
 	mustUpsert(t, j, many, unset)
 	if got := lastSummary(t, j); got != "replicas 2 -> sem valor, imagem"+indeterminate {
 		t.Fatalf("nil replicas is a value, not a truncated read: %q", got)
+	}
+}
+
+func TestBothSidesTruncatedStayIndeterminate(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		before, next corev1.ConditionStatus
+	}{
+		{"real change after the limit", corev1.ConditionTrue, corev1.ConditionFalse},
+		{"same value after the limit", corev1.ConditionTrue, corev1.ConditionTrue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := newTestJournal(t, 0)
+			mustUpsert(t, j,
+				nodeWith(maxConditions, corev1.NodeCondition{Type: corev1.NodeMemoryPressure, Status: tc.before}),
+				nodeWith(maxConditions, corev1.NodeCondition{Type: corev1.NodeMemoryPressure, Status: tc.next}))
+			if got := lastSummary(t, j); !strings.Contains(got, "pressao de memoria"+indeterminate) || strings.Contains(got, "sem mudanca") {
+				t.Fatalf("%q", got)
+			}
+		})
+	}
+	pod := func(restarts int32) *corev1.Pod {
+		p := testPod("p", "uid-p", 0)
+		p.Status.ContainerStatuses = nil
+		for range maxContainers + 1 {
+			p.Status.ContainerStatuses = append(p.Status.ContainerStatuses, corev1.ContainerStatus{Ready: true, RestartCount: restarts})
+		}
+		return p
+	}
+	for _, next := range []int32{1, 2} {
+		j := newTestJournal(t, 0)
+		mustUpsert(t, j, pod(1), pod(next))
+		if got := lastSummary(t, j); got != "prontas"+indeterminate+", restarts"+indeterminate {
+			t.Fatalf("%d: %q", next, got)
+		}
+	}
+}
+
+func TestTruncationIsTrackedBySource(t *testing.T) {
+	wide := func(image string) *corev1.Pod {
+		p := testPod("p", "uid-p", 0)
+		p.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+		p.Spec.Containers = nil
+		for i := range maxImages + 1 {
+			p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: strconv.Itoa(i), Image: image})
+		}
+		return p
+	}
+	j := newTestJournal(t, 0)
+	mustUpsert(t, j, wide("a"), wide("b"))
+	if got := lastSummary(t, j); got != "imagem"+indeterminate {
+		t.Fatalf("too many images do not hide the conditions: %q", got)
+	}
+	r := allRecords(j)[1]
+	if r.Omitted&(OmitTruncated|OmitCutImages) != OmitTruncated|OmitCutImages || r.Omitted&(OmitCutConditions|OmitCutStatuses) != 0 {
+		t.Fatalf("%b", r.Omitted)
+	}
+}
+
+func TestConditionReadBeforeTheLimitKeepsItsValue(t *testing.T) {
+	early := func(s corev1.ConditionStatus) *corev1.Node {
+		n := nodeWith(maxConditions)
+		n.Status.Conditions = append([]corev1.NodeCondition{{Type: corev1.NodeMemoryPressure, Status: s}}, n.Status.Conditions...)
+		return n
+	}
+	first, second := early(corev1.ConditionTrue), early(corev1.ConditionFalse)
+	j := newTestJournal(t, 0)
+	mustUpsert(t, j, first, second)
+	got := lastSummary(t, j)
+	if !strings.Contains(got, "pressao de memoria True -> False") || strings.Contains(got, "pressao de memoria"+indeterminate) || !strings.Contains(got, "pressao de disco"+indeterminate) {
+		t.Fatalf("a condition read before the limit is a real value: %q", got)
 	}
 }

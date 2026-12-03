@@ -99,7 +99,7 @@ func (j *Journal) Changes(limit int) []Change {
 				c.First = true
 			} else {
 				prev := j.record(r.prev)
-				c.Fields = diff(r.Kind, prev.Facts, r.Facts, prev.Omitted&OmitTruncated != 0, r.Omitted&OmitTruncated != 0)
+				c.Fields = diff(r.Kind, prev.Facts, r.Facts, prev.Omitted, r.Omitted)
 			}
 		}
 		out = append(out, c)
@@ -107,22 +107,22 @@ func (j *Journal) Changes(limit int) []Change {
 	return out
 }
 
-func diff(k Kind, a, b Facts, cutA, cutB bool) []FieldChange {
+func diff(k Kind, a, b Facts, oa, ob Omission) []FieldChange {
 	var out []FieldChange
 	add := func(f Field, before, after string) {
 		if before != after {
 			out = append(out, FieldChange{Field: f, Before: before, After: after})
 		}
 	}
-	bounded := func(f Field, before, after string, unreadA, unreadB bool) {
-		if before != after && (cutA && unreadA || cutB && unreadB) {
+	bounded := func(f Field, cut Omission, before, after string, unreadA, unreadB bool) {
+		if oa&cut != 0 && unreadA || ob&cut != 0 && unreadB {
 			out = append(out, FieldChange{Field: f, Indeterminate: true})
 			return
 		}
 		add(f, before, after)
 	}
 	cond := func(f Field, x, y Condition) {
-		bounded(f, x.String(), y.String(), x == ConditionUnset, y == ConditionUnset)
+		bounded(f, OmitCutConditions, x.String(), y.String(), x == ConditionUnset, y == ConditionUnset)
 	}
 	num := func(n int32) string {
 		if n < 0 {
@@ -131,7 +131,7 @@ func diff(k Kind, a, b Facts, cutA, cutB bool) []FieldChange {
 		return strconv.Itoa(int(n))
 	}
 	count := func(f Field, x, y int32) {
-		bounded(f, num(x), num(y), x < 0, y < 0)
+		bounded(f, OmitCutStatuses, num(x), num(y), x < 0, y < 0)
 	}
 	switch k {
 	case KindPod:
@@ -161,7 +161,7 @@ func diff(k Kind, a, b Facts, cutA, cutB bool) []FieldChange {
 	}
 	switch {
 	case k == KindNode || k == KindNamespace:
-	case cutA || cutB:
+	case (oa|ob)&OmitCutImages != 0:
 		out = append(out, FieldChange{Field: FieldImage, Hidden: true, Indeterminate: true})
 	case a.Image != b.Image:
 		out = append(out, FieldChange{Field: FieldImage, Hidden: true})

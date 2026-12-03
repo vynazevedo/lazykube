@@ -120,7 +120,7 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 	out.facts.Phase = podPhase(o.Status.Phase)
 	for i, c := range o.Status.Conditions {
 		if i == maxConditions {
-			out.omitted |= OmitTruncated
+			out.omitted |= OmitTruncated | OmitCutConditions
 			break
 		}
 		if c.Type == corev1.PodReady {
@@ -135,7 +135,7 @@ func (p projector) pod(o *corev1.Pod) (projection, error) {
 	statuses := o.Status.ContainerStatuses
 	for i := range statuses {
 		if i == maxContainers {
-			out.omitted |= OmitTruncated
+			out.omitted |= OmitTruncated | OmitCutStatuses
 			break
 		}
 		s := &statuses[i]
@@ -186,7 +186,7 @@ type templateScan struct {
 
 func (t *templateScan) visit(group uint8, name, image string, env, command, probes, mounts bool) bool {
 	if t.scanned == maxContainers {
-		t.omitted |= OmitTruncated
+		t.omitted |= OmitTruncated | OmitCutImages
 		return false
 	}
 	t.scanned++
@@ -207,7 +207,7 @@ func (t *templateScan) visit(group uint8, name, image string, env, command, prob
 	}
 	t.omitted |= OmitImage
 	if t.n == maxImages || len(image) > maxImageBytes || len(name) > maxContainerName {
-		t.omitted |= OmitTruncated
+		t.omitted |= OmitTruncated | OmitCutImages
 		return true
 	}
 	t.entries[t.n] = imageEntry{group: group, name: name, image: image}
@@ -367,7 +367,7 @@ func (p projector) node(o *corev1.Node) (projection, error) {
 	out.facts.Unschedulable = o.Spec.Unschedulable
 	for i, c := range o.Status.Conditions {
 		if i == maxConditions {
-			out.omitted |= OmitTruncated
+			out.omitted |= OmitTruncated | OmitCutConditions
 			break
 		}
 		if c.Message != "" || c.Reason != "" {

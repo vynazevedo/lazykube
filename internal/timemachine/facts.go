@@ -128,6 +128,9 @@ const (
 	OmitAddresses
 	OmitSelector
 	OmitTruncated
+	OmitCutConditions
+	OmitCutStatuses
+	OmitCutImages
 )
 
 type ObjectID [16]byte
