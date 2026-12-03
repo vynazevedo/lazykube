@@ -301,3 +301,159 @@ func reversedPerm(p []int) []int {
 	slices.Reverse(out)
 	return out
 }
+
+func TestViewsHoldOneCopyPerIdentity(t *testing.T) {
+	in := healthy()
+	jobs := cronWithJob().Jobs[0]
+	other := jobs
+	other.OwnerUID = "x"
+	in.Jobs = []Controller{jobs, other, jobs}
+	p := in.Pods[0]
+	p.Ready = condFalse
+	q := p
+	q.ResourceVersion = "9"
+	in.Pods = append(in.Pods, p, q)
+	in.HPAs = []HPA{withHPA().HPAs[0], withHPA().HPAs[0]}
+	in.HPAs[1].Current = N(1)
+	in = normalize(in)
+	f, err := relate(t.Context(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs, _ := detectConflicts(f)
+	vs := views(in, cs)
+	if len(vs) != 3 {
+		t.Fatalf("%d vistas", len(vs))
+	}
+	for _, v := range vs {
+		for _, ids := range [][]string{ids(v.Pods, podIdentity), ids(v.Jobs, ctlIdentity), ids(v.HPAs, hpaIdentity)} {
+			if len(ids) != len(slices.Compact(slices.Sorted(slices.Values(ids)))) {
+				t.Fatalf("vista com duas cópias da mesma identidade: %v", ids)
+			}
+		}
+	}
+}
+
+func ids[T any](items []T, id func(T) string) []string {
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = id(it)
+	}
+	return out
+}
+
+func TestRulesCountIdentitiesEvenWithoutViews(t *testing.T) {
+	in := healthy()
+	p := in.Pods[0]
+	p.Ready, p.Scheduled, p.Phase = condFalse, condFalse, podPending
+	f := facts{in: in, pods: []Pod{p, p}, podCover: CoverageComplete, evCover: CoverageComplete, owners: map[string]bool{}}
+	if l := podsLink(f); l.Observed != N(1) {
+		t.Fatalf("pods: %+v", l)
+	}
+	if l := scheduling(f); l.Affected != N(1) || l.Observed != N(1) {
+		t.Fatalf("agendamento: %+v", l)
+	}
+	h := withHPA().HPAs[0]
+	in.HPAs = []HPA{h, h}
+	if l := hpaLink(facts{in: in}); l.Rule == rule("hpa-multiplo") {
+		t.Fatalf("hpa: %+v", l)
+	}
+	b := withPDB().PDBs[0]
+	in.PDBs = []PDB{b, b}
+	if l := pdbLink(facts{in: in, pods: in.Pods[:1], podCover: CoverageComplete}); l.Rule == rule("pdb-multiplo") {
+		t.Fatalf("pdb: %+v", l)
+	}
+	cron := cronWithJob()
+	j := cron.Jobs[0]
+	j.Conditions = []Condition{{Type: "Failed", Status: condTrue, Reason: "R", At: at(9, 0)}}
+	cron.Jobs = []Controller{j, j}
+	var l Link
+	cronJob(facts{in: cron, ctl: cron.Controller}, &l)
+	if l.Text != "Job falhou: R observado." {
+		t.Fatalf("cronjob: %+v", l)
+	}
+}
+
+func TestMergeKeepsWorstCopyOfEveryOutput(t *testing.T) {
+	t.Run("rota pior ordenada depois", func(t *testing.T) {
+		in := healthy()
+		title := in.Network.Routes[0].Title
+		ok := okRoute(title)
+		ok.Steps = append(ok.Steps, netpath.Step{Kind: netpath.StepPods, Status: netpath.StatusOK, Evidence: "ok"})
+		broken := okRoute(title)
+		broken.Steps[1].Status = netpath.StatusBroken
+		gap := route(title, netpath.StatusUnknown, netpath.StepPods, "sem leitura")
+		gap.Steps[0].Status = netpath.StatusDraining
+		for _, rs := range [][]netpath.Route{{ok, broken}, {broken, ok}} {
+			in.Network = &netpath.Report{Routes: rs}
+			r := analyze(t, in)
+			if len(r.Routes) != 1 || r.Routes[0].State != StateBroken || !slices.Contains(r.Routes[0].Gaps, "cópias conflitantes da mesma rota") {
+				t.Fatalf("%+v", r.Routes)
+			}
+		}
+		in.Network = &netpath.Report{Routes: []netpath.Route{ok, gap, broken}}
+		r := analyze(t, in)
+		if r.Routes[0].State != StateBroken || !slices.ContainsFunc(r.Routes[0].Gaps, func(g string) bool { return strings.Contains(g, "sem leitura") }) {
+			t.Fatalf("lacuna de outra cópia sumiu: %+v", r.Routes)
+		}
+		ok2 := ok
+		ok2.Steps = slices.Clone(ok.Steps)
+		ok2.Steps[2].Evidence = "outro"
+		in.Network = &netpath.Report{Routes: []netpath.Route{ok, ok2}}
+		if r := analyze(t, in); r.Routes[0].State != StateUnknown || r.Routes[0].Verdict != "Rede: rota com cópias conflitantes; indeterminado." {
+			t.Fatalf("%+v", r.Routes)
+		}
+	})
+	t.Run("timeline de todas as copias", func(t *testing.T) {
+		in := healthy()
+		p := in.Pods[0]
+		p.Containers = []Container{{Name: "api", WaitingReason: "CrashLoopBackOff"}}
+		q := p
+		q.Containers = []Container{{Name: "api", WaitingReason: "ImagePullBackOff"}}
+		in.Pods = append(in.Pods[1:], p, q)
+		r := analyze(t, in)
+		found := map[string]bool{}
+		for _, e := range r.Timeline {
+			found[e.ID] = true
+		}
+		if !found["pod/CrashLoopBackOff/api"] || !found["pod/ImagePullBackOff/api"] {
+			t.Fatalf("%+v", r.Timeline)
+		}
+	})
+	t.Run("vista normalizada antes da avaliacao", func(t *testing.T) {
+		in := healthy()
+		in.Pods[0].Scheduled, in.Pods[0].Phase = condFalse, podPending
+		uid := in.Pods[0].UID
+		old := warning("ev-2", uid, "FailedScheduling", "0/3 nodes: Insufficient cpu.", at(5, 0))
+		newer := old
+		newer.Last = at(9, 30)
+		in.Events = []Event{warning("ev-1", uid, "FailedScheduling", "0/3 nodes: untolerated taint.", at(9, 0)), old, newer}
+		if l := link(t, analyze(t, in), LinkScheduling); l.State != StateBroken || !strings.Contains(l.Text, "taint") {
+			t.Fatalf("a vista com a cópia antiga deve ver o evento mais novo primeiro: %+v", l)
+		}
+	})
+	t.Run("ready conflitante empatado em quebrado", func(t *testing.T) {
+		in := healthy()
+		a := in.Pods[0]
+		a.Ready, a.ResourceVersion = condTrue, "40"
+		b := a
+		b.Ready, b.ResourceVersion = condFalse, "41"
+		c := in.Pods[1]
+		c.Ready = condFalse
+		in.Pods = []Pod{a, b, c}
+		in.Events = []Event{warning("ev-a", a.UID, "Unhealthy", "Readiness probe failed: 503", at(9, 0)), warning("ev-c", c.UID, "Unhealthy", "Readiness probe failed: 503", at(9, 0))}
+		l := link(t, analyze(t, in), LinkProbes)
+		if l.Text != "Readiness falhou segundo evento em 2 pods; prontidão atual 0/2 Ready, 1 com Ready conflitante entre cópias." {
+			t.Fatalf("%q", l.Text)
+		}
+	})
+}
+
+func TestMergeLinksTakesWorstStateCoverageAndAllEvidence(t *testing.T) {
+	a := Link{ID: LinkPods, State: StateReady, Coverage: CoverageComplete, Evidence: []Evidence{{Text: "a"}}}
+	b := Link{ID: LinkPods, State: StateReady, Coverage: CoveragePartial, Evidence: []Evidence{{Text: "b"}}}
+	got := mergeLinks([]part{{path: []Link{a}}, {path: []Link{b}}}, func(p part) []Link { return p.path })[0]
+	if got.State != StateUnknown || got.Coverage != CoveragePartial || len(got.Evidence) != 2 {
+		t.Fatalf("%+v", got)
+	}
+}
