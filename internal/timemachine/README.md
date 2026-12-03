@@ -223,7 +223,11 @@ controle na proxima amostra depois dele. Falha fechada (inconclusiva) se os cont
 coletor ou num mesmo ponto amostrado, mais que a verba. A verba e os instrumentos sao fixos; uma
 rodada inconclusiva (as 5 repeticoes de historico e controle) se repete inteira, ate 3 rodadas
 ao todo, cada repeticao registrada no log, e 3 inconclusivas seguidas falham. Uma falha de gate
-nunca se repete, e se a mesma rodada tiver falha de gate e ruido, vale a falha de gate. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
+nunca se repete, e se a mesma rodada tiver falha de gate e ruido, vale a falha de gate. Cada
+fase de cada ponto (passo, antes e depois do GC forcado, inclusive o primeiro e o ultimo ponto)
+e amostrada nos dois processos; uma amostra ausente, de tipo errado, fora da faixa ou deixada no
+valor inicial, ou um numero de passos e pontos diferente do esperado, e falha de gate, nunca
+inconclusivo. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
 Upsert, uma copia temporaria da tabela no rehash, ou 96 KiB fora do livro vivos de um passo ao
 seguinte a cada 64 passos (que o gate anterior, contra o pico global do controle, deixava
 passar), a medicao falha. Os pontos e as amostras sao amostras: provam a memoria naqueles

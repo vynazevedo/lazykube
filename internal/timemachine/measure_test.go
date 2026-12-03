@@ -39,6 +39,7 @@ type measureResult struct {
 	ObjBase    int64
 	LiveBase   int64
 	Obs        [phases][metricsUsed][]int32
+	Invalid    int
 	LedgerAt   []int64
 	LedgerUsed int64
 	LedgerPeak int64
@@ -105,6 +106,7 @@ type sampler struct {
 	at       int
 	objPeak  int64
 	livePeak int64
+	invalid  int
 	obs      [phases][metricsUsed][]int32
 	points   []int64
 	ledger   []int64
@@ -135,13 +137,14 @@ func newSampler(history bool) *sampler {
 
 func (s *sampler) read() int64 {
 	metrics.Read(s.samples)
-	return value(s.samples[0])
+	return s.value(s.samples[0])
 }
 
-func value(m metrics.Sample) int64 {
-	if m.Value.Kind() == metrics.KindUint64 {
-		return int64(min(m.Value.Uint64(), math.MaxInt64))
+func (s *sampler) value(m metrics.Sample) int64 {
+	if m.Value.Kind() == metrics.KindUint64 && m.Value.Uint64() <= math.MaxInt64 {
+		return int64(m.Value.Uint64())
 	}
+	s.invalid++
 	return 0
 }
 
@@ -150,6 +153,7 @@ func (s *sampler) point(l *Ledger) {
 	s.sample()
 	runtime.GC()
 	s.phase = phaseAfterGC
+	s.sample()
 	s.points = append(s.points, s.read())
 	var used int64
 	if l != nil {
@@ -160,7 +164,7 @@ func (s *sampler) point(l *Ledger) {
 
 func (s *sampler) sample() {
 	obj := s.read()
-	live := value(s.samples[1])
+	live := s.value(s.samples[1])
 	s.objPeak, s.livePeak = max(s.objPeak, obj), max(s.livePeak, live)
 	if !s.on {
 		return
@@ -169,7 +173,14 @@ func (s *sampler) sample() {
 		used := s.book.Usage().Used
 		obj, live = obj-used, live-used
 	}
+	s.record(obj, live)
+}
+
+func (s *sampler) record(obj, live int64) {
 	for m, v := range [metricsUsed]int64{obj, live} {
+		if v <= math.MinInt32 || v >= math.MaxInt32 {
+			s.invalid++
+		}
 		x := int32(max(min(v, math.MaxInt32-1), math.MinInt32+1))
 		cell := &s.obs[s.phase][m][s.at]
 		if s.history {
@@ -305,6 +316,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 		res.Obs[phaseBeforeGC][m] = s.obs[phaseBeforeGC][m][:len(s.points)]
 		res.Obs[phaseAfterGC][m] = s.obs[phaseAfterGC][m][:len(s.points)]
 	}
+	res.Invalid = s.invalid
 	if history {
 		u := j.Usage()
 		lu := ledger.Usage()
@@ -504,6 +516,16 @@ func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string
 	objLo, objSpread := peakNoise(controlRuns, objectsPeak)
 	liveLo, liveSpread := peakNoise(controlRuns, livePeak)
 	logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
+	for i, r := range runs {
+		if why := incomplete(r); why != "" {
+			return gateFailed("history %d is incomplete, which is a failure and never inconclusive: %s", i, why)
+		}
+	}
+	for i, c := range controlRuns {
+		if why := incomplete(c); why != "" {
+			return gateFailed("control %d is incomplete, which is a failure and never inconclusive: %s", i, why)
+		}
+	}
 	var measured []int64
 	var pairedNoise int64
 	failed := verdict{}
@@ -547,6 +569,33 @@ func judgeRound(limit int64, runs, controlRuns []measureResult, logf func(string
 	mean, _, hi, sd := spread(measured)
 	logf("incremental: media %d, max %d, desvio %.0f", mean, hi, sd)
 	return verdict{}
+}
+
+func incomplete(r measureResult) string {
+	switch {
+	case r.Invalid > 0:
+		return fmt.Sprintf("%d samples were missing, of the wrong kind or saturated", r.Invalid)
+	case r.Steps <= 0 || len(r.Points) < 2 || len(r.LedgerAt) != len(r.Points):
+		return fmt.Sprintf("%d steps, %d points and %d ledger readings", r.Steps, len(r.Points), len(r.LedgerAt))
+	}
+	for phase := range phases {
+		want := len(r.Points)
+		if phase == phaseStep {
+			want = r.Steps
+		}
+		for m := range metricsUsed {
+			v := r.Obs[phase][m]
+			if len(v) != want {
+				return fmt.Sprintf("phase %d metric %d has %d samples, %d expected", phase, m, len(v), want)
+			}
+			for i, x := range v {
+				if x == math.MinInt32 || x == math.MaxInt32 {
+					return fmt.Sprintf("phase %d metric %d index %d was never sampled", phase, m, i)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func repeatInconclusive(rounds int, round func(attempt int) verdict, logf func(string, ...any)) verdict {
@@ -629,8 +678,9 @@ func TestOnlyInconclusiveRoundsRepeat(t *testing.T) {
 }
 
 func TestAGateFailureInANoisyRoundIsNotInconclusive(t *testing.T) {
-	quiet := func(live int64) measureResult { return measureResult{Live: live} }
-	history := measureResult{Live: 1 << 20, LedgerUsed: MeasureAllowance, Paused: true}
+	quiet := func(live int64) measureResult { return complete(live, 0) }
+	history := complete(1<<20, -1<<20)
+	history.LedgerUsed, history.Paused = MeasureAllowance, true
 	noisy := []measureResult{quiet(0), quiet(2*MeasureAllowance + 2)}
 	logf := func(string, ...any) {}
 	if v := judgeRound(64<<20, []measureResult{history}, noisy, logf); v.kind != verdictInconclusive {
@@ -701,5 +751,131 @@ func TestPairedGateDoesNotLetAControlPeakElsewhereHideAnExcess(t *testing.T) {
 	h = syntheticRun(base, rehash, []int32{base, base - 1<<20, base}, points)
 	if gap := pairedExcess(h, []measureResult{syntheticRun(base, early, points, points)}, metricObjects); gap.excess != 256<<10 || gap.at != readEvery {
 		t.Fatalf("a rehash sample inside a step is paired with the lower control around that step: %+v", gap)
+	}
+}
+
+func complete(live int64, value int32) measureResult {
+	r := measureResult{Live: live, Steps: 2, Points: []int64{0, 0}, LedgerAt: []int64{MeasureAllowance, MeasureAllowance}}
+	for phase := range phases {
+		n := len(r.Points)
+		if phase == phaseStep {
+			n = r.Steps
+		}
+		for m := range metricsUsed {
+			r.Obs[phase][m] = make([]int32, n)
+			for i := range r.Obs[phase][m] {
+				r.Obs[phase][m][i] = value
+			}
+		}
+	}
+	return r
+}
+
+func TestEveryPhaseOfEveryPointIsSampled(t *testing.T) {
+	for _, history := range []bool{true, false} {
+		s := newSampler(history)
+		s.on = true
+		s.point(nil)
+		s.point(nil)
+		for _, phase := range []int{phaseBeforeGC, phaseAfterGC} {
+			for m := range metricsUsed {
+				for i := range 2 {
+					if v := s.obs[phase][m][i]; v == math.MinInt32 || v == math.MaxInt32 {
+						t.Fatalf("history %v: phase %d metric %d point %d left as a sentinel", history, phase, m, i)
+					}
+				}
+			}
+		}
+		if s.invalid != 0 {
+			t.Fatal(s.invalid)
+		}
+	}
+}
+
+func TestBothProcessesMeasureEverything(t *testing.T) {
+	if raceBuild {
+		t.Skip("the measurement runs in the normal build")
+	}
+	t.Cleanup(func() { tableProbe = func() {} })
+	h, err := runLoad(8<<20, true, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tableProbe = func() {}
+	c, err := runLoad(8<<20, false, h.Steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, r := range map[string]measureResult{"history": h, "control": c} {
+		if why := incomplete(r); why != "" {
+			t.Fatalf("%s: %s", name, why)
+		}
+	}
+}
+
+func TestIncompleteMeasurementFailsAndIsNeverInconclusive(t *testing.T) {
+	if why := incomplete(complete(0, 0)); why != "" {
+		t.Fatal(why)
+	}
+	broken := map[string]func(*measureResult){
+		"invalid sample":  func(r *measureResult) { r.Invalid = 1 },
+		"no steps":        func(r *measureResult) { r.Steps = 0 },
+		"one point":       func(r *measureResult) { r.Points = r.Points[:1] },
+		"ledger readings": func(r *measureResult) { r.LedgerAt = r.LedgerAt[:1] },
+		"short phase": func(r *measureResult) {
+			r.Obs[phaseAfterGC][metricCollector] = r.Obs[phaseAfterGC][metricCollector][:1]
+		},
+		"missing phase":    func(r *measureResult) { r.Obs[phaseStep][metricObjects] = nil },
+		"history sentinel": func(r *measureResult) { r.Obs[phaseAfterGC][metricObjects][0] = math.MinInt32 },
+		"control sentinel": func(r *measureResult) { r.Obs[phaseAfterGC][metricCollector][1] = math.MaxInt32 },
+	}
+	for phase := range phases {
+		for m := range metricsUsed {
+			for _, sentinel := range []int32{math.MinInt32, math.MaxInt32} {
+				broken[fmt.Sprintf("phase %d metric %d sentinel %d", phase, m, sentinel)] = func(r *measureResult) { r.Obs[phase][m][len(r.Obs[phase][m])-1] = sentinel }
+			}
+		}
+	}
+	logf := func(string, ...any) {}
+	noisy := []measureResult{complete(0, 0), complete(2*MeasureAllowance+2, 0)}
+	for name, breakIt := range broken {
+		r := complete(1<<20, -1<<20)
+		r.LedgerUsed, r.Paused = MeasureAllowance, true
+		for i := range phases {
+			for m := range metricsUsed {
+				r.Obs[i][m] = append([]int32(nil), r.Obs[i][m]...)
+			}
+		}
+		breakIt(&r)
+		if incomplete(r) == "" {
+			t.Fatalf("%s: accepted as measured", name)
+		}
+		if v := judgeRound(64<<20, []measureResult{r}, noisy, logf); v.kind != verdictGate {
+			t.Fatalf("%s: an incomplete history is a failure even with noisy controls: %+v", name, v)
+		}
+		c := complete(0, 0)
+		breakIt(&c)
+		if v := judgeRound(64<<20, []measureResult{complete(1<<20, -1<<20)}, []measureResult{c, complete(0, 0)}, logf); v.kind != verdictGate {
+			t.Fatalf("%s: an incomplete control is a failure: %+v", name, v)
+		}
+	}
+	sat := newSampler(true)
+	sat.on = true
+	for _, v := range []int64{math.MaxInt32 - 1, math.MinInt32 + 1} {
+		sat.record(v, v)
+	}
+	if sat.invalid != 0 {
+		t.Fatal(sat.invalid)
+	}
+	for _, v := range []int64{1 << 40, math.MaxInt32, math.MinInt32, -1 << 40} {
+		before := sat.invalid
+		sat.record(v, 0)
+		if sat.invalid != before+1 {
+			t.Fatalf("a value of %d does not fit a sample and is counted as invalid, never clamped silently", v)
+		}
+	}
+	var s sampler
+	if v := s.value(metrics.Sample{Name: "/nao/existe:bytes"}); v != 0 || s.invalid != 1 {
+		t.Fatal("a sample of the wrong kind is counted as invalid, never as zero bytes measured")
 	}
 }
