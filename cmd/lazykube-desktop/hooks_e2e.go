@@ -54,6 +54,10 @@ func guardInstalled() {
 	e2eLog("E2E-GUARD")
 }
 
+func runtimeReadySeen() {
+	e2eLog("E2E-READY")
+}
+
 func profileReady(dir string) {
 	e2eLog("E2E-PROFILE %s", dir)
 }

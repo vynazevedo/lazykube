@@ -20,4 +20,6 @@ func guardInstalled() {}
 
 func profileReady(string) {}
 
+func runtimeReadySeen() {}
+
 func afterReady(*application.App, *application.WebviewWindow) {}

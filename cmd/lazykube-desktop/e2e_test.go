@@ -1,19 +1,53 @@
-//go:build e2e
+//go:build e2e && linux
 
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
+
+func TestMain(m *testing.M) {
+	switch os.Getenv(netwatchChildEnv) {
+	case "1":
+		netwatchChild()
+	case "ptrace":
+		ptraceChild()
+	case "probe":
+		seccompListenerProbe()
+	}
+	os.Exit(m.Run())
+}
+
+func requireGraphicalLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOARCH != "amd64" {
+		t.Fatalf("the seccomp observer is written for amd64, got %s", runtime.GOARCH)
+	}
+	if os.Getenv("DISPLAY") == "" {
+		t.Fatal("the desktop e2e suite needs an X11 display (use xvfb-run in CI); it never skips")
+	}
+	for _, tool := range []string{"xwininfo", "python3"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Fatalf("the desktop e2e suite needs %s", tool)
+		}
+	}
+}
 
 func processTree(pid int) []int {
 	out := []int{pid}
@@ -29,118 +63,310 @@ func processTree(pid int) []int {
 	return out
 }
 
-func socketsOf(t *testing.T, pids []int) []string {
-	t.Helper()
-	var found []string
-	for _, args := range [][]string{{"-H", "-a", "-n", "-p", "-t", "-u", "-w"}, {"-H", "-l", "-n", "-p", "-x"}} {
-		out, err := exec.Command("ss", args...).Output()
-		if err != nil {
-			t.Fatalf("ss %v: %v", args, err)
-		}
-		for _, line := range strings.Split(string(out), "\n") {
-			for _, pid := range pids {
-				if strings.Contains(line, "pid="+strconv.Itoa(pid)+",") {
-					found = append(found, strings.Join(strings.Fields(line), " "))
-				}
-			}
-		}
-	}
-	return found
+func viewable() bool {
+	out, err := exec.Command("xwininfo", "-name", "lazykube").CombinedOutput()
+	return err == nil && bytes.Contains(out, []byte("IsViewable"))
 }
 
-func TestDesktopE2E(t *testing.T) {
-	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
-		t.Skip("needs a graphical session")
+var (
+	buildOnce sync.Once
+	bins      = map[string]string{}
+	buildErr  error
+)
+
+func binaries(t *testing.T) (release, probe string) {
+	t.Helper()
+	buildOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "lazykube-desktop-e2e-bin-")
+		if err != nil {
+			buildErr = err
+			return
+		}
+		bins["release"] = filepath.Join(dir, "lazykube-desktop")
+		if out, err := exec.Command("bash", "build.sh", bins["release"]).CombinedOutput(); err != nil {
+			buildErr = &exec.ExitError{Stderr: out}
+			return
+		}
+		bins["probe"] = filepath.Join(dir, "lazykube-desktop-e2e")
+		build := exec.Command("go", "build", "-tags", "production,gtk3,e2e", "-trimpath", "-o", bins["probe"], ".")
+		build.Env = append(os.Environ(), "CGO_ENABLED=1")
+		if out, err := build.CombinedOutput(); err != nil {
+			buildErr = &exec.ExitError{Stderr: out}
+		}
+	})
+	if buildErr != nil {
+		t.Fatalf("build: %v %s", buildErr, buildErr.(*exec.ExitError).Stderr)
 	}
-	if _, err := exec.LookPath("ss"); err != nil {
-		t.Skip("needs ss to list sockets")
+	return bins["release"], bins["probe"]
+}
+
+type session struct {
+	home, runtimeDir string
+	w                *watched
+	lines            chan string
+	stdout           []string
+	stderr           bytes.Buffer
+	baseFilters      int
+	filtered         map[int]string
+	sawViewable      bool
+}
+
+func launch(t *testing.T, bin string, env ...string) *session {
+	t.Helper()
+	s := &session{home: t.TempDir(), runtimeDir: t.TempDir(), lines: make(chan string, 256), filtered: map[int]string{}, baseFilters: seccompFilters(os.Getpid())}
+	if err := os.Chmod(s.runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	bin := filepath.Join(t.TempDir(), "lazykube-desktop-e2e")
-	build := exec.Command("go", "build", "-tags", "production,gtk3,e2e", "-trimpath", "-o", bin, ".")
-	build.Env = append(os.Environ(), "CGO_ENABLED=1")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
-	}
-	home := t.TempDir()
 	cmd := exec.Command(bin)
-	cmd.Env = append(os.Environ(), "KUBECONFIG=/dev/null", "HOME="+home, "XDG_CONFIG_HOME="+home, "XDG_DATA_HOME="+home, "XDG_CACHE_HOME="+home)
-	if os.Getenv("DISPLAY") != "" {
-		cmd.Env = append(cmd.Env, "GDK_BACKEND=x11")
-	}
-	stdout, err := cmd.StdoutPipe()
+	cmd.Env = append(os.Environ(), "KUBECONFIG=/dev/null", "HOME="+s.home, "XDG_RUNTIME_DIR="+s.runtimeDir,
+		"XDG_CONFIG_HOME="+filepath.Join(s.home, ".config"), "XDG_DATA_HOME="+filepath.Join(s.home, ".local/share"),
+		"XDG_CACHE_HOME="+filepath.Join(s.home, ".cache"), "GDK_BACKEND=x11")
+	cmd.Env = append(cmd.Env, env...)
+	cmd.Stderr = &s.stderr
+	out, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmd.Start(); err != nil {
+	w, err := startWatched(cmd)
+	if err != nil {
 		t.Fatal(err)
 	}
-	done := make(chan error, 1)
-	lines := make(chan string, 16)
+	s.w = w
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = w.Wait(10 * time.Second)
+	})
 	go func() {
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64<<10), 64<<10)
+		sc := bufio.NewScanner(out)
+		sc.Buffer(make([]byte, 256<<10), 256<<10)
 		for sc.Scan() {
-			lines <- sc.Text()
+			s.lines <- sc.Text()
 		}
-		close(lines)
-		done <- cmd.Wait()
+		close(s.lines)
 	}()
-	t.Cleanup(func() { _ = cmd.Process.Kill() })
+	return s
+}
 
-	var sampled int
-	var blocked []string
-	var report string
-	tick := time.NewTicker(250 * time.Millisecond)
+func (s *session) sample() {
+	if s.w.Mode == "ptrace" {
+		if viewable() {
+			s.sawViewable = true
+		}
+		return
+	}
+	for _, pid := range processTree(s.w.Cmd.Process.Pid) {
+		if _, ok := s.filtered[pid]; ok {
+			continue
+		}
+		comm, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/comm")
+		name := strings.TrimSpace(string(comm))
+		if n := seccompFilters(pid); n > s.baseFilters {
+			s.filtered[pid] = name
+		} else if n >= 0 {
+			s.filtered[pid] = "SEM FILTRO " + name
+		}
+	}
+	if viewable() {
+		s.sawViewable = true
+	}
+}
+
+func (s *session) until(t *testing.T, timeout time.Duration, stop func(string) bool) {
+	t.Helper()
+	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
-	deadline := time.After(45 * time.Second)
-	for report == "" {
+	deadline := time.After(timeout)
+	for {
 		select {
-		case line, ok := <-lines:
+		case line, ok := <-s.lines:
 			if !ok {
-				t.Fatalf("the app exited before the probe reported; blocked so far %v", blocked)
+				return
 			}
-			uri, found := strings.CutPrefix(line, "E2E-BLOCKED ")
-			if !found {
-				continue
-			}
-			if strings.Contains(uri, "/e2e-report") {
-				report = uri
-			} else {
-				blocked = append(blocked, uri)
+			s.stdout = append(s.stdout, line)
+			if stop != nil && stop(line) {
+				return
 			}
 		case <-tick.C:
-			tree := processTree(cmd.Process.Pid)
-			if s := socketsOf(t, tree); len(s) > 0 {
-				t.Fatalf("the desktop process tree %v holds network or listening sockets: %v", tree, s)
+			s.sample()
+			if stop == nil && s.sawViewable {
+				return
 			}
-			sampled++
 		case <-deadline:
-			t.Fatal("no probe report within 45s")
+			t.Fatalf("timeout; stdout so far %v; stderr %s", s.stdout, s.stderr.String())
 		}
 	}
-	if sampled < 4 {
-		t.Fatalf("sockets sampled only %d times", sampled)
-	}
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("the app did not exit cleanly: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("the app did not exit after the probe")
-	}
-	if _, err := os.Stat("/proc/" + strconv.Itoa(cmd.Process.Pid)); err == nil {
-		t.Fatal("the app process is still alive after exit")
-	}
+}
 
-	u, err := url.Parse(report)
-	if err != nil {
+func (s *session) finish(t *testing.T) int {
+	t.Helper()
+	for line := range s.lines {
+		s.stdout = append(s.stdout, line)
+	}
+	if err := s.w.Wait(20 * time.Second); err != nil {
+		t.Fatalf("observer: %v", err)
+	}
+	code := s.w.Cmd.ProcessState.ExitCode()
+	for _, pid := range []int{s.w.Cmd.Process.Pid} {
+		if _, err := os.Stat("/proc/" + strconv.Itoa(pid)); err == nil {
+			t.Errorf("pid %d still alive after the observer saw the tree end", pid)
+		}
+	}
+	return code
+}
+
+func (s *session) assertNoNetwork(t *testing.T) {
+	t.Helper()
+	events := s.w.Events()
+	if len(events) == 0 {
+		t.Fatal("the observer recorded nothing: instrumentation is broken (X11 alone needs a unix connect)")
+	}
+	for _, v := range s.w.Violations() {
+		t.Errorf("network or listening syscall: %s", v)
+	}
+	covered := s.filtered
+	if s.w.Mode == "ptrace" {
+		covered = s.w.Traced()
+	}
+	var webProcess, networkProcess bool
+	for pid, name := range covered {
+		if strings.HasPrefix(name, "SEM FILTRO") {
+			t.Errorf("process %d escaped the filter: %s", pid, name)
+		}
+		webProcess = webProcess || strings.HasPrefix(name, "WebKitWebProces")
+		networkProcess = networkProcess || strings.HasPrefix(name, "WebKitNetworkPr")
+	}
+	if !webProcess || !networkProcess {
+		t.Errorf("both WebKit child processes must be seen under the observer: %v", covered)
+	}
+	counts := map[string]int{}
+	var unixPeers []string
+	for _, e := range events {
+		counts[e.Comm+" "+e.Call+" family="+strconv.Itoa(e.Family)]++
+		if e.Call == "connect" && e.Family == syscall.AF_UNIX && !slices.Contains(unixPeers, e.Detail) {
+			unixPeers = append(unixPeers, e.Detail)
+		}
+	}
+	t.Logf("observer %s: %d socket syscalls across %d processes %v: %v; unix peers %v", s.w.Mode, len(events), len(covered), covered, counts, unixPeers)
+}
+
+func (s *session) assertProfileGone(t *testing.T) {
+	t.Helper()
+	entries, _ := os.ReadDir(s.runtimeDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), profilePrefix) {
+			t.Errorf("profile left behind: %s", e.Name())
+		}
+	}
+	_ = filepath.WalkDir(s.home, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && strings.Contains(p, "lazykube") {
+			t.Errorf("the app wrote into HOME: %s", p)
+		}
+		return nil
+	})
+}
+
+func TestReleaseBinaryOpensNoNetworkSocketFromExecToExit(t *testing.T) {
+	requireGraphicalLinux(t)
+	release, _ := binaries(t)
+	s := launch(t, release)
+	s.until(t, 30*time.Second, nil)
+	end := time.Now().Add(3 * time.Second)
+	for time.Now().Before(end) {
+		s.sample()
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err := s.w.Cmd.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	var r map[string]any
-	if err := json.Unmarshal([]byte(u.Query().Get("r")), &r); err != nil {
-		t.Fatal(err)
+	if code := s.finish(t); code != 0 {
+		t.Fatalf("release binary exit %d; stderr %s", code, s.stderr.String())
 	}
+	if len(s.stdout) != 0 {
+		t.Errorf("release binary wrote to stdout: %v", s.stdout)
+	}
+	s.assertNoNetwork(t)
+	s.assertProfileGone(t)
+}
+
+func probeReport(t *testing.T, s *session) map[string]any {
+	t.Helper()
+	for _, line := range s.stdout {
+		uri, ok := strings.CutPrefix(line, "E2E-BLOCKED ")
+		if !ok || !strings.Contains(uri, "/e2e-report") {
+			continue
+		}
+		u, err := url.Parse(uri)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r map[string]any
+		if err := json.Unmarshal([]byte(u.Query().Get("r")), &r); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	t.Fatalf("no probe report in %v", s.stdout)
+	return nil
+}
+
+func assertGuardFirst(t *testing.T, s *session) {
+	t.Helper()
+	guard := slices.Index(s.stdout, "E2E-GUARD")
+	for i, line := range s.stdout {
+		rest, ok := strings.CutPrefix(line, "E2E-SERVED ")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) != 2 {
+			t.Fatalf("bad served line %q", line)
+		}
+		if f[1] != "503" && (guard < 0 || i < guard) {
+			t.Errorf("served %s with %s before the guard was confirmed", f[0], f[1])
+		}
+		if guard >= 0 && i > guard && f[1] == "503" {
+			t.Errorf("served %s with 503 after the guard", f[0])
+		}
+	}
+}
+
+func TestProbeInsideTheWebView(t *testing.T) {
+	requireGraphicalLinux(t)
+	_, probe := binaries(t)
+	s := launch(t, probe, e2eOptIn+"=1")
+	var profileDir string
+	sentinelInProfile := false
+	s.until(t, 60*time.Second, func(line string) bool {
+		if dir, ok := strings.CutPrefix(line, "E2E-PROFILE "); ok {
+			profileDir = dir
+		}
+		if strings.Contains(line, "/e2e-report") {
+			_ = filepath.WalkDir(profileDir, func(p string, d fs.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					if b, _ := os.ReadFile(p); bytes.Contains(b, []byte("SENTINELA-LOCAL")) || bytes.Contains(b, []byte("svclb-traefik")) {
+						sentinelInProfile = true
+					}
+				}
+				return nil
+			})
+			return true
+		}
+		return false
+	})
+	if code := s.finish(t); code != 0 {
+		t.Fatalf("probe binary exit %d; stderr %s", code, s.stderr.String())
+	}
+	if profileDir == "" || filepath.Dir(profileDir) != s.runtimeDir {
+		t.Fatalf("profile not in the private runtime dir: %q", profileDir)
+	}
+	if _, err := os.Stat(profileDir); !os.IsNotExist(err) {
+		t.Errorf("profile %s survived a clean exit", profileDir)
+	}
+	t.Logf("sentinel reached the private profile while running: %v", sentinelInProfile)
+	s.assertNoNetwork(t)
+	s.assertProfileGone(t)
+	assertGuardFirst(t, s)
+	r := probeReport(t, s)
 	want := map[string]any{
 		"rendered": "overview", "incidents": 5.0, "changes": 8.0, "capacity": 2.0, "nodes": "1",
 		"fontTitle": true, "fontText": true, "fontMono": true,
@@ -148,16 +374,163 @@ func TestDesktopE2E(t *testing.T) {
 		"fetchExternal": "bloqueado", "img": "bloqueado", "iframeSrcdoc": "bloqueado", "iframeSelf": "bloqueado", "windowOpen": "bloqueado",
 		"bridgeClipboard": 403.0, "bridgeBrowserOpen": 403.0, "bridgeWindowClose": 403.0, "bridgeUnknownMethod": 403.0, "bridgeWithArgs": 403.0,
 		"bridgeOverview": 200.0, "callInfo": "ok", "customJS": 404.0, "unknownAsset": 404.0, "cspHeader": contentSecurityPolicy,
+		"nativeHandler": "presente", "nativeSent": 22.0, "nativeFlood": 20000.0, "nativeHuge": "enviado",
+		"afterNative": "ok", "afterNativeRendered": "overview", "frameHandler": "presente",
 	}
 	for k, v := range want {
 		if r[k] != v {
 			t.Errorf("%s = %v, want %v", k, r[k], v)
 		}
 	}
-	for _, uri := range []string{"https://example.com/navegacao-externa"} {
-		if !strings.Contains(strings.Join(blocked, " "), uri) {
-			t.Errorf("navigation to %s was not blocked by the native guard: %v", uri, blocked)
+	t.Logf("window size before and after native messages: %v -> %v", r["sizeBefore"], r["sizeAfter"])
+	between := func(from, to string) int {
+		start, end := -1, -1
+		for i, line := range s.stdout {
+			if strings.HasSuffix(line, "/e2e-mark?"+from) {
+				start = i
+			}
+			if strings.HasSuffix(line, "/e2e-mark?"+to) {
+				end = i
+			}
+		}
+		if start < 0 || end < start {
+			t.Fatalf("markers %s and %s missing from %v", from, to, s.stdout)
+		}
+		n := 0
+		for _, line := range s.stdout[start:end] {
+			if line == "E2E-READY" {
+				n++
+			}
+		}
+		return n
+	}
+	if n := between("main-start", "main-end"); n < 1 {
+		t.Errorf("control: runtime:ready from the main frame must reach the window, saw %d", n)
+	}
+	if n := between("frame-start", "frame-end"); n != 0 {
+		t.Errorf("runtime:ready from a same-origin child frame reached the window %d times", n)
+	}
+	var blocked []string
+	for _, line := range s.stdout {
+		if uri, ok := strings.CutPrefix(line, "E2E-BLOCKED "); ok && !strings.Contains(uri, "/e2e-report") && !strings.Contains(uri, "/e2e-mark") {
+			blocked = append(blocked, uri)
 		}
 	}
-	t.Logf("sockets sampled %d times, all empty; blocked navigations %v", sampled, blocked)
+	if !slices.Contains(blocked, "https://example.com/navegacao-externa") || !slices.Contains(blocked, "about:srcdoc") {
+		t.Errorf("native guard did not block the external navigation and the srcdoc frame: %v", blocked)
+	}
+}
+
+func TestDelayedGuardServesNothingBeforeItIsConfirmed(t *testing.T) {
+	requireGraphicalLinux(t)
+	_, probe := binaries(t)
+	s := launch(t, probe, e2eOptIn+"=1", "LAZYKUBE_E2E_GUARD=delay")
+	var early []string
+	guarded := false
+	s.until(t, 60*time.Second, func(line string) bool {
+		if line == "E2E-GUARD" {
+			guarded = true
+		}
+		if !guarded && strings.HasPrefix(line, "E2E-SERVED ") {
+			early = append(early, line)
+		}
+		if !guarded && s.sawViewable {
+			t.Error("window became visible before the guard")
+		}
+		return strings.Contains(line, "/e2e-report")
+	})
+	if code := s.finish(t); code != 0 {
+		t.Fatalf("exit %d; stderr %s", code, s.stderr.String())
+	}
+	if !slices.Contains(early, "E2E-SERVED / 503") {
+		t.Errorf("the initial navigation must reach the gate and get nothing while the guard is delayed: %v", early)
+	}
+	assertGuardFirst(t, s)
+	if r := probeReport(t, s); r["rendered"] != "overview" {
+		t.Errorf("the page loads once the guard is in place: %v", r["rendered"])
+	}
+	s.assertNoNetwork(t)
+}
+
+func TestFailedGuardExitsWithoutContentOrWindow(t *testing.T) {
+	requireGraphicalLinux(t)
+	_, probe := binaries(t)
+	s := launch(t, probe, e2eOptIn+"=1", "LAZYKUBE_E2E_GUARD=fail")
+	s.until(t, 30*time.Second, func(string) bool { return false })
+	if code := s.finish(t); code != 1 {
+		t.Fatalf("a failed guard must exit 1, got %d", code)
+	}
+	if !strings.Contains(s.stderr.String(), "guarda de navegacao nao instalada") {
+		t.Errorf("stderr does not explain the failure: %s", s.stderr.String())
+	}
+	if s.sawViewable {
+		t.Error("the window became visible without a guard")
+	}
+	for _, line := range s.stdout {
+		if strings.HasPrefix(line, "E2E-SERVED ") && !strings.HasSuffix(line, " 503") {
+			t.Errorf("content served without a guard: %s", line)
+		}
+		if line == "E2E-GUARD" {
+			t.Error("guard reported as installed")
+		}
+	}
+	s.assertProfileGone(t)
+	for _, v := range s.w.Violations() {
+		t.Errorf("network syscall: %s", v)
+	}
+}
+
+func TestProbeBinaryRefusesWithoutOptIn(t *testing.T) {
+	requireGraphicalLinux(t)
+	_, probe := binaries(t)
+	cmd := exec.Command(probe)
+	cmd.Env = append(os.Environ(), "KUBECONFIG=/dev/null", e2eOptIn+"=")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || !bytes.Contains(out, []byte("recusa abrir sem "+e2eOptIn)) {
+		t.Fatalf("probe binary without opt-in: %v %s", err, out)
+	}
+}
+
+func TestObserverCatchesListenersAndInetSocketsInGrandchildren(t *testing.T) {
+	requireGraphicalLinux(t)
+	script := `import socket, os
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0)); s.listen(1)
+u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+x = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+x.bind("\0lazykube-netwatch-controle"); x.listen(1)
+`
+	cmd := exec.Command("/bin/sh", "-c", "python3 -I -c \"$0\"", script)
+	w, err := startWatched(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Wait(30 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if code := cmd.ProcessState.ExitCode(); code != 0 {
+		t.Fatalf("control script exit %d", code)
+	}
+	var got []string
+	for _, v := range w.Violations() {
+		got = append(got, v.Comm+" "+v.Call+" "+strconv.Itoa(v.Family))
+	}
+	for _, want := range []string{"python3 socket 2", "python3 bind 2", "python3 listen -1", "python3 socket 10"} {
+		if !slices.Contains(got, want) {
+			t.Errorf("observer missed %q in %v", want, got)
+		}
+	}
+	if listens := strings.Count(strings.Join(got, "\n"), "listen"); listens != 2 {
+		t.Errorf("both the inet and the unix listen are violations, got %d: %v", listens, got)
+	}
+}
+
+func TestObserverFailsClosedWhenInstrumentationIsMissing(t *testing.T) {
+	requireGraphicalLinux(t)
+	cmd := exec.Command("/bin/true")
+	cmd.Env = append(os.Environ(), netwatchBreakEnv+"=1")
+	if _, err := startWatched(cmd); err == nil || !strings.Contains(err.Error(), "instrumentacao seccomp nao instalada") {
+		t.Fatalf("missing instrumentation must be an error, got %v", err)
+	}
 }

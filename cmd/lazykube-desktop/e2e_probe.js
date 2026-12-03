@@ -1,6 +1,8 @@
 (async () => {
   const r = {};
   const settle = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  for (let i = 0; i < 100 && document.documentElement.dataset.rendered !== "overview"; i++) await settle(50);
+  try { localStorage.setItem("s", "SENTINELA-LOCAL"); sessionStorage.setItem("s", "SENTINELA-SESSAO"); } catch (e) {}
   try { r.rendered = document.documentElement.dataset.rendered; } catch (e) { r.rendered = "erro"; }
   r.incidents = document.querySelectorAll("#incidents li").length;
   r.changes = document.querySelectorAll("#changes li").length;
@@ -37,7 +39,54 @@
   try { const x = await fetch("/wails/custom.js"); r.customJS = x.status; } catch (e) { r.customJS = "erro"; }
   try { const x = await fetch("/nao-existe.js"); r.unknownAsset = x.status; } catch (e) { r.unknownAsset = "erro"; }
   try { const x = await fetch("/index.html"); r.cspHeader = x.headers.get("content-security-policy") || "ausente"; } catch (e) { r.cspHeader = "erro"; }
-  r.storage = (() => { try { return String(localStorage.length); } catch (e) { return "bloqueado"; } })();
+  const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.external;
+  r.nativeHandler = native ? "presente" : "ausente";
+  r.sizeBefore = `${window.outerWidth}x${window.outerHeight}`;
+  const messages = [
+    "wails:drag", "wails:drag:doubleclick", "wails:drag:doubleclick", "wails:resize:se", "wails:resize:n",
+    "wails:resize:", "wails:resize:a:b", "wails:resize:bogus", "wails:non-client-region:", "wails:non-client-region:{",
+    "wails:non-client-region:{\"regions\":[{\"x\":-1e308,\"y\":1e308,\"width\":-5,\"height\":null,\"kind\":\"caption\"}]}",
+    "wails:non-client-region:[]", "wails:runtime:ready", "wails:runtime:ready", "wails:event:emit:", "wails:event:emit:x",
+    "wails:event:emit:wails:runtime:ready", "wails:", "wails:desconhecida", "nao-wails", "", "\u0000wails:drag",
+  ];
+  let sent = 0;
+  if (native) {
+    for (const m of messages) { try { native.postMessage(m); sent++; } catch (e) {} }
+    await settle(300);
+    let flood = 0;
+    for (let i = 0; i < 20000; i++) { try { native.postMessage(i % 2 ? "wails:resize:bogus" : "wails:non-client-region:x"); flood++; } catch (e) {} }
+    r.nativeFlood = flood;
+    try { native.postMessage("wails:non-client-region:" + "[".repeat(1 << 20)); r.nativeHuge = "enviado"; } catch (e) { r.nativeHuge = "erro"; }
+    await settle(1500);
+  }
+  r.nativeSent = sent;
+  r.sizeAfter = `${window.outerWidth}x${window.outerHeight}`;
+  try { const m = await import("/wails/runtime.js"); const o = await m.Call.ByName("github.com/vynazevedo/lazykube/internal/desktop.Facade.Info"); r.afterNative = o && o.readOnly === true ? "ok" : "inesperado"; } catch (e) { r.afterNative = "erro"; }
+  r.afterNativeRendered = document.documentElement.dataset.rendered;
+  const mark = async (name) => { location.href = "wails://localhost/e2e-mark?" + name; await settle(400); };
+  if (native) {
+    await mark("main-start");
+    native.postMessage("wails:runtime:ready");
+    await settle(400);
+    await mark("main-end");
+  }
+  const f3 = document.createElement("iframe"); document.body.append(f3);
+  await settle(200);
+  r.frameHandler = "ausente";
+  try {
+    const fw = f3.contentWindow;
+    const fh = fw && fw.webkit && fw.webkit.messageHandlers && fw.webkit.messageHandlers.external;
+    if (fh) {
+      r.frameHandler = "presente";
+      await mark("frame-start");
+      for (let i = 0; i < 5; i++) fh.postMessage("wails:runtime:ready");
+      fh.postMessage("wails:drag:doubleclick");
+      fh.postMessage("wails:resize:se");
+      fh.postMessage("nao-wails-do-frame");
+      await settle(400);
+      await mark("frame-end");
+    }
+  } catch (e) { r.frameHandler = "erro"; }
   location.href = "https://example.com/navegacao-externa";
   await settle(300);
   location.href = "wails://localhost/e2e-report?r=" + encodeURIComponent(JSON.stringify(r));

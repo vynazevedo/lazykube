@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/vynazevedo/lazykube v0.0.0
 	github.com/wailsapp/wails/v3 v3.1.0
+	golang.org/x/sys v0.50.0
 )
 
 require (
@@ -14,7 +15,6 @@ require (
 	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/godbus/dbus/v5 v5.2.2 // indirect
 	github.com/rivo/uniseg v0.4.7 // indirect
-	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/term v0.46.0 // indirect
 	k8s.io/apimachinery v0.36.5 // indirect
 	k8s.io/klog/v2 v2.140.0 // indirect

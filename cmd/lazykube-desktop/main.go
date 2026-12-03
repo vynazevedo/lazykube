@@ -134,6 +134,7 @@ func run() error {
 	})
 	var ready sync.Once
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
+		runtimeReadySeen()
 		if guardReady.Load() {
 			ready.Do(func() { afterReady(app, win) })
 		}
