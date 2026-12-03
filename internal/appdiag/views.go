@@ -35,7 +35,6 @@ func grouped[T any](items []T, id func(T) string) [][]T {
 	for n, g := range gs {
 		if len(g) > 1 {
 			slices.SortFunc(g, func(a, b *keyed[T]) int { return cmp.Compare(a.key(), b.key()) })
-			g = slices.CompactFunc(g, func(a, b *keyed[T]) bool { return a.key() == b.key() })
 		}
 		out[n] = make([]T, len(g))
 		for k, e := range g {
@@ -218,18 +217,9 @@ func mergeRoutes(parts []part) []RouteVerdict {
 		}
 		gaps[0] = best.Gaps
 		best.Gaps, best.Coverage = union(gaps...), cov
-		out[j] = readyRoute(best)
+		out[j] = best
 	}
 	return out
-}
-
-func readyRoute(rv RouteVerdict) RouteVerdict {
-	if rv.State == StateReady && rv.Coverage != CoverageComplete {
-		rv.State = StateUnknown
-		rv.Verdict = "Rede: indeterminado, cobertura " + rv.Coverage.String() + "."
-		rv.head, rv.tail = rv.Verdict, ""
-	}
-	return rv
 }
 
 func qualifyRoutes(routes []RouteVerdict, cs []conflict) {
