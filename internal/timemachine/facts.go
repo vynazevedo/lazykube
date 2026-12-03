@@ -114,15 +114,6 @@ func (s Strategy) String() string {
 	return "valor desconhecido"
 }
 
-type Pressure uint8
-
-const (
-	PressureMemory Pressure = 1 << iota
-	PressureDisk
-	PressurePID
-	PressureUnrecognized
-)
-
 type Omission uint16
 
 const (
@@ -142,22 +133,24 @@ const (
 type ObjectID [16]byte
 
 type Facts struct {
-	Phase         Phase
-	Ready         Condition
-	Strategy      Strategy
-	Pressure      Pressure
-	Unschedulable bool
-	Paused        bool
-	Settled       bool
-	Desired       int32
-	ReadyCount    int32
-	Available     int32
-	Updated       int32
-	Containers    int32
-	Restarts      int32
-	CPUMilli      int64
-	MemoryBytes   int64
-	Image         [8]byte
+	Phase          Phase
+	Ready          Condition
+	Strategy       Strategy
+	MemoryPressure Condition
+	DiskPressure   Condition
+	PIDPressure    Condition
+	Unschedulable  bool
+	Paused         bool
+	Settled        bool
+	Desired        int32
+	ReadyCount     int32
+	Available      int32
+	Updated        int32
+	Containers     int32
+	Restarts       int32
+	CPUMilli       int64
+	MemoryBytes    int64
+	Image          [8]byte
 }
 
 type projection struct {

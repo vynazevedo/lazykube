@@ -297,7 +297,7 @@ func TestUnknownEnumsStayUnknown(t *testing.T) {
 		r[1].Facts.Phase == PhaseReportedUnknown && r[1].Facts.Ready == ConditionReportedUnknown,
 		r[2].Facts.Strategy == StrategyUnrecognized,
 		r[3].Facts.Strategy == StrategyUnrecognized,
-		r[4].Facts.Ready == ConditionUnrecognized && r[4].Facts.Pressure == PressureUnrecognized,
+		r[4].Facts.Ready == ConditionUnrecognized && r[4].Facts.DiskPressure == ConditionUnrecognized && r[4].Facts.MemoryPressure == ConditionUnset,
 		r[5].Facts.Phase == PhaseUnrecognized,
 	}
 	for i, ok := range checks {

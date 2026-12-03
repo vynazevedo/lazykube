@@ -24,7 +24,7 @@ func TestDemoListsRecentChanges(t *testing.T) {
 		"09:03:24 shop/checkout-7f9c5-x2kqp | fase Pending -> valor desconhecido",
 		"09:03:07 shop/checkout-7f9c5-x2kqp | primeira observacao",
 		"09:02:50 shop/checkout-7f9c5-x2kqp | removido (evento de remocao observado)",
-		"09:02:33 demo-node-01 | pressao nenhuma -> memoria",
+		"09:02:33 demo-node-01 | pressao de memoria False -> True",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("%s", strings.Join(got, "\n"))

@@ -376,26 +376,15 @@ func (p projector) node(o *corev1.Node) (projection, error) {
 		if c.Message != "" || c.Reason != "" {
 			out.omitted |= OmitMessages
 		}
-		var bit Pressure
 		switch c.Type {
 		case corev1.NodeReady:
 			out.facts.Ready = condition(c.Status)
-			continue
 		case corev1.NodeMemoryPressure:
-			bit = PressureMemory
+			out.facts.MemoryPressure = condition(c.Status)
 		case corev1.NodeDiskPressure:
-			bit = PressureDisk
+			out.facts.DiskPressure = condition(c.Status)
 		case corev1.NodePIDPressure:
-			bit = PressurePID
-		default:
-			continue
-		}
-		switch condition(c.Status) {
-		case ConditionTrue:
-			out.facts.Pressure |= bit
-		case ConditionFalse:
-		default:
-			out.facts.Pressure |= PressureUnrecognized
+			out.facts.PIDPressure = condition(c.Status)
 		}
 	}
 	if cpu, ok := o.Status.Capacity[corev1.ResourceCPU]; ok {

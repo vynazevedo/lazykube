@@ -171,7 +171,7 @@ func TestChangesDiffSafeFields(t *testing.T) {
 func TestNodeAndNamespaceDiffs(t *testing.T) {
 	j := newTestJournal(t, 0)
 	mustUpsert(t, j, testNode(corev1.ConditionTrue, corev1.ConditionFalse), testNode(corev1.ConditionFalse, corev1.ConditionTrue))
-	if got := j.Changes(1)[0].Summary(); got != "Ready True -> False, pressao nenhuma -> memoria" {
+	if got := j.Changes(1)[0].Summary(); got != "Ready True -> False, pressao de memoria False -> True" {
 		t.Fatal(got)
 	}
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "shop", UID: "uid-ns"}, Status: corev1.NamespaceStatus{Phase: corev1.NamespaceActive}}
@@ -191,9 +191,6 @@ func TestNodeAndNamespaceDiffs(t *testing.T) {
 		if bytes(in) != want {
 			t.Fatal(in)
 		}
-	}
-	if pressure(PressureDisk|PressurePID|PressureUnrecognized) != "disco+PID+valor desconhecido" {
-		t.Fatal(pressure(PressureDisk | PressurePID | PressureUnrecognized))
 	}
 }
 

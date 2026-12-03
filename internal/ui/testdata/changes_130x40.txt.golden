@@ -7,7 +7,7 @@
 │ 09:03:24  Pod          shop/checkout-7f9c5-x2kqp           fase Pending -> valor desconhecido                                  │
 │ 09:03:07  Pod          shop/checkout-7f9c5-x2kqp           primeira observacao                                                 │
 │ 09:02:50  Pod          shop/checkout-7f9c5-x2kqp           removido (evento de remocao observado)                              │
-│ 09:02:33  Node         demo-node-01                        pressao nenhuma -> memoria                                          │
+│ 09:02:33  Node         demo-node-01                        pressao de memoria False -> True                                    │
 │ 09:02:16  Pod          shop/checkout-7f9c5-x2kqp           Ready True -> False, prontas 1 -> 0, restarts 0 -> 3                │
 │ 09:01:59  Deployment   shop/checkout                       atualizadas 3 -> 0, rollout observado sim -> nao, imagem mudou      │
 │                                                            (valor omitido)                                                     │
@@ -36,5 +36,5 @@
 │                                                                                                                                │
 │                                                                                                                                │
 │                                                                                                                                │
-│ 13 registros, 5 objetos. Memoria 238.3 KiB de 64.0 MiB. Secret recusado: 1.                                                    │
+│ 13 registros, 5 objetos. Memoria 240.3 KiB de 64.0 MiB. Secret recusado: 1.                                                    │
 ╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

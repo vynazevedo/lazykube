@@ -22,14 +22,16 @@ const (
 	FieldPaused
 	FieldSettled
 	FieldUnschedulable
-	FieldPressure
+	FieldMemoryPressure
+	FieldDiskPressure
+	FieldPIDPressure
 	FieldCPU
 	FieldMemory
 	FieldImage
 )
 
 func (f Field) String() string {
-	return [...]string{"", "fase", "Ready", "replicas", "prontas", "disponiveis", "atualizadas", "containers", "restarts", "estrategia", "pausado", "rollout observado", "unschedulable", "pressao", "CPU", "memoria", "imagem"}[f]
+	return [...]string{"", "fase", "Ready", "replicas", "prontas", "disponiveis", "atualizadas", "containers", "restarts", "estrategia", "pausado", "rollout observado", "unschedulable", "pressao de memoria", "pressao de disco", "pressao de PID", "CPU", "memoria", "imagem"}[f]
 }
 
 type FieldChange struct {
@@ -97,7 +99,7 @@ func (j *Journal) Changes(limit int) []Change {
 				c.First = true
 			} else {
 				prev := j.record(r.prev)
-				c.Fields = diff(r.Kind, prev.Facts, r.Facts, (prev.Omitted|r.Omitted)&OmitTruncated != 0)
+				c.Fields = diff(r.Kind, prev.Facts, r.Facts, prev.Omitted&OmitTruncated != 0, r.Omitted&OmitTruncated != 0)
 			}
 		}
 		out = append(out, c)
@@ -105,12 +107,22 @@ func (j *Journal) Changes(limit int) []Change {
 	return out
 }
 
-func diff(k Kind, a, b Facts, truncated bool) []FieldChange {
+func diff(k Kind, a, b Facts, cutA, cutB bool) []FieldChange {
 	var out []FieldChange
 	add := func(f Field, before, after string) {
 		if before != after {
 			out = append(out, FieldChange{Field: f, Before: before, After: after})
 		}
+	}
+	bounded := func(f Field, before, after string, unreadA, unreadB bool) {
+		if before != after && (cutA && unreadA || cutB && unreadB) {
+			out = append(out, FieldChange{Field: f, Indeterminate: true})
+			return
+		}
+		add(f, before, after)
+	}
+	cond := func(f Field, x, y Condition) {
+		bounded(f, x.String(), y.String(), x == ConditionUnset, y == ConditionUnset)
 	}
 	num := func(n int32) string {
 		if n < 0 {
@@ -118,13 +130,16 @@ func diff(k Kind, a, b Facts, truncated bool) []FieldChange {
 		}
 		return strconv.Itoa(int(n))
 	}
+	count := func(f Field, x, y int32) {
+		bounded(f, num(x), num(y), x < 0, y < 0)
+	}
 	switch k {
 	case KindPod:
 		add(FieldPhase, a.Phase.String(), b.Phase.String())
-		add(FieldReady, a.Ready.String(), b.Ready.String())
-		add(FieldReadyCount, num(a.ReadyCount), num(b.ReadyCount))
+		cond(FieldReady, a.Ready, b.Ready)
+		count(FieldReadyCount, a.ReadyCount, b.ReadyCount)
 		add(FieldContainers, num(a.Containers), num(b.Containers))
-		add(FieldRestarts, num(a.Restarts), num(b.Restarts))
+		count(FieldRestarts, a.Restarts, b.Restarts)
 	case KindDeployment, KindStatefulSet, KindDaemonSet:
 		add(FieldDesired, num(a.Desired), num(b.Desired))
 		add(FieldReadyCount, num(a.ReadyCount), num(b.ReadyCount))
@@ -134,9 +149,11 @@ func diff(k Kind, a, b Facts, truncated bool) []FieldChange {
 		add(FieldPaused, yes(a.Paused), yes(b.Paused))
 		add(FieldSettled, yes(a.Settled), yes(b.Settled))
 	case KindNode:
-		add(FieldReady, a.Ready.String(), b.Ready.String())
+		cond(FieldReady, a.Ready, b.Ready)
 		add(FieldUnschedulable, yes(a.Unschedulable), yes(b.Unschedulable))
-		add(FieldPressure, pressure(a.Pressure), pressure(b.Pressure))
+		cond(FieldMemoryPressure, a.MemoryPressure, b.MemoryPressure)
+		cond(FieldDiskPressure, a.DiskPressure, b.DiskPressure)
+		cond(FieldPIDPressure, a.PIDPressure, b.PIDPressure)
 		add(FieldCPU, milli(a.CPUMilli), milli(b.CPUMilli))
 		add(FieldMemory, bytes(a.MemoryBytes), bytes(b.MemoryBytes))
 	case KindNamespace:
@@ -144,7 +161,7 @@ func diff(k Kind, a, b Facts, truncated bool) []FieldChange {
 	}
 	switch {
 	case k == KindNode || k == KindNamespace:
-	case truncated:
+	case cutA || cutB:
 		out = append(out, FieldChange{Field: FieldImage, Hidden: true, Indeterminate: true})
 	case a.Image != b.Image:
 		out = append(out, FieldChange{Field: FieldImage, Hidden: true})
@@ -157,22 +174,6 @@ func yes(b bool) string {
 		return "sim"
 	}
 	return "nao"
-}
-
-func pressure(p Pressure) string {
-	if p == 0 {
-		return "nenhuma"
-	}
-	var parts []string
-	for _, n := range []struct {
-		bit  Pressure
-		name string
-	}{{PressureMemory, "memoria"}, {PressureDisk, "disco"}, {PressurePID, "PID"}, {PressureUnrecognized, "valor desconhecido"}} {
-		if p&n.bit != 0 {
-			parts = append(parts, n.name)
-		}
-	}
-	return strings.Join(parts, "+")
 }
 
 func milli(m int64) string {
