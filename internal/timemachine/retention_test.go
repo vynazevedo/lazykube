@@ -143,3 +143,54 @@ func TestAbandonedJournalIsGivenBackWhenCollected(t *testing.T) {
 	j = nil
 	settles(t, "a session dropped without Close returns everything once collected", ledgerUsed(l), MeasureAllowance)
 }
+
+func TestReachableBlocksStayChargedAfterClose(t *testing.T) {
+	l := testLedger(t, 8<<20)
+	j, err := openJournal(fixedClock(), Options{}, l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustUpsert(t, j, testPod("p", "uid-p", 0))
+	records, objects := j.chunks[0], j.objects[0]
+	if err := j.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	used, _, _ := j.account.snapshot()
+	if used[ClassRecords] != recordCharge || used[ClassObjects] != objectCharge {
+		t.Fatalf("blocks still reachable stay charged after the close: %v", used)
+	}
+	runtime.KeepAlive(records)
+	runtime.KeepAlive(objects)
+	settles(t, "the blocks are given back once collected", historyHeld(j.account), 0)
+}
+
+func TestReleaseNeverGivesBackHeldBytes(t *testing.T) {
+	a := testLedger(t, 8<<20).open()
+	r, err := a.Reserve(Cost{ClassRecords: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Commit()
+	p := new([4096]byte)
+	if err := hold(a, p, ClassRecords, 4096); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Release(Cost{ClassRecords: 1}); !errors.Is(err, ErrCost) {
+		t.Fatal("bytes held by the collector are released only by the collector", err)
+	}
+	if err := hold(a, p, ClassMeasure, 1); !errors.Is(err, ErrCost) {
+		t.Fatal(err)
+	}
+	runtime.KeepAlive(p)
+}
+
+func TestBufferNeverFallsInTheTinyAllocator(t *testing.T) {
+	j := newTestJournal(t, 0)
+	c, err := j.Register(ConsumerSpec{Lines: 1, Width: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := c.Buffer(); len(b) != renderUTF8*renderEscape || cap(b) < 16 {
+		t.Fatalf("a buffer below 16 bytes would share a tiny block and its cleanup would have no deadline: len %d cap %d", len(b), cap(b))
+	}
+}

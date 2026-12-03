@@ -62,7 +62,7 @@ func TestRecordsOlderThanTheHorizonAreNotRead(t *testing.T) {
 		t.Fatal(got)
 	}
 	used := j.Usage().Used
-	clock.set(start.Add(QueryHorizon + time.Minute))
+	clock.set(start.Add(24*time.Hour + time.Minute))
 	if got := visible(t, l); len(got) != 1 || got[0] != 2 {
 		t.Fatalf("a record past 24 h is not read: %v", got)
 	}

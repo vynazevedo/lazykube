@@ -330,3 +330,32 @@ func TestRehashBeyondTheBudgetFailsClosed(t *testing.T) {
 		t.Fatal("a refused step leaves the table as it was")
 	}
 }
+
+func TestFailedRehashTriesTheNextStep(t *testing.T) {
+	f := newTableFixture(t, 64<<20, keyed)
+	if err := f.t.grow(f.a, false); err != nil {
+		t.Fatal(err)
+	}
+	cluster := probeLimit + 6
+	f.t.hash = func(uid string) uint64 {
+		var i uint64
+		_, _ = fmt.Sscanf(uid, "spread-%d", &i)
+		return i * 512
+	}
+	for i := range cluster {
+		f.uids = append(f.uids, fmt.Sprintf("spread-%d", i))
+		f.t.entries[i] = tableEntry{hash: uint64(i) * 512, ref: int32(i), state: entryLive}
+	}
+	f.t.live = cluster
+	if err := f.t.grow(f.a, true); err != nil {
+		t.Fatal("a cluster that fits a later step lands there", err)
+	}
+	if f.t.capacity() != 1024 || f.t.live != cluster {
+		t.Fatalf("512 keeps one home for all, 1024 splits them in two: %d", f.t.capacity())
+	}
+	for i := range cluster {
+		if ref, ok := f.t.lookup(f.uids[i]); !ok || ref != int32(i) {
+			t.Fatal(i)
+		}
+	}
+}
