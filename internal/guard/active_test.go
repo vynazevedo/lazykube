@@ -61,6 +61,7 @@ type activeFake struct {
 	inflight  int
 	overlap   bool
 	slowAudit time.Duration
+	onRecord  func(AuditEvent)
 }
 
 func (f *activeFake) Allowed(_ context.Context, a Access) (bool, error) {
@@ -109,6 +110,12 @@ func (f *activeFake) Check(bool) error {
 	return f.checkErr
 }
 func (f *activeFake) Record(e AuditEvent) error {
+	f.mu.Lock()
+	hook := f.onRecord
+	f.mu.Unlock()
+	if hook != nil {
+		hook(e)
+	}
 	f.mu.Lock()
 	f.inflight++
 	if f.inflight > 1 {

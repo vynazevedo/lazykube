@@ -53,7 +53,8 @@ type Executor struct {
 	sends      map[string]Dispatch
 	unfinished []string
 
-	dispatchMu sync.Mutex
+	dispatchMu    sync.Mutex
+	afterDispatch func()
 
 	active activeSet
 }
@@ -119,8 +120,12 @@ func (e *Executor) Unfinished() []string {
 
 func (e *Executor) dispatch(send func() error) error {
 	e.dispatchMu.Lock()
-	defer e.dispatchMu.Unlock()
-	return send()
+	err := send()
+	e.dispatchMu.Unlock()
+	if e.afterDispatch != nil {
+		e.afterDispatch()
+	}
+	return err
 }
 
 func (e *Executor) Dispatch(id string) Dispatch {
@@ -385,40 +390,29 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 	if err != nil {
 		return refuse(d, safeReason(err, Stale))
 	}
-	var state Dispatch
+	var (
+		state    Dispatch
+		auditErr error
+	)
 	err = e.dispatch(func() error {
 		if err := e.record(id, p.request, d, "intent", ""); err != nil {
 			return err
 		}
 		if e.planExpired(ctx, p) {
 			result.Outcome = Canceled
-			return nil
-		}
-		state.Sent = true
-		e.dispatched(id, state)
-		err := e.backend.Send(ctx, p.request, false)
-		var unsent NotSent
-		switch {
-		case err == nil:
-			result.Outcome = Succeeded
-		case errors.As(err, &unsent):
-			result.Outcome, state.Sent = safeReason(unsent.Reason, Unavailable), false
+		} else {
+			state.Sent = true
 			e.dispatched(id, state)
-		case errors.Is(err, Denied):
-			result.Outcome = Denied
-		case errors.Is(err, Stale):
-			result.Outcome = Stale
-		default:
-			result.Outcome = Unknown
+			result.Outcome, state.Sent = e.send(ctx, p.request, id, state)
 		}
+		auditErr = e.record(id, p.request, d, "result", result.Outcome)
+		state.Outcome, state.Recorded = result.Outcome, auditErr == nil
+		e.dispatched(id, state)
 		return nil
 	})
 	if err != nil {
 		return result, err
 	}
-	auditErr := e.event(id, p.request, d, "result", result.Outcome)
-	state.Outcome, state.Recorded = result.Outcome, auditErr == nil
-	e.dispatched(id, state)
 	if auditErr != nil {
 		return result, auditErr
 	}
@@ -426,6 +420,24 @@ func (e *Executor) Execute(parent context.Context, id string, c Confirmation) (R
 		return result, result.Outcome
 	}
 	return result, nil
+}
+
+func (e *Executor) send(ctx context.Context, r Request, id string, state Dispatch) (Reason, bool) {
+	err := e.backend.Send(ctx, r, false)
+	var unsent NotSent
+	switch {
+	case err == nil:
+		return Succeeded, true
+	case errors.As(err, &unsent):
+		state.Sent = false
+		e.dispatched(id, state)
+		return safeReason(unsent.Reason, Unavailable), false
+	case errors.Is(err, Denied):
+		return Denied, true
+	case errors.Is(err, Stale):
+		return Stale, true
+	}
+	return Unknown, true
 }
 
 func (e *Executor) plansWhere(match func(plan) bool) []plan {
