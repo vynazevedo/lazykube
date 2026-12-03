@@ -216,6 +216,19 @@ func TestTopologyCutAloneMarksTheScenePartial(t *testing.T) {
 	}
 }
 
+func TestFailedSceneNeverCarriesTheErrorText(t *testing.T) {
+	s := failedScene("rollout", "Rollout quebrado")
+	if s.State != "unknown" || !s.Partial || len(s.Nodes) != 0 || len(s.Edges) != 0 {
+		t.Fatalf("a failed scene is indeterminate and empty: %+v", s)
+	}
+	if len(s.Gaps) != 1 || s.Gaps[0] != failedGap {
+		t.Fatalf("a failed scene says only the fixed message: %q", s.Gaps)
+	}
+	if strings.ContainsAny(failedGap, ":%") {
+		t.Fatalf("the fixed message has no slot for an error text: %q", failedGap)
+	}
+}
+
 func TestTopologyCopiesAreIndependent(t *testing.T) {
 	f := NewDemoFacade("dev", testNow)
 	a := f.Topology()

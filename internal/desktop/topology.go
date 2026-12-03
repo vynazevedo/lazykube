@@ -259,11 +259,13 @@ func topologyScene(key, label string, g topology.Graph) TopologyScene {
 	return s
 }
 
-func failedScene(key, label string, err error) TopologyScene {
+const failedGap = "topologia não calculada"
+
+func failedScene(key, label string) TopologyScene {
 	state, stateLabel, tone := stateOf(appdiag.StateUnknown)
 	return TopologyScene{
 		Key: key, Label: clean(label), State: state, StateLabel: stateLabel, Tone: tone, Partial: true,
-		Gaps: []string{clean("topologia não calculada: " + err.Error())}, Columns: []TopologyColumn{}, Nodes: []TopologyNode{}, Edges: []TopologyEdge{},
+		Gaps: []string{failedGap}, Columns: []TopologyColumn{}, Nodes: []TopologyNode{}, Edges: []TopologyEdge{},
 	}
 }
 
@@ -283,7 +285,7 @@ func demoTopology(now time.Time) Topology {
 		g, err := topology.Build(ctx, sc.in, now)
 		cancel()
 		if err != nil {
-			t.Scenes = append(t.Scenes, failedScene(sc.key, sc.label, err))
+			t.Scenes = append(t.Scenes, failedScene(sc.key, sc.label))
 			continue
 		}
 		t.Scenes = append(t.Scenes, topologyScene(sc.key, sc.label, g))
