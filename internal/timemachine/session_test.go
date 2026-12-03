@@ -17,6 +17,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/cache"
 )
 
 func worstPod(i int) *corev1.Pod {
@@ -268,4 +269,45 @@ func TestChunksAreChargedWhatTheAllocatorGives(t *testing.T) {
 func mustStepCost(n int) int64 {
 	c, _ := stepCost(n)
 	return c
+}
+
+func TestBlockIndexesNeverGrowUncharged(t *testing.T) {
+	j := newTestJournal(t, 0)
+	mustUpsert(t, j, testPod("p", "uid-0", 0))
+	j.mu.Lock()
+	j.objects = j.objects[:len(j.objects):len(j.objects)]
+	j.mu.Unlock()
+	for i := 1; i < chunkObjects; i++ {
+		mustUpsert(t, j, testPod("p", fmt.Sprintf("uid-%d", i), 0))
+	}
+	if err := j.Upsert(testPod("p", "uid-new", 0)); !errors.Is(err, ErrPaused) || cap(j.objects) != 1 {
+		t.Fatal("a full object index pauses instead of growing", err, cap(j.objects))
+	}
+	g := newTestJournal(t, 0)
+	mustUpsert(t, g, testPod("p", "uid-0", 0))
+	g.mu.Lock()
+	g.chunks = g.chunks[:len(g.chunks):len(g.chunks)]
+	g.mu.Unlock()
+	for i := 1; i < chunkRecords; i++ {
+		mustUpsert(t, g, testPod("p", "uid-0", int32(i)))
+	}
+	if err := g.Upsert(testPod("p", "uid-0", 9999)); !errors.Is(err, ErrPaused) || cap(g.chunks) != 1 {
+		t.Fatal("a full record index pauses instead of growing", err, cap(g.chunks))
+	}
+	if err := g.Delete(testPod("p", "uid-0", 9999)); !errors.Is(err, ErrPaused) {
+		t.Fatal(err)
+	}
+	h := newTestJournal(t, 0)
+	mustUpsert(t, h, testPod("p", "uid-0", 0))
+	h.mu.Lock()
+	h.chunks = h.chunks[:len(h.chunks):len(h.chunks)]
+	h.mu.Unlock()
+	for range chunkRecords - 1 {
+		if err := h.Delete(cache.DeletedFinalStateUnknown{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.Delete(cache.DeletedFinalStateUnknown{}); !errors.Is(err, ErrPaused) || cap(h.chunks) != 1 {
+		t.Fatal("a gap past a full record index pauses", err)
+	}
 }

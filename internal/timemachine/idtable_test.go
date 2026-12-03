@@ -217,3 +217,14 @@ func TestStepCostIsChecked(t *testing.T) {
 		t.Fatal("no step after the last")
 	}
 }
+
+func TestTombstonesCountTowardsTheRehashTrigger(t *testing.T) {
+	tab := &idTable{hash: keyed, entries: make([]tableEntry, firstStep), live: 10, dead: firstStep*3/4 - 10}
+	if !tab.crowded() {
+		t.Fatal("a table full of tombstones probes as if it were full")
+	}
+	tab.dead--
+	if tab.crowded() {
+		t.Fatal("below three quarters")
+	}
+}
