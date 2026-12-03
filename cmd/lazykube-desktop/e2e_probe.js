@@ -32,17 +32,39 @@
     r.topoEdges = document.querySelectorAll("#topo-svg .edge").length;
     const area = document.getElementById("topo-svg").getBoundingClientRect();
     r.topoVisible = area.width > 300 && area.height > 100;
+    const crossings = () => {
+      const rects = [...document.querySelectorAll("#topo-svg .node-box")].map((b) => [+b.getAttribute("x"), +b.getAttribute("y"), +b.getAttribute("width"), +b.getAttribute("height")]);
+      let n = 0;
+      for (const p of document.querySelectorAll("#topo-svg .edge")) {
+        const len = p.getTotalLength();
+        for (let d = 0; d <= len; d += 3) {
+          const pt = p.getPointAtLength(d);
+          if (rects.some(([x, y, w, h]) => pt.x > x + 1 && pt.x < x + w - 1 && pt.y > y + 1 && pt.y < y + h - 1)) n++;
+        }
+      }
+      return n;
+    };
+    const scroller = document.getElementById("topo-svg").parentElement;
+    r.topoFits = document.getElementById("topo-svg").getBoundingClientRect().width <= scroller.clientWidth + 1 && scroller.scrollWidth <= scroller.clientWidth + 1;
+    r.topoScaleOk = Number(document.documentElement.dataset.topologyScale) >= 0.8;
+    r.topoCrossings = crossings();
     await capture("topologia-estavel");
     document.querySelectorAll("#topo-scenes .scene")[1].click();
     await settle(50);
     r.topoBrokenNodes = document.querySelectorAll("#topo-svg .node.tone-bad").length;
     r.topoAttentionEdges = document.querySelectorAll("#topo-svg .edge-attention").length;
     r.topoLinks = document.querySelectorAll("#topo-links tr").length;
+    r.topoCrossings += crossings();
+    const dep42 = [...document.querySelectorAll("#topo-links tr")].find((tr) => tr.cells[2].textContent === "ReplicaSet checkout-42");
+    r.topoRelationVsTarget = dep42 ? `${dep42.cells[3].textContent}/${dep42.cells[4].textContent}` : "ausente";
     const pod = [...document.querySelectorAll("#topo-svg .node")].find((n) => (n.getAttribute("aria-label") || "").startsWith("Pod checkout-9c2d-x"));
     pod.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     await settle(50);
     r.topoDetail = document.querySelector("#topo-detail .detail-name")?.textContent;
     r.topoSelectedEdges = document.querySelectorAll("#topo-svg .edge-active").length;
+    const sel = document.querySelector("#topo-svg .node-selected").getBoundingClientRect();
+    const view = scroller.getBoundingClientRect();
+    r.topoSelectedInView = sel.left >= view.left - 1 && sel.right <= view.right + 1;
     await capture("topologia-rollout");
     document.getElementById("nav-overview").click();
     r.topoBack = document.getElementById("overview").hidden === false;

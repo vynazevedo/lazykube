@@ -431,6 +431,7 @@ func TestProbeInsideTheWebView(t *testing.T) {
 		"topology": "ready", "topoOverviewHidden": true, "topoColumns": "Entrada,Serviço,Workload,Revisões,Pods",
 		"topoNodes": 9.0, "topoEdges": 10.0, "topoVisible": true, "topoBrokenNodes": 3.0, "topoAttentionEdges": 1.0,
 		"topoLinks": 13.0, "topoDetail": "checkout-9c2d-x", "topoSelectedEdges": 2.0, "topoBack": true,
+		"topoFits": true, "topoScaleOk": true, "topoCrossings": 0.0, "topoRelationVsTarget": "resolvida/quebrado", "topoSelectedInView": true,
 	}
 	for k, v := range want {
 		if r[k] != v {

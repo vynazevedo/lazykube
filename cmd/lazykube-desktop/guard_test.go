@@ -221,7 +221,12 @@ func TestEveryEmbeddedWebFileIsAllowlistedAndViceVersa(t *testing.T) {
 
 func TestFrontendHasNoInlineCodeOrExternalReference(t *testing.T) {
 	html, _ := frontend.ReadFile("frontend/index.html")
-	js, _ := frontend.ReadFile("frontend/app.js")
+	app, _ := frontend.ReadFile("frontend/app.js")
+	layoutJS, _ := frontend.ReadFile("frontend/layout.js")
+	if len(layoutJS) == 0 {
+		t.Fatal("layout.js is embedded")
+	}
+	js := append(append(append([]byte(nil), app...), '\n'), layoutJS...)
 	css, _ := frontend.ReadFile("frontend/app.css")
 	scripts := regexp.MustCompile(`(?is)<script\b[^>]*>(.*?)</script>`).FindAllSubmatch(html, -1)
 	if len(scripts) != 1 || strings.TrimSpace(string(scripts[0][1])) != "" || !strings.Contains(string(scripts[0][0]), `src="/app.js"`) {
@@ -251,7 +256,7 @@ func TestFrontendHasNoInlineCodeOrExternalReference(t *testing.T) {
 		"other import":  `import\s*\(`,
 	} {
 		if regexp.MustCompile(re).Match(js) {
-			t.Errorf("app.js has %s", name)
+			t.Errorf("app.js or layout.js has %s", name)
 		}
 	}
 	if regexp.MustCompile(`(?i)(https?:|@import|//[a-z0-9])`).Match(css) {

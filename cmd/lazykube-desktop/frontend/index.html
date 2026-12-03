@@ -79,13 +79,14 @@
 <div class="panel-head"><h2 id="topo-title">Aplicação</h2><span class="muted" id="topo-cover"></span></div>
 <div class="topo-scroll"><svg id="topo-svg" class="topo-svg" role="group" aria-label="Grafo da aplicação"></svg></div>
 <div class="legend" aria-label="Legenda das ligações">
-<span class="legend-item"><span class="swatch swatch-ready"></span>resolvido</span>
+<span class="legend-title">Ligação:</span>
+<span class="legend-item"><span class="swatch swatch-ready"></span>resolvida</span>
 <span class="legend-item"><span class="swatch swatch-attention"></span>atenção</span>
 <span class="legend-item"><span class="swatch swatch-draining"></span>drenando</span>
-<span class="legend-item"><span class="swatch swatch-unknown"></span>indeterminado</span>
-<span class="legend-item"><span class="swatch swatch-broken"></span>quebrado</span>
+<span class="legend-item"><span class="swatch swatch-unknown"></span>indeterminada</span>
+<span class="legend-item"><span class="swatch swatch-broken"></span>quebrada</span>
 </div>
-<p class="foot">Ligações vêm de ownerReferences, seletores e rotas lidos; nome nunca associa objetos. Tráfego não testado.</p>
+<p class="foot">O traço mostra o estado da ligação (a referência ou a rota foi resolvida), não o do objeto de destino; o estado de cada objeto está no cartão. Ligações vêm de ownerReferences, seletores e rotas lidos; nome nunca associa objetos. Tráfego não testado.</p>
 </section>
 <aside class="panel" aria-labelledby="detail-title">
 <div class="panel-head"><h2 id="detail-title">Detalhe</h2></div>
@@ -95,7 +96,7 @@
 <section class="panel" aria-labelledby="links-title">
 <div class="panel-head"><h2 id="links-title">Elos</h2><span class="muted" id="topo-omitted"></span></div>
 <table class="cap links">
-<thead><tr><th scope="col">De</th><th scope="col">Relação</th><th scope="col">Para</th><th scope="col">Estado</th></tr></thead>
+<thead><tr><th scope="col">De</th><th scope="col">Relação</th><th scope="col">Para</th><th scope="col">Ligação</th><th scope="col">Alvo</th></tr></thead>
 <tbody id="topo-links"></tbody>
 </table>
 </section>
