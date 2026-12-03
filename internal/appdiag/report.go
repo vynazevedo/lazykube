@@ -366,8 +366,10 @@ func rule(name string) string {
 	return "appdiag/" + name + "@" + strconv.Itoa(RuleVersion)
 }
 
+var lineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
 func clean(s string) string {
-	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	s = lineBreaks.Replace(s)
 	return strings.Join(strings.Fields(draw.Sanitize(s)), " ")
 }
 
