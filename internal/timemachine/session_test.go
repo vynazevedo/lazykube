@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -219,4 +220,52 @@ func TestPauseReasons(t *testing.T) {
 	if PauseWaiting.String() != "aguardando liberar o historico anterior" || PauseReason(99).String() != PauseClosed.String() {
 		t.Fatal(PauseWaiting.String())
 	}
+}
+
+const allocNoise = 16
+
+func allocated(n int, alloc func() any) int64 {
+	held := make([]any, n)
+	var a, b runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&a)
+	for i := range held {
+		held[i] = alloc()
+	}
+	runtime.ReadMemStats(&b)
+	runtime.KeepAlive(held)
+	return int64(b.HeapAlloc-a.HeapAlloc) / int64(n)
+}
+
+func TestChunksAreChargedWhatTheAllocatorGives(t *testing.T) {
+	if raceBuild {
+		t.Skip("the race detector changes allocation sizes")
+	}
+	for name, tc := range map[string]struct {
+		cost  int64
+		alloc func() any
+	}{
+		"records":  {recordChunkCost, func() any { return new([chunkRecords]Record) }},
+		"objects":  {objectChunkCost, func() any { return new([chunkObjects]object) }},
+		"step":     {mustStepCost(firstStep * 4), func() any { return &make([]tableEntry, firstStep*4)[0] }},
+		"slot":     {allocCost(int64(unsafe.Sizeof(slot{}))), func() any { return &slot{} }},
+		"consumer": {allocCost(4096), func() any { return &make([]byte, 4096)[0] }},
+	} {
+		if got := allocated(64, tc.alloc); got > tc.cost+allocNoise || (name != "slot" && name != "consumer" && got < tc.cost-allocNoise) {
+			t.Errorf("%s: the allocator gives %d bytes, the ledger charges %d", name, got, tc.cost)
+		}
+	}
+	for _, n := range []int64{1, 8, 9, 4000, 32768, 32769, 40000} {
+		if c := allocCost(n); c < n || (n > smallAlloc && c%allocPage != 0) {
+			t.Fatal(n, c)
+		}
+	}
+	if allocCost(0) != 0 || allocCost(-5) != 0 {
+		t.Fatal("no cost")
+	}
+}
+
+func mustStepCost(n int) int64 {
+	c, _ := stepCost(n)
+	return c
 }

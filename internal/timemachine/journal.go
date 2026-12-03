@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 	"sync"
 	"time"
 	"unsafe"
@@ -29,6 +30,11 @@ const (
 	MaxPage       = 64
 	maxFields     = 16
 	macCost       = 1 << 10
+	objectPad     = 36
+	recordPad     = 8
+	smallAlloc    = 32 << 10
+	allocPage     = 8 << 10
+	chanCost      = 128
 	pointerCost   = int64(unsafe.Sizeof(uintptr(0)))
 	kindSlots     = int(KindNamespace) + 1
 )
@@ -64,7 +70,7 @@ func (r PauseReason) String() string {
 
 type Record struct {
 	Seq     uint64
-	At      time.Time
+	At      int64
 	Object  ObjectID
 	Kind    Kind
 	Op      Op
@@ -72,6 +78,7 @@ type Record struct {
 	Omitted Omission
 	ref     int32
 	prev    int32
+	_       [recordPad]byte
 }
 
 type object struct {
@@ -83,6 +90,7 @@ type object struct {
 	last    int32
 	uid     [maxUID]byte
 	name    [maxName]byte
+	_       [objectPad]byte
 }
 
 func (o *object) hasUID(uid string) bool {
@@ -173,9 +181,19 @@ type Journal struct {
 var (
 	recordChunkCost = int64(unsafe.Sizeof([chunkRecords]Record{}))
 	objectChunkCost = int64(unsafe.Sizeof([chunkObjects]object{}))
-	workCost        = int64(unsafe.Sizeof(projector{})) + macCost
+	workCost        = allocCost(int64(unsafe.Sizeof(Journal{}))) + macCost
 	lossCost        = recordChunkCost
 )
+
+func allocCost(n int64) int64 {
+	switch {
+	case n <= 0:
+		return 0
+	case n > smallAlloc:
+		return (n + allocPage - 1) &^ (allocPage - 1)
+	}
+	return 1 << bits.Len64(uint64(n-1))
+}
 
 func indexes(limit int64) (int, int) {
 	return int(limit/recordChunkCost) + 1, int(limit/objectChunkCost) + 1
@@ -184,8 +202,8 @@ func indexes(limit int64) (int, int) {
 func openCost(limit int64) Cost {
 	records, objects := indexes(limit)
 	return Cost{
-		ClassRecords: int64(records) * pointerCost,
-		ClassObjects: int64(objects) * pointerCost,
+		ClassRecords: allocCost(int64(records) * pointerCost),
+		ClassObjects: allocCost(int64(objects) * pointerCost),
 		ClassRead:    readSlots * slotCost,
 		ClassWork:    workCost,
 		ClassLoss:    lossCost,
@@ -399,7 +417,7 @@ func (j *Journal) observe(op Op, p projection) error {
 	}
 	r.Commit()
 	j.seq++
-	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Object: o.id, Kind: p.kind, Op: op, Facts: p.facts, Omitted: p.omitted, ref: ref, prev: o.last}
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now().UnixNano(), Object: o.id, Kind: p.kind, Op: op, Facts: p.facts, Omitted: p.omitted, ref: ref, prev: o.last}
 	o.last = int32(j.count)
 	j.count++
 	return nil
@@ -425,7 +443,7 @@ func (j *Journal) gap() error {
 	}
 	r.Commit()
 	j.seq++
-	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now(), Op: OpGap, ref: -1, prev: -1}
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.clock.Now().UnixNano(), Op: OpGap, ref: -1, prev: -1}
 	j.count++
 	return nil
 }
@@ -441,7 +459,7 @@ func (j *Journal) pause(reason PauseReason, kind Kind) error {
 		j.chunks = append(j.chunks, new([chunkRecords]Record))
 	}
 	j.seq++
-	*j.slot(j.count) = Record{Seq: j.seq, At: j.pausedAt, Op: OpPause, ref: -1, prev: -1}
+	*j.slot(j.count) = Record{Seq: j.seq, At: j.pausedAt.UnixNano(), Op: OpPause, ref: -1, prev: -1}
 	j.count++
 	return ErrPaused
 }

@@ -345,8 +345,9 @@ func TestConsumerIsRegisteredAndCharged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := int64(48*160*renderUTF8*renderEscape + 4096)
-	if u := j.Usage(); u.Classes[ClassConsumers] != want || u.Used != before.Used+want || int64(len(c.Buffer())) != want {
+	spec := ConsumerSpec{Lines: 48, Width: 160, Serialize: 4096}
+	want := spec.charge()
+	if u := j.Usage(); u.Classes[ClassConsumers] != want || u.Used != before.Used+want || len(c.Buffer()) != 48*160*renderUTF8*renderEscape+4096 || want < int64(len(c.Buffer())) {
 		t.Fatal(u.Classes)
 	}
 	if _, ok := c.Take(); ok {

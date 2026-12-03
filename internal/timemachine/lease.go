@@ -59,7 +59,7 @@ type slot struct {
 	rows  [sidesPerSlot][MaxPage]Row
 }
 
-var slotCost = int64(unsafe.Sizeof(slot{}))
+var slotCost = allocCost(int64(unsafe.Sizeof(slot{}))) + allocCost(int64(unsafe.Sizeof(ReadLease{}))) + allocCost(int64(unsafe.Sizeof(View{}))) + chanCost
 
 type View struct {
 	s       *slot
@@ -116,6 +116,11 @@ func (s ConsumerSpec) cost() (int64, bool) {
 	return int64(s.Lines)*int64(s.Width)*renderUTF8*renderEscape + int64(s.Serialize), true
 }
 
+func (s ConsumerSpec) charge() int64 {
+	n, _ := s.cost()
+	return allocCost(n) + allocCost(int64(unsafe.Sizeof(Consumer{}))) + allocCost(readSlots*pointerCost)
+}
+
 type Consumer struct {
 	j       *Journal
 	cost    int64
@@ -137,12 +142,13 @@ func (j *Journal) Register(spec ConsumerSpec) (*Consumer, error) {
 	if j.closed {
 		return nil, ErrClosed
 	}
-	r, err := j.account.Reserve(Cost{ClassConsumers: cost})
+	charge := spec.charge()
+	r, err := j.account.Reserve(Cost{ClassConsumers: charge})
 	if err != nil {
 		return nil, err
 	}
 	defer r.Rollback()
-	c := &Consumer{j: j, cost: cost, buf: make([]byte, cost), leases: make([]*ReadLease, 0, readSlots)}
+	c := &Consumer{j: j, cost: charge, buf: make([]byte, cost), leases: make([]*ReadLease, 0, readSlots)}
 	r.Commit()
 	return c, nil
 }
