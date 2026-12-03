@@ -32,11 +32,13 @@ renomear ou mudar de grupo muda. A ordem entre init containers nao entra.
 O trabalho da projecao e limitado e ela nunca copia o objeto: no maximo 256 containers
 percorridos (init, normais e efemeros), 256 status de container, 32 condicoes, 64 imagens no
 HMAC, 4 KiB por imagem e 253 bytes por nome de container. Passar de qualquer limite marca
-`OmitTruncated`. Com status alem do limite, containers prontos e restarts ficam sem valor
-em vez de uma soma parcial. Truncado nunca vira "nenhuma" nem recuperacao: num registro
-truncado, condicao nao lida, contagem sem valor e imagem aparecem no diff como "mudanca
-nao determinada (alem do limite de projecao)", nos dois sentidos. Campo lido por inteiro
-mantem o valor. A observacao truncada nunca e descartada como duplicata, porque uma
+`OmitTruncated` e um bit da origem do corte: `OmitCutConditions`, `OmitCutStatuses` ou
+`OmitCutImages`. Com status alem do limite, containers prontos e restarts ficam sem valor
+em vez de uma soma parcial. Truncado nunca vira "nenhuma" nem recuperacao: se qualquer
+lado do diff cortou a origem de um campo e o campo nao foi lido (condicao ausente,
+contagem sem valor, ou a imagem), ele aparece como "mudanca nao determinada (alem do
+limite de projecao)", inclusive quando os dois lados tem o mesmo valor. Campo lido antes
+do limite mantem o valor real, e um corte de outra origem nao o afeta. A observacao truncada nunca e descartada como duplicata, porque uma
 mudanca alem do limite nao aparece nos fatos.
 
 Fica de fora, sempre: Secret (recusado pelo tipo, inclusive como metadados parciais,
