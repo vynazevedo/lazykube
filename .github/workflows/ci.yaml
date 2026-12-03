@@ -137,6 +137,11 @@ jobs:
         env:
           LAZYKUBE_NETWATCH_REQUIRE: seccomp
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" env CGO_ENABLED=1 go test -count=1 -v -timeout 20m -tags production,gtk3,e2e .
+      - name: E2E com race tambem nos binarios filhos
+        env:
+          LAZYKUBE_NETWATCH_REQUIRE: seccomp
+          GOFLAGS: -race -buildvcs=false
+        run: dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" env CGO_ENABLED=1 go test -race -count=1 -v -timeout 30m -tags production,gtk3,e2e .
       - uses: golangci/golangci-lint-action@1481404843c368bc19ca9406f87d6e0fc97bdcfd
         with:
           version: v2.13.2
