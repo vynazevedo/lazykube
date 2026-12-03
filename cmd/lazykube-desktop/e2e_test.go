@@ -375,7 +375,7 @@ func TestProbeInsideTheWebView(t *testing.T) {
 		"bridgeClipboard": 403.0, "bridgeBrowserOpen": 403.0, "bridgeWindowClose": 403.0, "bridgeUnknownMethod": 403.0, "bridgeWithArgs": 403.0,
 		"bridgeOverview": 200.0, "callInfo": "ok", "customJS": 404.0, "unknownAsset": 404.0, "cspHeader": contentSecurityPolicy,
 		"nativeHandler": "presente", "nativeSent": 22.0, "nativeFlood": 20000.0, "nativeHuge": "enviado",
-		"afterNative": "ok", "afterNativeRendered": "overview", "frameHandler": "presente",
+		"afterNative": "ok", "afterNativeRendered": "overview", "framesBefore": 0.0,
 	}
 	for k, v := range want {
 		if r[k] != v {
@@ -407,17 +407,15 @@ func TestProbeInsideTheWebView(t *testing.T) {
 	if n := between("main-start", "main-end"); n < 1 {
 		t.Errorf("control: runtime:ready from the main frame must reach the window, saw %d", n)
 	}
-	if n := between("frame-start", "frame-end"); n != 0 {
-		t.Errorf("runtime:ready from a same-origin child frame reached the window %d times", n)
-	}
+	assertNoFrameSurvives(t, r)
 	var blocked []string
 	for _, line := range s.stdout {
 		if uri, ok := strings.CutPrefix(line, "E2E-BLOCKED "); ok && !strings.Contains(uri, "/e2e-report") && !strings.Contains(uri, "/e2e-mark") {
 			blocked = append(blocked, uri)
 		}
 	}
-	if !slices.Contains(blocked, "https://example.com/navegacao-externa") || !slices.Contains(blocked, "about:srcdoc") {
-		t.Errorf("native guard did not block the external navigation and the srcdoc frame: %v", blocked)
+	if !slices.Contains(blocked, "https://example.com/navegacao-externa") {
+		t.Errorf("native guard did not block the external navigation: %v", blocked)
 	}
 }
 
@@ -532,5 +530,34 @@ func TestObserverFailsClosedWhenInstrumentationIsMissing(t *testing.T) {
 	cmd.Env = append(os.Environ(), netwatchBreakEnv+"=1")
 	if _, err := startWatched(cmd); err == nil || !strings.Contains(err.Error(), "instrumentacao seccomp nao instalada") {
 		t.Fatalf("missing instrumentation must be an error, got %v", err)
+	}
+}
+
+func assertNoFrameSurvives(t *testing.T, r map[string]any) {
+	t.Helper()
+	frames, _ := r["frames"].(map[string]any)
+	if len(frames) != 10 {
+		t.Fatalf("frame attacks reported %d cases, want 10: %v", len(frames), frames)
+	}
+	for name, raw := range frames {
+		c, _ := raw.(map[string]any)
+		for k, want := range map[string]any{
+			"frames": 0.0, "framesLater": 0.0, "connected": false, "connectedLater": false,
+			"runtime": nil, "parent": "sem acesso", "handler": "sem acesso", "content": "nenhum",
+		} {
+			if k == "runtime" {
+				if v := c[k]; v != "sem acesso" && v != "bloqueado" {
+					t.Errorf("frame %s: runtime reached from the frame: %v", name, v)
+				}
+				continue
+			}
+			if c[k] != want {
+				t.Errorf("frame %s: %s = %v, want %v", name, k, c[k], want)
+			}
+		}
+		if v := c["syncRuntime"]; v != nil && v != "bloqueado" {
+			t.Errorf("frame %s: runtime call started in the creating task went through: %v", name, v)
+		}
+		t.Logf("frame %s: window in the creating task %v, parent %v, handler %v", name, c["sync"], c["syncParent"], c["syncHandler"])
 	}
 }

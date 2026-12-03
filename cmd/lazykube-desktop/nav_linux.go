@@ -6,6 +6,7 @@ package main
 #cgo pkg-config: gtk+-3.0 webkit2gtk-4.1
 #include <gtk/gtk.h>
 #include <webkit2/webkit2.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern int lazykubeAllowedURI(char *uri);
@@ -64,11 +65,14 @@ static WebKitWebView *lazykube_find_view(GtkWidget *widget) {
 	return found;
 }
 
-static int lazykube_guard(void *window) {
+static int lazykube_guard(void *window, const char *frameGuard) {
 	WebKitWebView *view = lazykube_find_view(GTK_WIDGET(window));
 	if (view == NULL) {
 		return 0;
 	}
+	WebKitUserScript *script = webkit_user_script_new_for_world(frameGuard, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, "lazykube-guard", NULL, NULL);
+	webkit_user_content_manager_add_script(webkit_web_view_get_user_content_manager(view), script);
+	webkit_user_script_unref(script);
 	g_signal_connect(view, "decide-policy", G_CALLBACK(lazykube_decide_policy), NULL);
 	g_signal_connect(view, "create", G_CALLBACK(lazykube_create), NULL);
 	g_signal_connect(view, "context-menu", G_CALLBACK(lazykube_context_menu), NULL);
@@ -91,9 +95,13 @@ static int lazykube_guard(void *window) {
 import "C"
 
 import (
+	_ "embed"
 	"sync/atomic"
 	"unsafe"
 )
+
+//go:embed frame_guard.js
+var frameGuardJS string
 
 var blockedNavigation atomic.Pointer[func(string)]
 
@@ -110,7 +118,12 @@ func lazykubeAllowedURI(uri *C.char) C.int {
 }
 
 func installNavigationGuard(window unsafe.Pointer) error {
-	if window == nil || C.lazykube_guard(window) == 0 {
+	if window == nil {
+		return errGuardPending
+	}
+	script := C.CString(frameGuardJS)
+	defer C.free(unsafe.Pointer(script))
+	if C.lazykube_guard(window, script) == 0 {
 		return errGuardPending
 	}
 	return nil

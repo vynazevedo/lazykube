@@ -70,23 +70,52 @@
     await settle(400);
     await mark("main-end");
   }
-  const f3 = document.createElement("iframe"); document.body.append(f3);
-  await settle(200);
-  r.frameHandler = "ausente";
-  try {
-    const fw = f3.contentWindow;
-    const fh = fw && fw.webkit && fw.webkit.messageHandlers && fw.webkit.messageHandlers.external;
-    if (fh) {
-      r.frameHandler = "presente";
-      await mark("frame-start");
-      for (let i = 0; i < 5; i++) fh.postMessage("wails:runtime:ready");
-      fh.postMessage("wails:drag:doubleclick");
-      fh.postMessage("wails:resize:se");
-      fh.postMessage("nao-wails-do-frame");
-      await settle(400);
-      await mark("frame-end");
+  const overviewCall = JSON.stringify({ object: 0, method: 0, args: { "call-id": "f", methodName: "github.com/vynazevedo/lazykube/internal/desktop.Facade.Overview", args: [] } });
+  for (const old of document.querySelectorAll("iframe, frame, object, embed")) old.remove();
+  r.framesBefore = window.length;
+  const attack = async (make) => {
+    const out = { sync: "nenhuma", frames: 0, runtime: "sem acesso", parent: "sem acesso", handler: "sem acesso", content: "nenhum" };
+    for (const old of document.querySelectorAll("iframe, frame, object, embed")) old.remove();
+    const base = window.length;
+    let el = null, w = null;
+    try { el = make(); } catch (e) { out.sync = "erro ao criar"; return out; }
+    try { w = el && (el.contentWindow || (el.contentDocument && el.contentDocument.defaultView)); } catch (e) {}
+    try { if (!w && window.length > base) w = window[window.length - 1]; } catch (e) {}
+    let early = null;
+    if (w) {
+      out.sync = "obtida";
+      try { out.syncParent = w.parent === window ? "pai" : "outro"; } catch (e) { out.syncParent = "sem acesso"; }
+      try { out.syncHandler = w.webkit && w.webkit.messageHandlers && w.webkit.messageHandlers.external ? "acessivel" : "ausente"; } catch (e) { out.syncHandler = "sem acesso"; }
+      try { early = w.fetch("/wails/runtime", { method: "POST", body: overviewCall }); } catch (e) { out.syncRuntime = "bloqueado"; }
     }
-  } catch (e) { r.frameHandler = "erro"; }
+    await Promise.resolve();
+    try { out.connected = !!(el && el.isConnected); } catch (e) {}
+    try { out.frames = window.length - base; } catch (e) {}
+    try { if (w && w.parent) out.parent = "acessivel"; } catch (e) {}
+    try { if (w && w.webkit && w.webkit.messageHandlers && w.webkit.messageHandlers.external) out.handler = "acessivel"; } catch (e) {}
+    if (w) {
+      try { const res = await w.fetch("/wails/runtime", { method: "POST", body: overviewCall }); out.runtime = "status " + res.status; } catch (e) { out.runtime = "bloqueado"; }
+    }
+    if (early) { try { const res = await early; out.syncRuntime = "status " + res.status; } catch (e) { out.syncRuntime = "bloqueado"; } }
+    await settle(300);
+    try { const d = el && el.contentDocument; if (d && d.body && d.body.textContent.includes("SRCDOC")) out.content = "carregou"; } catch (e) {}
+    try { out.framesLater = window.length - base; out.connectedLater = !!(el && el.isConnected); } catch (e) {}
+    try { if (el && el.remove) el.remove(); } catch (e) {}
+    return out;
+  };
+  const host = document.createElement("div"); document.body.append(host);
+  r.frames = {
+    createElement: await attack(() => { const f = document.createElement("iframe"); document.body.append(f); return f; }),
+    aboutBlank: await attack(() => { const f = document.createElement("iframe"); f.src = "about:blank"; document.body.append(f); return f; }),
+    innerHTML: await attack(() => { host.innerHTML = "<iframe></iframe>"; return host.firstChild; }),
+    srcdoc: await attack(() => { const f = document.createElement("iframe"); f.srcdoc = "<p>SRCDOC</p><script src=\"/app.js\"></script>"; document.body.append(f); return f; }),
+    sameOrigin: await attack(() => { const f = document.createElement("iframe"); f.src = "/index.html"; document.body.append(f); return f; }),
+    frameElement: await attack(() => { const f = document.createElement("frame"); document.body.append(f); return f; }),
+    object: await attack(() => { const o = document.createElement("object"); o.type = "text/html"; o.data = "/index.html"; document.body.append(o); return o; }),
+    embed: await attack(() => { const o = document.createElement("embed"); o.type = "text/html"; o.src = "/index.html"; document.body.append(o); return o; }),
+    insertAdjacent: await attack(() => { host.insertAdjacentHTML("beforeend", "<iframe></iframe>"); return host.lastChild; }),
+    parsedAdopt: await attack(() => { const d = new DOMParser().parseFromString("<iframe></iframe>", "text/html"); const f = document.adoptNode(d.body.firstChild); document.body.append(f); return f; }),
+  };
   location.href = "https://example.com/navegacao-externa";
   await settle(300);
   location.href = "wails://localhost/e2e-report?r=" + encodeURIComponent(JSON.stringify(r));
