@@ -13,7 +13,7 @@ import (
 	"github.com/vynazevedo/lazykube/internal/netpath"
 )
 
-var incomplete = []Coverage{CoveragePartial, CoverageCollecting, CoverageStale, CoverageNotServed, CoverageDenied, CoverageUnknown}
+var incomplete = []Coverage{CoveragePartial, CoverageCollecting, CoverageStale, CoverageNotServed, CoverageDenied, CoverageUnknown, CoverageDisabled}
 
 type noise struct {
 	name  string

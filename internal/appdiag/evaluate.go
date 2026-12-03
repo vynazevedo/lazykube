@@ -232,7 +232,7 @@ func relate(ctx context.Context, in Input) (facts, error) {
 	return f, nil
 }
 
-var coverageRank = map[Coverage]int{CoverageComplete: 0, CoveragePartial: 1, CoverageCollecting: 2, CoverageStale: 3, CoverageUnknown: 4, CoverageNotServed: 5, CoverageDenied: 6}
+var coverageRank = map[Coverage]int{CoverageComplete: 0, CoveragePartial: 1, CoverageCollecting: 2, CoverageStale: 3, CoverageDisabled: 4, CoverageUnknown: 5, CoverageNotServed: 6, CoverageDenied: 7}
 
 func worst(cs ...Coverage) Coverage {
 	out := CoverageComplete

@@ -47,10 +47,11 @@ const (
 	CoverageStale
 	CoverageNotServed
 	CoverageDenied
+	CoverageDisabled
 )
 
 func (c Coverage) String() string {
-	return [...]string{"desconhecida", "completa", "parcial", "coletando", "desatualizada", "não servida", "negada"}[c]
+	return [...]string{"desconhecida", "completa", "parcial", "coletando", "desatualizada", "não servida", "negada", "desligada"}[c]
 }
 
 type Source struct {
