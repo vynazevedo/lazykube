@@ -61,6 +61,14 @@ type Verdict struct {
 	Reason   Reason
 }
 
+func (v Verdict) NetworkSet(rows []data.ResourceRow) netpath.Set {
+	s := netpath.Set{State: v.Set, Current: appdiag.Current(v.Coverage)}
+	if s.CurrentRows() {
+		s.Rows = rows
+	}
+	return s
+}
+
 func unknown(r Reason) Verdict {
 	return Verdict{Coverage: appdiag.CoverageUnknown, Set: netpath.SetUnknown, Reason: r}
 }

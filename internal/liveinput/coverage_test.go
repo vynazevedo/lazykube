@@ -288,3 +288,29 @@ func TestAgreesWithTheTerminalOutsideListOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestNetworkSetKeepsRowsOnlyForCurrentReads(t *testing.T) {
+	rows := []data.ResourceRow{{Ref: data.ResourceMetadataRef{Name: "a", UID: "u", ResourceVersion: "1"}}}
+	now := time.Now()
+	for _, state := range states {
+		for _, a := range availabilities {
+			for _, subscribed := range []bool{false, true} {
+				for _, truncated := range []bool{false, true} {
+					o := fresh(state)
+					o.Subscribed, o.Availability, o.Truncated = subscribed, a, truncated
+					v := Classify(o, 7, now)
+					s := v.NetworkSet(rows)
+					current := appdiag.Current(v.Coverage)
+					if s.State != v.Set || s.Current != current || (len(s.Rows) > 0) != (current && (v.Set == netpath.SetKnown || v.Set == netpath.SetUnknown)) {
+						t.Fatalf("%q %q assinada=%v truncado=%v: %+v -> %+v", state, a, subscribed, truncated, v, s)
+					}
+				}
+			}
+		}
+	}
+	for _, v := range []Verdict{{Coverage: appdiag.CoverageComplete, Set: netpath.SetDenied}, {Coverage: appdiag.CoveragePartial, Set: netpath.SetAbsent}, {Coverage: appdiag.CoverageStale, Set: netpath.SetKnown}} {
+		if s := v.NetworkSet(rows); s.Rows != nil && v.Set != netpath.SetKnown {
+			t.Fatalf("veredito incoerente manteve linhas: %+v", v)
+		}
+	}
+}
