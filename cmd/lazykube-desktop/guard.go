@@ -28,6 +28,7 @@ var assetPaths = []string{
 	"/index.html",
 	"/app.css",
 	"/app.js",
+	"/layout.js",
 	runtimeJSPath,
 	"/fonts/Inter-Regular.woff2",
 	"/fonts/Inter-Medium.woff2",
@@ -46,7 +47,7 @@ var guardReady atomic.Bool
 
 var errGuardPending = errors.New("janela nativa ainda nao criada")
 
-var boundMethods = []string{facadePrefix + "Info", facadePrefix + "Overview"}
+var boundMethods = []string{facadePrefix + "Info", facadePrefix + "Overview", facadePrefix + "Topology"}
 
 func allowedURI(raw string) bool {
 	u, err := url.Parse(raw)

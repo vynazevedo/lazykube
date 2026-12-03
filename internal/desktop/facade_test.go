@@ -29,8 +29,8 @@ func TestFacadeExposesOnlyTypedReadMethods(t *testing.T) {
 			t.Errorf("%s returns a DTO of this package, got %v", m.Name, out)
 		}
 	}
-	if !slices.Equal(names, []string{"Info", "Overview"}) {
-		t.Fatalf("the bridge allowlist is Info and Overview, got %v", names)
+	if !slices.Equal(names, []string{"Info", "Overview", "Topology"}) {
+		t.Fatalf("the bridge allowlist is Info, Overview and Topology, got %v", names)
 	}
 	for i := range typ.Elem().NumField() {
 		if f := typ.Elem().Field(i); f.IsExported() {
@@ -65,6 +65,7 @@ func TestDTOsHoldOnlyPlainData(t *testing.T) {
 	}
 	walk(reflect.TypeFor[Overview](), "Overview")
 	walk(reflect.TypeFor[Info](), "Info")
+	walk(reflect.TypeFor[Topology](), "Topology")
 }
 
 func TestDemoOverviewIsReadOnlyAndBounded(t *testing.T) {

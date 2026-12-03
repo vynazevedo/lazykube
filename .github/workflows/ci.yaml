@@ -136,7 +136,15 @@ jobs:
       - name: E2E na WebView com observacao continua de sockets
         env:
           LAZYKUBE_NETWATCH_REQUIRE: seccomp
+          LAZYKUBE_E2E_SCREENSHOTS: ${{ runner.temp }}/lazykube-desktop-screenshots
         run: dbus-run-session -- xvfb-run -a -s "-screen 0 1600x1000x24" env CGO_ENABLED=1 go test -count=1 -v -timeout 20m -tags production,gtk3,e2e .
+      - name: Publicar capturas da demo
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-demo-screenshots
+          path: ${{ runner.temp }}/lazykube-desktop-screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
       - name: E2E com race tambem nos binarios filhos
         env:
           LAZYKUBE_NETWATCH_REQUIRE: seccomp

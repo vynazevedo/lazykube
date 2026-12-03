@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,31 @@ func testAssets(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		if !guardReady.Load() || req.Method != http.MethodGet || req.URL.RawQuery != "" {
 			next.ServeHTTP(rw, req)
+			return
+		}
+		if state, ok := strings.CutPrefix(req.URL.Path, "/e2e-capture/"); ok {
+			switch state {
+			case "overview", "topologia-estavel", "topologia-rollout":
+			default:
+				http.NotFound(rw, req)
+				return
+			}
+			if dir := os.Getenv("LAZYKUBE_E2E_CAPTURE_ACK"); dir != "" {
+				e2eLog("E2E-CAPTURE %s", state)
+				deadline := time.Now().Add(30 * time.Second)
+				for {
+					if _, err := os.Stat(filepath.Join(dir, state)); err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						http.Error(rw, "captura nao concluida", http.StatusGatewayTimeout)
+						return
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}
+			securityHeaders(rw.Header())
+			rw.WriteHeader(http.StatusNoContent)
 			return
 		}
 		for _, ctx := range markerContexts {
