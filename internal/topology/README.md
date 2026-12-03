@@ -67,6 +67,28 @@ sobre o valor bruto. O escape e reversivel, entao identidades distintas nunca
 compartilham ID; grupos usam `grupo|tipo`, que nunca comeca com aspas. O ID serve
 para desenhar e ligar arestas, nao para autorizar acao.
 
+## Fontes sem leitura atual
+
+Logo depois de validar o enum de cada fonte, e antes de inspecionar qualquer linha,
+a admissao aplica a mesma quarentena do appdiag. Fonte desligada, desatualizada,
+desconhecida, nao servida ou negada tem os fatos postos de lado: controlador e
+anterior, ReplicaSets, Jobs, pods, eventos, HPAs, PDBs, quotas, LimitRanges, specs
+de pod, ConfigMaps, Secrets e PVCs. Na fonte de rede, as linhas de todos os
+conjuntos saem, e conjunto conhecido passa a desconhecido; negado e ausente pelo
+catalogo ficam como estao.
+
+- Nenhum no ou aresta e montado a partir desses fatos, entao nada fica quebrado,
+  em atencao ou pronto por eles, e nada prova ausencia.
+- Para cada fonte com fatos descartados, o grafo fica parcial e ganha a lacuna
+  "N fatos retidos de <fonte> ignorados: cobertura X, nao autoritativa".
+- A cobertura dos pods herda a dos ReplicaSets quando o alvo e um Deployment e os
+  ReplicaSets nao tem leitura atual (CronJob nao e alvo da topologia). Pods associados so por um dono
+  nao autoritativo nunca ficam prontos nem dados como ausentes.
+- Nos nao lidos (controlador, pod alvo, node, ConfigMap, Secret, PVC) mantem a
+  cobertura da fonte quando ela nao tem leitura atual, inclusive desligada. Com
+  leitura parcial ou coletando ficam desconhecidos.
+- Descarte nunca vira "nao aplicavel".
+
 ## Orcamento de trabalho
 
 Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado
