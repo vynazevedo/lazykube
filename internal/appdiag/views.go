@@ -241,7 +241,7 @@ func assemble(ctx context.Context, in Input, f facts, now time.Time, hs []held) 
 	cs, mixed := detectConflicts(f)
 	var parts []part
 	for _, v := range views(in, cs) {
-		fv, err := relate(ctx, v)
+		fv, err := relate(ctx, v, hs)
 		if err != nil {
 			return Report{}, err
 		}

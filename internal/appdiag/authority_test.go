@@ -3,6 +3,7 @@ package appdiag
 import (
 	"math/rand/v2"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -268,5 +269,127 @@ func TestEmptyNetworkReportStillCountsAsHeld(t *testing.T) {
 	in.NetworkSource = Source{Coverage: CoverageDenied}
 	if l := link(t, analyze(t, in), LinkNetwork); !hasEvidence(l, "1 fatos retidos de rede ignorados: cobertura negada, não autoritativa.") {
 		t.Fatalf("%+v", l.Evidence)
+	}
+}
+
+var withInvalid = append(slices.Clone(notCurrent), Coverage(99))
+
+func targetKinds() map[string]func() Input {
+	keepNet := func(mut func(*Input)) func() Input {
+		return func() Input {
+			in := healthy()
+			net := in.Network
+			mut(&in)
+			in.Network = net
+			return in
+		}
+	}
+	return map[string]func() Input{
+		"deployment": healthy,
+		"job":        keepNet(jobTarget),
+		"cronjob":    keepNet(cronTarget),
+		"cronjob com job": func() Input {
+			in := cronWithJob()
+			in.Network = healthy().Network
+			return in
+		},
+		"pod": func() Input {
+			in := healthy()
+			in.Target = Target{Kind: KindPod, Namespace: "apps", Name: "api-a", UID: "uid-api-a"}
+			return in
+		},
+	}
+}
+
+func TestLynxJobNetworkQuarantine(t *testing.T) {
+	for _, kind := range []Kind{KindJob, KindCronJob} {
+		for _, cov := range withInvalid {
+			in := healthy()
+			network := in.Network
+			if kind == KindJob {
+				jobTarget(&in)
+			} else {
+				cronTarget(&in)
+			}
+			in.Network = network
+			in.Network.Routes[0].Steps[0].Status = netpath.StatusBroken
+			in.NetworkSource.Coverage = cov
+			l := link(t, analyze(t, in), LinkNetwork)
+			if l.State != StateUnknown || !hasEvidence(l, "não autoritativa") {
+				t.Fatalf("%s %d: rota descartada virou %v %q %+v", kind, cov, l.State, l.Text, l.Evidence)
+			}
+		}
+	}
+}
+
+func TestLynxJobNetworkCurrentControl(t *testing.T) {
+	for _, kind := range []Kind{KindJob, KindCronJob} {
+		for _, cov := range []Coverage{CoverageComplete, CoveragePartial, CoverageCollecting} {
+			in := healthy()
+			network := in.Network
+			if kind == KindJob {
+				jobTarget(&in)
+			} else {
+				cronTarget(&in)
+			}
+			in.Network = network
+			in.Network.Routes[0].Steps[0].Status = netpath.StatusBroken
+			in.NetworkSource.Coverage = cov
+			r := analyze(t, in)
+			if l := link(t, r, LinkNetwork); l.State != StateBroken {
+				t.Fatalf("%s %v: %+v", kind, cov, l)
+			}
+			if cov != CoverageComplete && !r.Partial {
+				t.Fatalf("%s %v: sem ressalva parcial", kind, cov)
+			}
+		}
+	}
+}
+
+func TestLynxQuarantineCombinations(t *testing.T) {
+	for mask := 1; mask < 1024; mask++ {
+		in := crashing()
+		for k := range 10 {
+			if mask&(1<<k) != 0 {
+				*sources(&in)[k] = Source{Coverage: withInvalid[(mask+k)%len(withInvalid)]}
+			}
+		}
+		bare := in
+		for k := range 10 {
+			if mask&(1<<k) != 0 {
+				clearSource(&bare, k)
+			}
+		}
+		if !reflect.DeepEqual(withoutHeld(analyze(t, in)), withoutHeld(analyze(t, bare))) {
+			t.Fatalf("máscara %d: fatos retidos mudaram o relatório", mask)
+		}
+	}
+}
+
+func TestDroppingFactsNeverMakesALinkNotApplicable(t *testing.T) {
+	feeds := map[int][]LinkID{0: {LinkRollout}, 1: {LinkRollout, LinkPods}, 2: {LinkRollout, LinkPods}, 3: {LinkPods, LinkScheduling, LinkProbes, LinkPDB}, 4: {LinkAdmission, LinkScheduling, LinkProbes}, 5: {LinkHPA}, 6: {LinkPDB}, 7: {LinkAdmission}, 8: {LinkAdmission}, 9: {LinkNetwork}}
+	for name, base := range targetKinds() {
+		for k := range 10 {
+			for _, cov := range withInvalid {
+				in := base()
+				poison(&in, k)
+				if name != "deployment" && k == 2 {
+					in = base()
+				}
+				read := in
+				*sources(&read)[k] = complete
+				*sources(&in)[k] = Source{Coverage: cov}
+				dropped, full := analyze(t, in), analyze(t, read)
+				for _, id := range feeds[k] {
+					d, f := link(t, dropped, id), link(t, full, id)
+					if d.State == StateNotApplicable && f.State != StateNotApplicable {
+						t.Fatalf("%s, fonte %d %d: %s não aplicável só porque os fatos foram descartados (lido: %s %q)", name, k, cov, id, f.State, f.Text)
+					}
+					if d.State != StateNotApplicable && d.State != StateUnknown && d.State != f.State && k != 4 && k != 7 && k != 8 {
+						t.Fatalf("%s, fonte %d %d: %s concluiu %s sem a fonte", name, k, cov, id, d.State)
+					}
+				}
+			}
+		}
 	}
 }

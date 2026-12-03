@@ -58,6 +58,14 @@ func quarantine(in Input) (Input, []held) {
 	return in, out
 }
 
+func droppedSources(hs []held) map[string]bool {
+	out := make(map[string]bool, len(hs))
+	for _, h := range hs {
+		out[h.source] = true
+	}
+	return out
+}
+
 func ownersCoverage(in Input) Coverage {
 	switch in.Target.Kind {
 	case KindDeployment:

@@ -316,7 +316,7 @@ func TestViewsHoldOneCopyPerIdentity(t *testing.T) {
 	in.HPAs = []HPA{withHPA().HPAs[0], withHPA().HPAs[0]}
 	in.HPAs[1].Current = N(1)
 	in = normalize(in)
-	f, err := relate(t.Context(), in)
+	f, err := relate(t.Context(), in, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

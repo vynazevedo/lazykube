@@ -885,7 +885,7 @@ func networkLink(f facts) (Link, []RouteVerdict, bool) {
 	l := Link{ID: LinkNetwork, Coverage: f.in.NetworkSource.Coverage}
 	jobLike := f.in.Target.Kind == KindJob || f.in.Target.Kind == KindCronJob
 	if f.in.Network == nil {
-		if jobLike {
+		if jobLike && !f.dropped["rede"] {
 			l.set(StateNotApplicable, "rede", "Rede: não aplicável a Job sem rota observada.")
 			return l, nil, false
 		}
