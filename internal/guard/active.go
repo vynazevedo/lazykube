@@ -177,6 +177,12 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 		fail    *activeFailure
 	)
 	err = e.dispatch(func() error {
+		var unsettled *ActiveHandle
+		defer func() {
+			if unsettled != nil {
+				e.abandon(unsettled, p.request, d)
+			}
+		}()
 		if err := e.record(id, p.request, d, "intent", ""); err != nil {
 			return err
 		}
@@ -186,11 +192,13 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 			life, cancelLife := context.WithCancel(e.ctx)
 			h = &ActiveHandle{id: id, action: p.request.Action, cancel: cancelLife, done: make(chan struct{})}
 			if e.active.admit(h) {
+				unsettled = h
 				e.dispatched(id, Dispatch{Sent: true})
 				opened = true
 				stream, openErr = opener.Open(life, start, p.request)
 				if openErr == nil && stream != nil {
 					started = e.record(id, p.request, d, "started", "")
+					unsettled = nil
 					return nil
 				}
 			} else {
@@ -203,6 +211,7 @@ func (e *Executor) StartActive(parent context.Context, id string, c Confirmation
 			h.cancel()
 		}
 		fail.audit = e.record(id, p.request, d, fail.phase, fail.result.Outcome)
+		unsettled = nil
 		return nil
 	})
 	switch {
@@ -246,6 +255,24 @@ func failedOpen(id string, opened bool, openErr error) *activeFailure {
 		return &activeFailure{phase: "failed", result: ActiveResult{OperationID: id, Outcome: safeReason(openErr, Unknown)}, state: Dispatch{Sent: true}}
 	}
 	return &activeFailure{phase: "unknown", result: ActiveResult{OperationID: id, Outcome: Unknown}, state: Dispatch{Sent: true}}
+}
+
+func (e *Executor) abandon(h *ActiveHandle, r Request, d Decision) {
+	h.cancel()
+	result := ActiveResult{OperationID: h.id, Outcome: Unknown}
+	defer func() {
+		e.settle(h.id, h, Dispatch{Sent: true, Outcome: Unknown, Recorded: result.Recorded}, result)
+	}()
+	result.Recorded = e.recordContained(h.id, r, d, "unknown", Unknown) == nil
+}
+
+func (e *Executor) recordContained(id string, r Request, d Decision, phase string, outcome Reason) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = e.failAudit(AuditFailed)
+		}
+	}()
+	return e.record(id, r, d, phase, outcome)
 }
 
 func (e *Executor) finishActive(h *ActiveHandle, f activeFailure) (*ActiveHandle, ActiveResult, error) {
