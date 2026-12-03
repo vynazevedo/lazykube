@@ -130,7 +130,7 @@ jobs:
           done
       - name: Artefato de producao
         run: |
-          VERSION=ci bash build.sh "$RUNNER_TEMP/lazykube-desktop"
+          VERSION=ci ./build.sh "$RUNNER_TEMP/lazykube-desktop"
           go version -m "$RUNNER_TEMP/lazykube-desktop" | grep -qx "$(printf '\tbuild\t-tags=production,gtk3')"
       - run: CGO_ENABLED=1 go test -race -count=1 -tags production,gtk3 .
       - name: E2E na WebView com observacao continua de sockets

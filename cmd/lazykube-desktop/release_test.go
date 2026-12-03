@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 )
 
@@ -25,7 +26,7 @@ func TestReleaseBuildCarriesNoTestCode(t *testing.T) {
 		t.Skip("builds the release binary")
 	}
 	bin := filepath.Join(t.TempDir(), "lazykube-desktop")
-	build := exec.Command("bash", "build.sh", bin)
+	build := exec.Command("./build.sh", bin)
 	build.Env = append(os.Environ(), "VERSION=v0.0.0-teste")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build.sh: %v\n%s", err, out)
@@ -56,11 +57,28 @@ func TestReleaseBuildCarriesNoTestCode(t *testing.T) {
 
 func TestBuildScriptRejectsUnsafeVersions(t *testing.T) {
 	for _, v := range []string{"x y", "$(id)", "-X main.x=1", "a;b", "../v", "v1\nx"} {
-		cmd := exec.Command("bash", "build.sh", filepath.Join(t.TempDir(), "nunca"))
+		cmd := exec.Command("./build.sh", filepath.Join(t.TempDir(), "nunca"))
 		cmd.Env = append(os.Environ(), "VERSION="+v)
 		out, err := cmd.CombinedOutput()
 		if err == nil || !bytes.Contains(out, []byte("VERSION invalida")) {
 			t.Errorf("VERSION=%q accepted: %v %s", v, err, out)
 		}
+	}
+}
+
+func TestBuildScriptIsExecutableAsTheReadmeSays(t *testing.T) {
+	out, err := exec.Command("git", "ls-files", "-s", "--", "build.sh").Output()
+	if err != nil {
+		t.Fatalf("git ls-files: %v", err)
+	}
+	if mode, _, _ := strings.Cut(string(out), " "); mode != "100755" {
+		t.Fatalf("build.sh is %q in git, the README runs ./build.sh and needs 100755", mode)
+	}
+	readme, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readme), "./build.sh") {
+		t.Fatal("README no longer documents ./build.sh; keep the mode check in step")
 	}
 }

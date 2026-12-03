@@ -83,7 +83,7 @@ func binaries(t *testing.T) (release, probe string) {
 			return
 		}
 		bins["release"] = filepath.Join(dir, "lazykube-desktop")
-		if out, err := exec.Command("bash", "build.sh", bins["release"]).CombinedOutput(); err != nil {
+		if out, err := exec.Command("./build.sh", bins["release"]).CombinedOutput(); err != nil {
 			buildErr = &exec.ExitError{Stderr: out}
 			return
 		}
