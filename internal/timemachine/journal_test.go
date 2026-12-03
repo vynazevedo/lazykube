@@ -187,7 +187,7 @@ func TestNodeAndNamespaceDiffs(t *testing.T) {
 			t.Fatal(in)
 		}
 	}
-	for in, want := range map[int64]string{8 << 30: "8Gi", 3 << 29: "1.5Gi"} {
+	for in, want := range map[int64]string{8 << 30: "8Gi", 3 << 29: "1536Mi", 0: "0", 1023: "1023", 1 << 40: "1Ti", 8193 << 20: "8193Mi", -(2 << 30): "-2Gi"} {
 		if bytes(in) != want {
 			t.Fatal(in)
 		}

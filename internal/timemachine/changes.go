@@ -1,7 +1,6 @@
 package timemachine
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -109,55 +108,55 @@ func (j *Journal) Changes(limit int) []Change {
 
 func diff(k Kind, a, b Facts, oa, ob Omission) []FieldChange {
 	var out []FieldChange
-	add := func(f Field, before, after string) {
-		if before != after {
+	add := func(f Field, changed bool, before, after string) {
+		if changed {
 			out = append(out, FieldChange{Field: f, Before: before, After: after})
 		}
 	}
-	bounded := func(f Field, cut Omission, before, after string, unreadA, unreadB bool) {
+	bounded := func(f Field, cut Omission, changed bool, before, after string, unreadA, unreadB bool) {
 		if oa&cut != 0 && unreadA || ob&cut != 0 && unreadB {
 			out = append(out, FieldChange{Field: f, Indeterminate: true})
 			return
 		}
-		add(f, before, after)
+		add(f, changed, before, after)
 	}
 	cond := func(f Field, x, y Condition) {
-		bounded(f, OmitCutConditions, x.String(), y.String(), x == ConditionUnset, y == ConditionUnset)
-	}
-	num := func(n int32) string {
-		if n < 0 {
-			return "sem valor"
-		}
-		return strconv.Itoa(int(n))
+		bounded(f, OmitCutConditions, x != y, x.String(), y.String(), x == ConditionUnset, y == ConditionUnset)
 	}
 	count := func(f Field, x, y int32) {
-		bounded(f, OmitCutStatuses, num(x), num(y), x < 0, y < 0)
+		bounded(f, OmitCutStatuses, x != y, num(x), num(y), x < 0, y < 0)
+	}
+	value := func(f Field, x, y int32) {
+		add(f, x != y, num(x), num(y))
+	}
+	flag := func(f Field, x, y bool) {
+		add(f, x != y, yes(x), yes(y))
 	}
 	switch k {
 	case KindPod:
-		add(FieldPhase, a.Phase.String(), b.Phase.String())
+		add(FieldPhase, a.Phase != b.Phase, a.Phase.String(), b.Phase.String())
 		cond(FieldReady, a.Ready, b.Ready)
 		count(FieldReadyCount, a.ReadyCount, b.ReadyCount)
-		add(FieldContainers, num(a.Containers), num(b.Containers))
+		value(FieldContainers, a.Containers, b.Containers)
 		count(FieldRestarts, a.Restarts, b.Restarts)
 	case KindDeployment, KindStatefulSet, KindDaemonSet:
-		add(FieldDesired, num(a.Desired), num(b.Desired))
-		add(FieldReadyCount, num(a.ReadyCount), num(b.ReadyCount))
-		add(FieldAvailable, num(a.Available), num(b.Available))
-		add(FieldUpdated, num(a.Updated), num(b.Updated))
-		add(FieldStrategy, a.Strategy.String(), b.Strategy.String())
-		add(FieldPaused, yes(a.Paused), yes(b.Paused))
-		add(FieldSettled, yes(a.Settled), yes(b.Settled))
+		value(FieldDesired, a.Desired, b.Desired)
+		value(FieldReadyCount, a.ReadyCount, b.ReadyCount)
+		value(FieldAvailable, a.Available, b.Available)
+		value(FieldUpdated, a.Updated, b.Updated)
+		add(FieldStrategy, a.Strategy != b.Strategy, a.Strategy.String(), b.Strategy.String())
+		flag(FieldPaused, a.Paused, b.Paused)
+		flag(FieldSettled, a.Settled, b.Settled)
 	case KindNode:
 		cond(FieldReady, a.Ready, b.Ready)
-		add(FieldUnschedulable, yes(a.Unschedulable), yes(b.Unschedulable))
+		flag(FieldUnschedulable, a.Unschedulable, b.Unschedulable)
 		cond(FieldMemoryPressure, a.MemoryPressure, b.MemoryPressure)
 		cond(FieldDiskPressure, a.DiskPressure, b.DiskPressure)
 		cond(FieldPIDPressure, a.PIDPressure, b.PIDPressure)
-		add(FieldCPU, milli(a.CPUMilli), milli(b.CPUMilli))
-		add(FieldMemory, bytes(a.MemoryBytes), bytes(b.MemoryBytes))
+		add(FieldCPU, a.CPUMilli != b.CPUMilli, milli(a.CPUMilli), milli(b.CPUMilli))
+		add(FieldMemory, a.MemoryBytes != b.MemoryBytes, bytes(a.MemoryBytes), bytes(b.MemoryBytes))
 	case KindNamespace:
-		add(FieldPhase, a.Phase.String(), b.Phase.String())
+		add(FieldPhase, a.Phase != b.Phase, a.Phase.String(), b.Phase.String())
 	}
 	switch {
 	case k == KindNode || k == KindNamespace:
@@ -183,10 +182,21 @@ func milli(m int64) string {
 	return strconv.FormatInt(m, 10) + "m"
 }
 
-func bytes(b int64) string {
-	const gib = 1 << 30
-	if b%gib == 0 {
-		return strconv.FormatInt(b/gib, 10) + "Gi"
+func num(n int32) string {
+	if n == -1 {
+		return "sem valor"
 	}
-	return fmt.Sprintf("%.1fGi", float64(b)/gib)
+	return strconv.Itoa(int(n))
+}
+
+func bytes(b int64) string {
+	for _, u := range [...]struct {
+		size   int64
+		suffix string
+	}{{1 << 40, "Ti"}, {1 << 30, "Gi"}, {1 << 20, "Mi"}, {1 << 10, "Ki"}} {
+		if b != 0 && b%u.size == 0 {
+			return strconv.FormatInt(b/u.size, 10) + u.suffix
+		}
+	}
+	return strconv.FormatInt(b, 10)
 }
