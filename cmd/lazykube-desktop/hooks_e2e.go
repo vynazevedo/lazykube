@@ -51,6 +51,11 @@ func testAssets(next http.Handler) http.Handler {
 
 var e2eOut sync.Mutex
 
+var (
+	refusedFirst = make(chan struct{})
+	firstRefusal sync.Once
+)
+
 func e2eLog(format string, args ...any) {
 	e2eOut.Lock()
 	defer e2eOut.Unlock()
@@ -65,7 +70,12 @@ func testBuildArmed() error {
 	if os.Getenv(e2eOptIn) != "1" {
 		return errors.New("binario de teste e2e: recusa abrir sem " + e2eOptIn + "=1")
 	}
-	served := func(path string, status int) { e2eLog("E2E-SERVED %s %d", path, status) }
+	served := func(path string, status int) {
+		e2eLog("E2E-SERVED %s %d", path, status)
+		if path == "/" && status == http.StatusServiceUnavailable {
+			firstRefusal.Do(func() { close(refusedFirst) })
+		}
+	}
 	servedRequest.Store(&served)
 	return nil
 }
@@ -73,6 +83,11 @@ func testBuildArmed() error {
 func beforeGuard() error {
 	switch os.Getenv("LAZYKUBE_E2E_GUARD") {
 	case "delay":
+		select {
+		case <-refusedFirst:
+		case <-time.After(30 * time.Second):
+			return errors.New("a navegacao inicial nao chegou ao gate durante o atraso")
+		}
 		time.Sleep(2 * time.Second)
 	case "fail":
 		return errors.New("falha injetada na instalacao da guarda")

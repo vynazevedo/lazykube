@@ -340,7 +340,7 @@ func TestProbeInsideTheWebView(t *testing.T) {
 	s := launch(t, probe, e2eOptIn+"=1")
 	var profileDir string
 	sentinelInProfile := false
-	s.until(t, 60*time.Second, func(line string) bool {
+	s.until(t, 120*time.Second, func(line string) bool {
 		if dir, ok := strings.CutPrefix(line, "E2E-PROFILE "); ok {
 			profileDir = dir
 		}
@@ -407,8 +407,20 @@ func TestProbeInsideTheWebView(t *testing.T) {
 		}
 		return n
 	}
-	if n := between("main-start", "main-end"); n < 1 {
-		t.Errorf("control: runtime:ready from the main frame must reach the window, saw %d", n)
+	if n := between("main-start", "main-end"); n != 0 {
+		t.Errorf("a repeated runtime:ready from the page reached Wails %d times; the gate allows one per committed document", n)
+	}
+	guarded, ready := false, 0
+	for _, line := range s.stdout {
+		if line == "E2E-GUARD" {
+			guarded = true
+		}
+		if guarded && line == "E2E-READY" {
+			ready++
+		}
+	}
+	if ready != 1 {
+		t.Errorf("after the guard the page sent runtime:ready many times (burst, duplicates, marker) and Wails must see exactly one, saw %d", ready)
 	}
 	assertEmbeddedFonts(t, s, r)
 	assertNoFrameSurvives(t, r)
@@ -430,7 +442,7 @@ func TestDelayedGuardServesNothingBeforeItIsConfirmed(t *testing.T) {
 	s := launch(t, probe, e2eOptIn+"=1", "LAZYKUBE_E2E_GUARD=delay")
 	var early []string
 	guarded := false
-	s.until(t, 60*time.Second, func(line string) bool {
+	s.until(t, 120*time.Second, func(line string) bool {
 		if line == "E2E-GUARD" {
 			guarded = true
 		}
