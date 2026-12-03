@@ -53,6 +53,11 @@ func (b *builder) specs() error {
 	m := mounter{b: b, ids: map[string]string{}, configs: byName(b.in.ConfigMaps, func(o Object) Object { return o }), secrets: byName(b.in.Secrets, func(o Object) Object { return o }), claims: byName(b.in.Claims, func(c Claim) Object { return c.Object }), nodes: nodes}
 	withSpec := map[string]bool{}
 	clipped := 0
+	type planned struct {
+		pod, node       string
+		cms, secs, pvcs []string
+	}
+	var plan []planned
 	for _, g := range groupBy(b.budget, b.in.Specs, func(s PodSpec) string { return identity(s.UID, s.Namespace, s.Name) }) {
 		if err := b.tick(); err != nil {
 			return err
@@ -71,25 +76,31 @@ func (b *builder) specs() error {
 			b.gap("spec do pod " + minName(g) + " com cópias conflitantes")
 		}
 		for _, s := range g {
-			if s.Node != "" {
-				m.scheduled(pod, s.Node)
-			}
-			cms, cut1 := b.clipRefs(KindConfigMap, s.ConfigMaps)
-			secs, cut2 := b.clipRefs(KindSecret, s.Secrets)
-			pvcs, cut3 := b.clipRefs(KindPVC, s.Claims)
-			for _, name := range cms {
-				m.mount(pod, KindConfigMap, name, b.in.ConfigSource.Coverage, "spec.volumes ou env")
-			}
-			for _, name := range secs {
-				m.mount(pod, KindSecret, name, b.in.SecretSource.Coverage, "spec.volumes ou env, somente o nome")
-			}
-			for _, name := range pvcs {
-				m.mount(pod, KindPVC, name, b.in.ClaimSource.Coverage, "spec.volumes[].persistentVolumeClaim")
-			}
+			p := planned{pod: pod, node: s.Node}
+			var cut1, cut2, cut3 bool
+			p.cms, cut1 = b.clipRefs(KindConfigMap, s.ConfigMaps)
+			p.secs, cut2 = b.clipRefs(KindSecret, s.Secrets)
+			p.pvcs, cut3 = b.clipRefs(KindPVC, s.Claims)
 			if cut1 || cut2 || cut3 {
 				b.truncated = true
 				clipped++
 			}
+			plan = append(plan, p)
+		}
+	}
+	cmSrc, secSrc, pvcSrc := b.kindCoverage(KindConfigMap, b.in.ConfigSource.Coverage), b.kindCoverage(KindSecret, b.in.SecretSource.Coverage), b.kindCoverage(KindPVC, b.in.ClaimSource.Coverage)
+	for _, p := range plan {
+		if p.node != "" {
+			m.scheduled(p.pod, p.node)
+		}
+		for _, name := range p.cms {
+			m.mount(p.pod, KindConfigMap, name, cmSrc, "spec.volumes ou env")
+		}
+		for _, name := range p.secs {
+			m.mount(p.pod, KindSecret, name, secSrc, "spec.volumes ou env, somente o nome")
+		}
+		for _, name := range p.pvcs {
+			m.mount(p.pod, KindPVC, name, pvcSrc, "spec.volumes[].persistentVolumeClaim")
 		}
 	}
 	if clipped > 0 {
@@ -108,6 +119,13 @@ func (b *builder) specs() error {
 		b.gap("specs de pod com cobertura " + c.String() + "; nodes e configuração podem faltar")
 	}
 	return nil
+}
+
+func (b *builder) kindCoverage(k Kind, declared appdiag.Coverage) appdiag.Coverage {
+	if c, ok := b.degraded[k]; ok {
+		return appdiag.WorstCoverage(declared, c)
+	}
+	return declared
 }
 
 func minName(g []PodSpec) string {

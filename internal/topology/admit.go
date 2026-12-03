@@ -30,6 +30,7 @@ const (
 	maxPendingNodes = 16 * MaxNodes
 	maxPendingEdges = 16 * MaxEdges
 	maxRefsPerKind  = 4 * maxReferences
+	maxSizeDepth    = 64
 )
 
 func plain(s string) bool {
@@ -74,7 +75,7 @@ func validController(c *appdiag.Controller) bool {
 }
 
 type sizer struct {
-	n, limit int
+	n, limit, depth int
 }
 
 var timeType = reflect.TypeFor[time.Time]()
@@ -98,6 +99,9 @@ func (s *sizer) text(v string) bool {
 			default:
 				s.n++
 			}
+			if s.n > s.limit {
+				return false
+			}
 			i++
 			continue
 		}
@@ -119,6 +123,16 @@ func (s *sizer) text(v string) bool {
 }
 
 func (s *sizer) walk(v reflect.Value) bool {
+	if s.depth >= maxSizeDepth {
+		return false
+	}
+	s.depth++
+	ok := s.step(v)
+	s.depth--
+	return ok
+}
+
+func (s *sizer) step(v reflect.Value) bool {
 	switch v.Kind() {
 	case reflect.String:
 		return s.text(v.String())
@@ -283,14 +297,14 @@ func admit[T any](a *admission, label string, items []T, namespace string, nsOf 
 			continue
 		}
 		size := sizeOf(it, MaxItemBytes)
-		if size > MaxItemBytes || !valid(it) {
-			rejected++
-			continue
-		}
-		used += size
+		used += min(size, MaxItemBytes+1)
 		if used > a.bytes {
 			a.over[label] = n
 			return nil, appdiag.CoverageUnknown
+		}
+		if size > MaxItemBytes || !valid(it) {
+			rejected++
+			continue
 		}
 		out = append(out, it)
 	}

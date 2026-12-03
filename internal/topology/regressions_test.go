@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"runtime"
@@ -963,5 +964,129 @@ func TestSizeBoundsScalarsAndTime(t *testing.T) {
 		if got := sizeOf(v, 1<<30); got < len(b) {
 			t.Fatalf("%T: cobrado %d, JSON real %d: %s", v, got, len(b), b)
 		}
+	}
+}
+
+func TestVigiaSizerStopsOnASCII(t *testing.T) {
+	s := sizer{limit: 64}
+	ok := s.text(strings.Repeat("x", 1<<20))
+	if ok || s.n > 70 {
+		t.Fatalf("continued scanning after budget: ok=%v count=%d", ok, s.n)
+	}
+}
+
+type cycle struct{ Next any }
+
+func TestSizerWorkStopsNearTheLimit(t *testing.T) {
+	huge := strings.Repeat("x", 1<<20)
+	loop := &cycle{}
+	loop.Next = loop
+	deep := any(nil)
+	for range 4 * maxSizeDepth {
+		deep = &cycle{Next: deep}
+	}
+	for name, v := range map[string]any{
+		"ascii":       huge,
+		"controle":    strings.Repeat("\x01", 1<<20),
+		"escapes":     strings.Repeat(`"\`, 1<<19),
+		"multibyte":   strings.Repeat("é", 1<<19),
+		"separadores": strings.Repeat(" ", 1<<18),
+		"misturado":   strings.Repeat("a\x01é< \"", 1<<16),
+		"inválido":    strings.Repeat("\xff", 1<<20),
+		"slice":       []string{"a", huge, huge},
+		"mapa":        map[string]string{"k": huge},
+		"chave":       map[string]int{huge: 1},
+		"struct":      Object{Namespace: "loja", Name: huge},
+		"ciclo":       loop,
+	} {
+		s := sizer{limit: 64}
+		if s.walk(reflect.ValueOf(v)) || s.n > s.limit+64 {
+			t.Fatalf("%s: caminhada seguiu além do teto: contador %d", name, s.n)
+		}
+	}
+	s := sizer{limit: 1 << 30}
+	if s.walk(reflect.ValueOf(deep)) || s.depth != 0 {
+		t.Fatalf("aninhamento além de %d aceito: profundidade %d", maxSizeDepth, s.depth)
+	}
+	if sizeOf(deep, 1<<30) != math.MaxInt {
+		t.Fatal("aninhamento profundo sem teto")
+	}
+}
+
+func TestRejectedItemsSpendTheByteBudget(t *testing.T) {
+	huge := strings.Repeat("x", 1<<20)
+	items := slices.Repeat([]Object{{Namespace: "loja", Name: huge}}, MaxInputBytes/MaxItemBytes+2)
+	a := newAdmission(context.Background())
+	out, c := admit(a, "configmaps", items, "loja", func(o Object) string { return o.Namespace }, func(Object) bool { return true })
+	if out != nil || c != appdiag.CoverageUnknown || a.over["configmaps"] == 0 {
+		t.Fatalf("itens recusados não gastaram o orçamento: %d %v %v", len(out), c, a.over)
+	}
+	a = newAdmission(context.Background())
+	out, c = admit(a, "configmaps", items[:3], "loja", func(o Object) string { return o.Namespace }, func(Object) bool { return true })
+	if len(out) != 0 || c != appdiag.CoveragePartial || a.bytes != MaxInputBytes-3*(MaxItemBytes+1) {
+		t.Fatalf("recusa sem custo limitado: %d %v %d", len(out), c, a.bytes)
+	}
+}
+
+func TestCancellationDuringHugeStrings(t *testing.T) {
+	huge := strings.Repeat("x", 64<<20)
+	items := slices.Repeat([]Object{{Namespace: "loja", Name: huge}}, 4*cancelStride)
+	ctx := &countdown{Context: context.Background()}
+	ctx.left.Store(4)
+	a := newAdmission(ctx)
+	start := time.Now()
+	out, c := admit(a, "configmaps", items, "loja", func(o Object) string { return o.Namespace }, func(Object) bool { return true })
+	if out != nil || c != appdiag.CoverageUnknown || !errors.Is(a.err, context.Canceled) {
+		t.Fatalf("cancelamento não visto: %d %v %v", len(out), c, a.err)
+	}
+	if a.bytes != MaxInputBytes || len(a.over) != 0 {
+		t.Fatalf("cancelamento virou estouro: %d %v", a.bytes, a.over)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("cancelamento esperou a varredura das strings: %v", d)
+	}
+}
+
+func TestVigiaRejectedRefDoesNotProveAbsence(t *testing.T) {
+	for _, at := range []int{0, 1, 2} {
+		in := healthy()
+		in.Specs[0].Secrets = []string{"ausente"}
+		in.Specs[at].Secrets = append(in.Specs[at].Secrets, "x\ny")
+		g := build(t, in)
+		n := find(t, g, KindSecret, "ausente")
+		if n.State == appdiag.StateBroken && n.Coverage == appdiag.CoverageComplete {
+			t.Fatalf("spec %d: referência recusada não rebaixou a ausência: %+v", at, n)
+		}
+	}
+	for _, at := range []int{0, 2} {
+		in := healthy()
+		in.Specs[0].ConfigMaps = []string{"ausente"}
+		in.Specs[at].ConfigMaps = append(in.Specs[at].ConfigMaps, slices.Repeat([]string{"cm"}, maxRefsPerKind+1)...)
+		if at == 0 {
+			in.Specs[1].ConfigMaps = []string{"ausente"}
+		}
+		g := build(t, in)
+		n := find(t, g, KindConfigMap, "ausente")
+		if n.State == appdiag.StateBroken || n.Coverage == appdiag.CoverageComplete {
+			t.Fatalf("spec %d: lista recusada não rebaixou a ausência: %+v", at, n)
+		}
+	}
+}
+
+func TestRejectedClaimRefDoesNotProveAbsence(t *testing.T) {
+	in := healthy()
+	in.Specs[0].Claims = append(in.Specs[0].Claims, "ausente")
+	in.Specs[2].Claims = append(in.Specs[2].Claims, "x\ny")
+	if n := find(t, build(t, in), KindPVC, "ausente"); n.State == appdiag.StateBroken || n.Coverage == appdiag.CoverageComplete {
+		t.Fatalf("referência recusada não rebaixou a ausência do PVC: %+v", n)
+	}
+}
+
+func TestDegradedMountKeepsTheWorseDeclaredCoverage(t *testing.T) {
+	in := healthy()
+	in.SecretSource.Coverage = appdiag.CoverageUnknown
+	in.Specs[2].Secrets = append(in.Specs[2].Secrets, "x\ny")
+	if n := find(t, build(t, in), KindSecret, "checkout-db"); n.Coverage != appdiag.CoverageUnknown {
+		t.Fatalf("rebaixamento parcial melhorou a fonte desconhecida: %+v", n)
 	}
 }
