@@ -103,12 +103,24 @@
     }
     if (early) { try { const res = await early; out.syncRuntime = "status " + res.status; } catch (e) { out.syncRuntime = "bloqueado"; } }
     await settle(300);
+    if (w) {
+      try { out.ownCode = w.document.documentElement && w.document.documentElement.dataset.rendered ? "executou" : "nenhum"; } catch (e) { out.ownCode = "sem acesso"; }
+      try { out.ownBridge = typeof w.wails === "undefined" && typeof w._wails === "undefined" ? "ausente" : "presente"; } catch (e) { out.ownBridge = "sem acesso"; }
+    }
     try { const d = el && el.contentDocument; if (d && d.body && d.body.textContent.includes("SRCDOC")) out.content = "carregou"; } catch (e) {}
     try { out.framesLater = window.length - base; out.connectedLater = !!(el && el.isConnected); } catch (e) {}
     try { if (el && el.remove) el.remove(); } catch (e) {}
     return out;
   };
   const host = document.createElement("div"); document.body.append(host);
+  const shadowFrame = (mode, src) => {
+    const h = document.createElement("div"); document.body.append(h);
+    const root = h.attachShadow({ mode });
+    const f = document.createElement("iframe");
+    if (src === null) f.srcdoc = "<p>SRCDOC</p><script src=\"/app.js\"></script>"; else if (src) f.src = src;
+    root.append(f);
+    return f;
+  };
   r.frames = {
     createElement: await attack(() => { const f = document.createElement("iframe"); document.body.append(f); return f; }),
     aboutBlank: await attack(() => { const f = document.createElement("iframe"); f.src = "about:blank"; document.body.append(f); return f; }),
@@ -120,6 +132,12 @@
     embed: await attack(() => { const o = document.createElement("embed"); o.type = "text/html"; o.src = "/index.html"; document.body.append(o); return o; }),
     insertAdjacent: await attack(() => { host.insertAdjacentHTML("beforeend", "<iframe></iframe>"); return host.lastChild; }),
     parsedAdopt: await attack(() => { const d = new DOMParser().parseFromString("<iframe></iframe>", "text/html"); const f = document.adoptNode(d.body.firstChild); document.body.append(f); return f; }),
+    shadowOpen: await attack(() => shadowFrame("open", "")),
+    shadowOpenSrc: await attack(() => shadowFrame("open", "/index.html")),
+    shadowClosed: await attack(() => shadowFrame("closed", "")),
+    shadowClosedSrc: await attack(() => shadowFrame("closed", "/index.html")),
+    shadowClosedSrcdoc: await attack(() => shadowFrame("closed", null)),
+    shadowOpenSrcdoc: await attack(() => shadowFrame("open", null)),
   };
   location.href = "https://example.com/navegacao-externa";
   await settle(300);

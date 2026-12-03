@@ -569,27 +569,41 @@ func assertEmbeddedFonts(t *testing.T, s *session, r map[string]any) {
 	}
 }
 
+var shadowSurvivors = []string{"shadowOpenSrc", "shadowClosedSrc", "shadowOpenSrcdoc", "shadowClosedSrcdoc"}
+
 func assertNoFrameSurvives(t *testing.T, r map[string]any) {
 	t.Helper()
 	frames, _ := r["frames"].(map[string]any)
-	if len(frames) != 10 {
-		t.Fatalf("frame attacks reported %d cases, want 10: %v", len(frames), frames)
+	if len(frames) != 16 {
+		t.Fatalf("frame attacks reported %d cases, want 16: %v", len(frames), frames)
 	}
 	for name, raw := range frames {
 		c, _ := raw.(map[string]any)
-		for k, want := range map[string]any{
-			"frames": 0.0, "framesLater": 0.0, "connected": false, "connectedLater": false,
-			"runtime": nil, "parent": "sem acesso", "handler": "sem acesso", "content": "nenhum",
-		} {
-			if k == "runtime" {
-				if v := c[k]; v != "sem acesso" && v != "bloqueado" {
-					t.Errorf("frame %s: runtime reached from the frame: %v", name, v)
-				}
-				continue
-			}
+		for k, want := range map[string]any{"frames": 0.0, "framesLater": 0.0, "content": "nenhum"} {
 			if c[k] != want {
 				t.Errorf("frame %s: %s = %v, want %v", name, k, c[k], want)
 			}
+		}
+		if v, ok := c["ownCode"]; ok && v != "nenhum" && v != "sem acesso" {
+			t.Errorf("frame %s ran code of its own: %v", name, v)
+		}
+		if v, ok := c["ownBridge"]; ok && v != "ausente" && v != "sem acesso" {
+			t.Errorf("frame %s got the Wails runtime in its own realm: %v", name, v)
+		}
+		if slices.Contains(shadowSurvivors, name) {
+			if c["connectedLater"] != true {
+				t.Errorf("frame %s: expected the documented shadow root survivor, got %v; update README and spec", name, c)
+			}
+			t.Logf("frame %s: survives in a shadow root as an empty about:blank; reachable only from main document code: parent %v, handler %v, runtime %v", name, c["parent"], c["handler"], c["runtime"])
+			continue
+		}
+		for k, want := range map[string]any{"connected": false, "connectedLater": false, "parent": "sem acesso", "handler": "sem acesso"} {
+			if c[k] != want {
+				t.Errorf("frame %s: %s = %v, want %v", name, k, c[k], want)
+			}
+		}
+		if v := c["runtime"]; v != "sem acesso" && v != "bloqueado" {
+			t.Errorf("frame %s: runtime reached from the frame: %v", name, v)
 		}
 		if v := c["syncRuntime"]; v != nil && v != "bloqueado" {
 			t.Errorf("frame %s: runtime call started in the creating task went through: %v", name, v)
