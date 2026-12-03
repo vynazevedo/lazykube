@@ -408,3 +408,77 @@ func TestStaleNetworkSourceLeavesOneGap(t *testing.T) {
 		t.Fatalf("%v, esperado só %q", got, want)
 	}
 }
+
+var nonCurrentSetStates = []netpath.SetState{netpath.SetUnknown, netpath.SetDenied, netpath.SetAbsent, netpath.SetState(99)}
+
+func withPolicy(in *Input) {
+	in.Network.Policies.Rows = append(in.Network.Policies.Rows, data.ResourceRow{Ref: ref("loja", "nega-tudo", "pol-1"), Network: &data.NetworkFacts{Policy: &data.NetworkPolicyFacts{MatchLabels: appLabel, Types: []string{"Ingress"}}}})
+}
+
+func TestLynxRetainedTerminatingRowCannotDrainACurrentPod(t *testing.T) {
+	in := healthy()
+	in.Network.Pods.Rows[0].Network.Pod.Terminating = true
+	if n := find(t, build(t, in), KindPod, "checkout-a"); n.State != appdiag.StateDraining {
+		t.Fatalf("controle: Terminating atual não drena: %+v", n)
+	}
+	for _, st := range nonCurrentSetStates {
+		in.Network.Pods.State = st
+		g := build(t, in)
+		if n := find(t, g, KindPod, "checkout-a"); n.State == appdiag.StateDraining {
+			t.Fatalf("%v: linha retida drenou o pod atual: %+v", st, n)
+		}
+		if !held(g) {
+			t.Fatalf("%v: descarte sem lacuna: %v", st, g.Gaps)
+		}
+	}
+}
+
+func TestLynxEverySetInEveryNonCurrentStateIsNonAuthoritative(t *testing.T) {
+	for k := range 7 {
+		for _, st := range nonCurrentSetStates {
+			for _, current := range []bool{false, true} {
+				in := healthy()
+				withPolicy(&in)
+				s := networkSet(&in, k)
+				if st == netpath.SetUnknown && current {
+					continue
+				}
+				s.State, s.Current = st, current
+				bare := in
+				*networkSet(&bare, k) = netpath.Set{State: st, Current: current}
+				got, want := build(t, in), build(t, bare)
+				if !held(got) || !sameButHeld(t, got, want) {
+					t.Fatalf("conjunto %d estado %v atual=%v: linhas retidas mudaram o grafo\n%v\n%v\n%v", k, st, current, names(got), names(want), got.Gaps)
+				}
+			}
+		}
+	}
+}
+
+func TestLynxOversizedRowOfAnyNonCurrentSetIsNeverInspected(t *testing.T) {
+	huge := strings.Repeat("x", MaxItemBytes+1)
+	for k := range 7 {
+		for _, st := range nonCurrentSetStates {
+			in := healthy()
+			s := networkSet(&in, k)
+			s.State = st
+			ns := "loja"
+			if s == &in.Network.Classes || s == &in.Network.Nodes {
+				ns = ""
+			}
+			s.Rows = []data.ResourceRow{{Ref: data.ResourceMetadataRef{Namespace: ns, Name: huge}}}
+			g := build(t, in)
+			for _, gap := range g.Gaps {
+				if strings.Contains(gap, "estados de lista") {
+					continue
+				}
+				if strings.Contains(gap, "fora do contrato") || strings.Contains(gap, "orçamento") {
+					t.Fatalf("conjunto %d estado %v: linha descartada foi inspecionada: %s", k, st, gap)
+				}
+			}
+			if !held(g) {
+				t.Fatalf("conjunto %d estado %v: descarte sem lacuna: %v", k, st, g.Gaps)
+			}
+		}
+	}
+}
