@@ -23,8 +23,8 @@
 </header>
 <div class="layout">
 <nav class="side" aria-label="Telas">
-<a class="nav-item nav-current" href="#overview" aria-current="page">Visão geral</a>
-<span class="nav-item nav-later" aria-disabled="true">Topologia <em>em breve</em></span>
+<button type="button" class="nav-item nav-current" id="nav-overview" data-view="overview" aria-current="page">Visão geral</button>
+<button type="button" class="nav-item" id="nav-topology" data-view="topology">Topologia</button>
 <span class="nav-item nav-later" aria-disabled="true">Máquina do tempo <em>em breve</em></span>
 <span class="nav-item nav-later" aria-disabled="true">Diagnóstico <em>em breve</em></span>
 <span class="nav-item nav-later" aria-disabled="true">Capacidade <em>em breve</em></span>
@@ -64,6 +64,42 @@
 </section>
 </div>
 <p class="error" id="error" hidden>Não foi possível ler a visão geral.</p>
+</main>
+<main id="topology" class="main" hidden>
+<div class="title-row">
+<div>
+<div class="eyebrow"><span id="topo-target">...</span></div>
+<h1>Topologia</h1>
+</div>
+<div class="status" id="topo-status"><span class="dot"></span><span id="topo-status-text">carregando</span></div>
+</div>
+<div class="scenes" role="group" aria-label="Cenário de demonstração" id="topo-scenes"></div>
+<div class="topo-grid">
+<section class="panel" aria-labelledby="topo-title">
+<div class="panel-head"><h2 id="topo-title">Aplicação</h2><span class="muted" id="topo-cover"></span></div>
+<div class="topo-scroll"><svg id="topo-svg" class="topo-svg" role="group" aria-label="Grafo da aplicação"></svg></div>
+<div class="legend" aria-label="Legenda das ligações">
+<span class="legend-item"><span class="swatch swatch-ready"></span>resolvido</span>
+<span class="legend-item"><span class="swatch swatch-attention"></span>atenção</span>
+<span class="legend-item"><span class="swatch swatch-draining"></span>drenando</span>
+<span class="legend-item"><span class="swatch swatch-unknown"></span>indeterminado</span>
+<span class="legend-item"><span class="swatch swatch-broken"></span>quebrado</span>
+</div>
+<p class="foot">Ligações vêm de ownerReferences, seletores e rotas lidos; nome nunca associa objetos. Tráfego não testado.</p>
+</section>
+<aside class="panel" aria-labelledby="detail-title">
+<div class="panel-head"><h2 id="detail-title">Detalhe</h2></div>
+<div id="topo-detail"><p class="muted">Clique num objeto do grafo ou use Tab e Enter.</p></div>
+</aside>
+</div>
+<section class="panel" aria-labelledby="links-title">
+<div class="panel-head"><h2 id="links-title">Elos</h2><span class="muted" id="topo-omitted"></span></div>
+<table class="cap links">
+<thead><tr><th scope="col">De</th><th scope="col">Relação</th><th scope="col">Para</th><th scope="col">Estado</th></tr></thead>
+<tbody id="topo-links"></tbody>
+</table>
+</section>
+<p class="error" id="topo-error" hidden>Não foi possível ler a topologia.</p>
 </main>
 </div>
 </body>

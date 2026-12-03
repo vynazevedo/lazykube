@@ -9,10 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/vynazevedo/lazykube/internal/desktop"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 )
@@ -326,5 +329,24 @@ func TestNetworkBadgeClaimsOnlyWhatTheObserverProves(t *testing.T) {
 		if strings.Contains(strings.ToLower(string(page)), claim) {
 			t.Errorf("the page makes a network claim the observer does not prove: %q", claim)
 		}
+	}
+}
+
+func TestBoundMethodsAreExactlyTheFacadeMethods(t *testing.T) {
+	typ := reflect.TypeFor[*desktop.Facade]()
+	var want []string
+	for i := range typ.NumMethod() {
+		want = append(want, facadePrefix+typ.Method(i).Name)
+	}
+	if !slices.Equal(boundMethods, want) {
+		t.Fatalf("bridge allowlist %v differs from the facade methods %v", boundMethods, want)
+	}
+	topo := `{"object":0,"method":0,"args":{"call-id":"t1","methodName":"` + facadePrefix + `Topology"}}`
+	if !allowedRuntimeCall([]byte(topo)) {
+		t.Fatal("Topology without arguments is a bound call")
+	}
+	withArgs := `{"object":0,"method":0,"args":{"call-id":"t1","methodName":"` + facadePrefix + `Topology","args":["rollout"]}}`
+	if allowedRuntimeCall([]byte(withArgs)) {
+		t.Fatal("Topology takes no argument from the page")
 	}
 }
