@@ -11,7 +11,6 @@ package main
 
 extern int lazykubeAllowedURI(char *uri);
 extern int lazykubeAllowNativeMessage(char *msg);
-extern void lazykubeDocumentCommitted(void);
 
 static gulong lazykube_wails_handler = 0;
 static gboolean lazykube_forwarding = FALSE;
@@ -33,11 +32,6 @@ static void lazykube_message(WebKitUserContentManager *ucm, WebKitJavascriptResu
 	lazykube_forwarding = FALSE;
 }
 
-static void lazykube_load_changed(WebKitWebView *view, WebKitLoadEvent event, gpointer data) {
-	if (event == WEBKIT_LOAD_COMMITTED) {
-		lazykubeDocumentCommitted();
-	}
-}
 
 static int lazykube_gate_messages(WebKitWebView *view) {
 	WebKitUserContentManager *ucm = webkit_web_view_get_user_content_manager(view);
@@ -53,7 +47,6 @@ static int lazykube_gate_messages(WebKitWebView *view) {
 	}
 	lazykube_wails_handler = handler;
 	g_signal_connect(ucm, "script-message-received::external", G_CALLBACK(lazykube_message), NULL);
-	g_signal_connect(view, "load-changed", G_CALLBACK(lazykube_load_changed), NULL);
 	return 1;
 }
 
@@ -160,11 +153,6 @@ func lazykubeAllowNativeMessage(msg *C.char) C.int {
 		return 1
 	}
 	return 0
-}
-
-//export lazykubeDocumentCommitted
-func lazykubeDocumentCommitted() {
-	nativeMessages.documentCommitted()
 }
 
 //export lazykubeAllowedURI
