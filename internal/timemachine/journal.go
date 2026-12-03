@@ -516,12 +516,16 @@ func (j *Journal) Close(ctx context.Context) error {
 
 func (j *Journal) settleClose() {
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.retained--
-	if j.retained > 0 {
+	last := j.retained == 0
+	if last {
+		j.slots = [readSlots]*slot{}
+	}
+	j.mu.Unlock()
+	if !last {
 		return
 	}
-	j.slots = [readSlots]*slot{}
+	j.account.waitCollected(collectWait)
 	j.account.close()
 	j.ledger.endClose()
 }

@@ -118,8 +118,11 @@ func TestCollidingIdentitiesPauseWithoutLosingHistory(t *testing.T) {
 		if !errors.Is(err, ErrPaused) || u.Reason != tc.reason || u.Objects != n || u.Used > u.Budget {
 			t.Fatalf("%d objects, %v: %+v", n, err, u)
 		}
-		if tc.reason == PauseIdentity && (n != probeLimit || j.ids.capacity() != lastStep || u.Classes[ClassIdentity] != int64(lastStep)*entryCost) {
-			t.Fatal(n, j.ids.capacity())
+		if tc.reason == PauseIdentity {
+			if n != probeLimit || j.ids.capacity() != lastStep {
+				t.Fatal(n, j.ids.capacity())
+			}
+			identitySettles(t, j.account, int64(lastStep)*entryCost)
 		}
 		for i := range n {
 			if _, ok := j.ids.lookup(fmt.Sprintf("uid-%d", i)); !ok {

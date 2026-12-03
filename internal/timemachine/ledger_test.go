@@ -245,3 +245,63 @@ func TestClassNames(t *testing.T) {
 		t.Fatal(Class(200).String())
 	}
 }
+
+func TestAwaitedCostStaysChargedPastCloseUntilCollected(t *testing.T) {
+	l, err := NewLedger(8 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := l.Open()
+	r, err := a.Reserve(Cost{ClassIdentity: 4096, ClassRecords: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Commit()
+	if err := a.await(Cost{ClassIdentity: 4097}); !errors.Is(err, ErrCost) {
+		t.Fatal(err)
+	}
+	if err := a.await(Cost{ClassIdentity: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.await(Cost{ClassIdentity: 1}); !errors.Is(err, ErrCost) {
+		t.Fatal("awaited bytes are awaited once", err)
+	}
+	a.close()
+	if got := l.Usage().Used; got != MeasureAllowance+4096 {
+		t.Fatalf("an old step the collector has not freed stays charged after close: %d", got)
+	}
+	a.collected(Cost{ClassIdentity: 4096})
+	a.collected(Cost{ClassIdentity: 4096})
+	if got := l.Usage().Used; got != MeasureAllowance {
+		t.Fatalf("collected once, given back once: %d", got)
+	}
+}
+
+func TestCloseWaitsForTheCollectorOnlyWithinItsLimit(t *testing.T) {
+	a := testLedger(t, 8<<20).Open()
+	r, err := a.Reserve(Cost{ClassIdentity: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Commit()
+	if !a.waitCollected(0) {
+		t.Fatal("nothing awaited is already settled")
+	}
+	if err := a.await(Cost{ClassIdentity: 4096}); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now()
+	if a.waitCollected(30 * time.Millisecond) {
+		t.Fatal("bytes nobody collects are never settled")
+	}
+	if took := time.Since(began); took > time.Second {
+		t.Fatalf("the wait is bounded: %v", took)
+	}
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		a.collected(Cost{ClassIdentity: 4096})
+	}()
+	if !a.waitCollected(5 * time.Second) {
+		t.Fatal("collected bytes settle the wait")
+	}
+}

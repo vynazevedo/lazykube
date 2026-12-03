@@ -58,8 +58,9 @@ hash SipHash-2-4 com chave aleatoria por sessao, para que colisoes nao possam se
 por quem controla o UID. A tabela cresce ao passar de meia carga, contando os marcadores de
 remocao; cada insercao sonda no maximo 64 posicoes (a meia carga a sonda medida fica abaixo
 de 30), e passar disso conta colisao e forca o degrau seguinte. Crescer reserva o degrau novo
-inteiro enquanto o velho ainda existe e so devolve o velho depois da troca; uma tabela com
-menos de um quarto viva refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
+inteiro enquanto o velho ainda existe, e o velho continua cobrado ate o coletor de fato
+libera-lo, inclusive depois do encerramento da sessao; uma tabela com menos de um quarto viva
+refaz o mesmo degrau. Sem reserva, ou no ultimo degrau, o objeto novo
 nao entra e a gravacao pausa. Mesmo nome com
 UID novo e outro objeto; o mesmo UID visto de novo depois do delete recomeca como primeira
 observacao. UID vazio, longo ou com caractere de controle e recusado. O mapa UID para
@@ -108,7 +109,9 @@ retomada. `Usage` traz saldo por classe, pico, aviso a partir de 80 por cento e 
 encerramento.
 
 `Close` encerra a sessao: espera se outra sessao do mesmo livro ainda esta encerrando (uma por
-vez), para de gravar, fecha os emprestimos com prazo de 5 s e devolve tudo ao livro. Um
+vez), para de gravar, fecha os emprestimos com prazo de 5 s, espera ate 1 s o coletor
+liberar degraus velhos da tabela e devolve tudo ao livro; um degrau que o coletor ainda nao
+liberou segue cobrado ate ser liberado. Um
 leitor preso alem do prazo faz `Close` responder `ErrRetention` e a memoria continua cobrada
 ate ele terminar; ai a devolucao acontece sozinha. Uma sessao nova sem espaco para as
 reservas fixas comeca pausada, aguardando.

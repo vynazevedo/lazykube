@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
+	"runtime"
 	"sync"
+	"time"
 )
 
 var (
@@ -12,6 +14,11 @@ var (
 	ErrCost         = errors.New("timemachine: custo de memoria invalido")
 	ErrLedgerClosed = errors.New("timemachine: sessao do livro encerrada")
 	ErrLimitSmall   = errors.New("timemachine: limite do livro abaixo da verba de medicao")
+)
+
+const (
+	collectWait  = time.Second
+	collectRetry = 10 * time.Millisecond
 )
 
 const MeasureAllowance int64 = 1 << 20
@@ -107,11 +114,12 @@ func (l *Ledger) endClose() {
 }
 
 type Account struct {
-	ledger *Ledger
-	used   Cost
-	total  int64
-	peak   int64
-	closed bool
+	ledger   *Ledger
+	used     Cost
+	total    int64
+	peak     int64
+	closed   bool
+	awaiting Cost
 }
 
 type Reservation struct {
@@ -190,8 +198,58 @@ func (a *Account) close() {
 	if a.closed {
 		return
 	}
-	a.give(a.used)
+	var free Cost
+	for k := range a.used {
+		free[k] = a.used[k] - a.awaiting[k]
+	}
+	a.give(free)
 	a.closed = true
+}
+
+func (a *Account) await(c Cost) error {
+	if _, ok := c.sum(); !ok {
+		return ErrCost
+	}
+	a.ledger.mu.Lock()
+	defer a.ledger.mu.Unlock()
+	for k, v := range c {
+		if v > a.used[k]-a.awaiting[k] {
+			return ErrCost
+		}
+	}
+	for k, v := range c {
+		a.awaiting[k] += v
+	}
+	return nil
+}
+
+func (a *Account) collected(c Cost) {
+	a.ledger.mu.Lock()
+	defer a.ledger.mu.Unlock()
+	for k, v := range c {
+		v = min(v, a.awaiting[k])
+		a.awaiting[k] -= v
+		c[k] = v
+	}
+	a.give(c)
+}
+
+func (a *Account) settled() bool {
+	a.ledger.mu.Lock()
+	defer a.ledger.mu.Unlock()
+	return a.awaiting == (Cost{})
+}
+
+func (a *Account) waitCollected(limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for !a.settled() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		runtime.GC()
+		time.Sleep(collectRetry)
+	}
+	return true
 }
 
 func (a *Account) snapshot() (Cost, int64, int64) {

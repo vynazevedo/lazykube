@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"testing"
+	"time"
 )
 
 type tableFixture struct {
@@ -35,8 +37,24 @@ func (f *tableFixture) add(uid string) error {
 func keyed(s string) uint64 { return siphash(sipKey{1, 2}, s) }
 
 func identityHeld(f *tableFixture) int64 {
-	used, _, _ := f.a.snapshot()
+	return heldIdentity(f.a)
+}
+
+func heldIdentity(a *Account) int64 {
+	used, _, _ := a.snapshot()
 	return used[ClassIdentity]
+}
+
+func identitySettles(t *testing.T, a *Account, want int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for heldIdentity(a) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("an old step is given back only after the collector frees it: held %d, want %d", heldIdentity(a), want)
+		}
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestTableGrowsInStepsChargedWhole(t *testing.T) {
@@ -50,14 +68,15 @@ func TestTableGrowsInStepsChargedWhole(t *testing.T) {
 			t.Fatal(i, err)
 		}
 		want, _ := stepCost(f.t.capacity())
-		if identityHeld(f) != want {
-			t.Fatalf("held %d for a step of %d", identityHeld(f), want)
+		if held := identityHeld(f); held < want || held >= 2*want {
+			t.Fatalf("held %d for a step of %d plus old steps not yet collected", held, want)
 		}
 		steps[f.t.capacity()] = true
 	}
 	if !steps[firstStep] || !steps[firstStep*2] || f.t.capacity() != 4096 {
 		t.Fatal(steps, f.t.capacity())
 	}
+	identitySettles(t, f.a, mustStep(t, 4096))
 	for i := range 2000 {
 		ref, ok := f.t.lookup(fmt.Sprintf("uid-%d", i))
 		if !ok || ref != int32(i) {
@@ -126,9 +145,7 @@ func TestCollidingUIDsForceTheNextStepThenStop(t *testing.T) {
 	if f.t.collisions == 0 || f.t.capacity() != lastStep {
 		t.Fatal(f.t.collisions, f.t.capacity())
 	}
-	if identityHeld(f) != mustStep(t, lastStep) {
-		t.Fatal(identityHeld(f))
-	}
+	identitySettles(t, f.a, mustStep(t, lastStep))
 	for i := range probeLimit {
 		if ref, ok := f.t.lookup(fmt.Sprintf("uid-%d", i)); !ok || ref != int32(i) {
 			t.Fatal(i)
@@ -170,9 +187,10 @@ func TestTombstonesKeepProbingAndTriggerARehash(t *testing.T) {
 	if err := g.t.grow(g.a, false); err != nil {
 		t.Fatal(err)
 	}
-	if g.t.capacity() != firstStep || g.t.dead != 0 || g.t.live != 10 || identityHeld(g) != mustStep(t, firstStep) {
+	if g.t.capacity() != firstStep || g.t.dead != 0 || g.t.live != 10 {
 		t.Fatal("mostly tombstones rehash at the same step", g.t.capacity(), g.t.dead, g.t.live)
 	}
+	identitySettles(t, g.a, mustStep(t, firstStep))
 	for i := 90; i < 100; i++ {
 		if ref, ok := g.t.lookup(fmt.Sprintf("u%d", i)); !ok || ref != int32(i) {
 			t.Fatal(i)
