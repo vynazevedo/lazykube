@@ -40,7 +40,10 @@ tipo cai para parcial, entao nada e dado como ausente por causa de um item
 descartado (ConfigMap, Secret, PVC e node ausentes viram indeterminados, nao
 quebrados). Linha de rede descartada vira uma linha sem conteudo no conjunto do
 netpath, que assim tambem deixa de afirmar ausencia; ela nao vira no. Nome de
-referencia de pod fora do contrato rebaixa a fonte do tipo para parcial. Toda lista que
+referencia de pod fora do contrato rebaixa a fonte do tipo para parcial. O rebaixamento
+das referencias de todas as specs e calculado antes de montar qualquer no, e cada
+ConfigMap, Secret e PVC e montado com a pior entre a cobertura declarada e a
+rebaixada; a ordem das specs nao muda o resultado. Toda lista que
 entra em appdiag ou netpath passa por aqui, inclusive eventos, Jobs, quotas e
 LimitRanges.
 
@@ -48,8 +51,11 @@ Tamanho tambem faz parte do contrato. Cada item e medido por uma caminhada limit
 que calcula um teto do JSON que `encoding/json` produziria: cada rune de string conta
 o seu escape (controle, `<`, `>`, `&`, U+2028, U+2029 e byte invalido valem 6; aspas e
 barra valem 2), mais nomes de campo, separadores, numeros e `time.Time`. A caminhada
-para ao passar de `MaxItemBytes` (64 KiB) e devolve "infinito"; item assim e
-descartado sem ser serializado. A soma dos itens admitidos tem teto de
+confere o teto a cada byte de string, ASCII ou nao, e a cada elemento de slice, mapa
+e struct; aninhamento acima de 64 niveis e recusado. Ela para ao passar de
+`MaxItemBytes` (64 KiB) e devolve "infinito", entao o trabalho por item fica perto de
+64 KiB qualquer que seja a entrada; item assim e descartado sem ser serializado. O
+trabalho de cada item medido, admitido ou descartado, entra na soma, que tem teto de
 `MaxInputBytes` (64 MiB); lista com mais de `MaxInputRows` itens no namespace ou que
 estoura a soma nao e lida: a fonte vira desconhecida e o grafo fica `Partial` e
 `Truncated`. Cobertura fora do enum, revisao de fonte fora do contrato e estado de
