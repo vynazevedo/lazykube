@@ -51,6 +51,8 @@ jobs:
       - name: Vet para Darwin
         run: GOOS=darwin go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Medicao de memoria da maquina do tempo (build normal)
+        run: go test -count=1 -run 'TestHistoryMemoryStaysWithinTheLedger|TestChunksAreChargedWhatTheAllocatorGives|TestWorstCaseProjectionAllocatesNothing|TestMacStateFitsItsWorkBudget' ./internal/timemachine/
 
   windows:
     name: Windows
