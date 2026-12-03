@@ -161,10 +161,13 @@ provadamente nao aconteceu (`NotSent`); outro erro de handshake vira `unknown`.
 O audit registra so o ciclo de vida: nunca argv, stdin, stdout ou payload.
 
 Audit e despacho sao serializados por um mutex proprio: toda gravacao e toda checagem
-do audit esperam a secao que vai do intent ao retorno do `Send` ou do `Open`, com o
-`started` gravado dentro dela. O ponto de linearizacao e a entrada nessa secao: falha de
-audit vinda de outro stream, de `Observe` ou de `Execute` acontece antes, e a acao e
-recusada sem handshake, ou depois do envio decidido. O stream nao segura esse mutex.
+do audit esperam a secao que vai do intent ao registro final da tentativa, sem soltar o
+mutex no meio. Em `Execute` a secao termina com o `result` gravado; em `StartActive`,
+com o `started` ou, se o handshake falhou, com a fase `failed` ou `unknown`. O ponto de
+linearizacao e a entrada nessa secao: falha de audit vinda de outro stream, de `Observe`
+ou de `Execute` acontece antes, e a acao e recusada sem handshake, ou depois do envio
+decidido e do seu registro. Assim uma mutacao enviada nunca perde o proprio `result`
+porque o fim de outro stream foi gravado (e falhou) entre o envio e o registro. O stream nao segura esse mutex.
 O `Auditor` nunca e chamado em paralelo pelo mesmo executor. Se gravar `started` falhar,
 o stream e cancelado e novas acoes ficam bloqueadas.
 
