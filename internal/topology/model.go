@@ -148,6 +148,7 @@ type Graph struct {
 	Columns   []ColumnInfo
 	Sources   []SourceCoverage
 	State     appdiag.State
+	Reason    string
 	Partial   bool
 	Truncated bool
 	Gaps      []string

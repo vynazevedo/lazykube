@@ -29,10 +29,13 @@ func held(g Graph) bool {
 func sameButHeld(t *testing.T, got, want Graph) bool {
 	t.Helper()
 	if held(got) {
-		if !got.Partial {
-			t.Fatalf("descarte sem parcial: %v", got.Gaps)
+		if !got.Partial || got.State == appdiag.StateReady || got.Reason == "" && got.State == appdiag.StateUnknown {
+			t.Fatalf("descarte sem ressalva: %v %q %v", got.State, got.Reason, got.Gaps)
 		}
-		got.Partial = want.Partial
+		got.Partial, got.Reason = want.Partial, want.Reason
+		if !want.Partial {
+			got.State = want.State
+		}
 	}
 	return reflect.DeepEqual(withoutHeld(got), withoutHeld(want))
 }
@@ -500,6 +503,78 @@ func TestVigiaExpiredTruncatedListOnlyServiceNeverEntersTheGraph(t *testing.T) {
 		}
 		if appdiag.Current(sourceOf(g, KindService).Coverage) && !c.kept {
 			t.Fatalf("%s: fonte de leitura vencida atual: %+v", name, g.Sources)
+		}
+	}
+}
+
+func TestPartialGraphIsNeverReady(t *testing.T) {
+	in := healthy()
+	in.Network.Services = netpath.Set{State: netpath.SetDenied}
+	g := build(t, in)
+	want := "elo de rede indeterminado: Service com cobertura negada"
+	if g.State != appdiag.StateUnknown || g.Reason != want || !slices.Contains(g.Gaps, want) || !g.Partial {
+		t.Fatalf("Services negados sem linhas: %v %q %v", g.State, g.Reason, g.Gaps)
+	}
+	for _, n := range g.Nodes {
+		if slices.Contains(n.Links, appdiag.LinkNetwork) {
+			t.Fatalf("elo de rede num nó: %+v", n)
+		}
+	}
+	if g := build(t, healthy()); g.State != appdiag.StateReady || g.Reason != "" || g.Partial || slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.HasPrefix(s, "elo de rede") }) {
+		t.Fatalf("controle: %v %q %v", g.State, g.Reason, g.Gaps)
+	}
+	in = healthy()
+	in.Network.Services.Rows = append(in.Network.Services.Rows, data.ResourceRow{Ref: ref("loja", "sem-fatos", "svc-9")})
+	if g := build(t, in); g.State != appdiag.StateUnknown || g.Reason == "" || !g.Partial {
+		t.Fatalf("parcial só por lacuna: %v %q %v", g.State, g.Reason, g.Gaps)
+	}
+	in = healthy()
+	in.App.HPASource = appdiag.Source{Coverage: appdiag.CoveragePartial}
+	if g := build(t, in); g.State != appdiag.StateUnknown || g.Reason != "HorizontalPodAutoscaler com cobertura parcial" {
+		t.Fatalf("parcial sem rede: %v %q", g.State, g.Reason)
+	}
+	in = healthy()
+	in.App.Pods[0].Ready = "False"
+	in.App.Pods[0].Containers = []appdiag.Container{{Name: "api", WaitingReason: "CrashLoopBackOff"}}
+	in.App.HPASource = appdiag.Source{Coverage: appdiag.CoveragePartial}
+	if g := build(t, in); g.State != appdiag.StateBroken || g.Reason != "" {
+		t.Fatalf("falha observada perdeu para o parcial: %v %q", g.State, g.Reason)
+	}
+}
+
+func TestNetworkLinkOnANodeAddsNoGap(t *testing.T) {
+	in := healthy()
+	in.App.NetworkSource = appdiag.Source{Coverage: appdiag.CoveragePartial}
+	g := build(t, in)
+	if slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.HasPrefix(s, "elo de rede") }) {
+		t.Fatalf("elo visível num nó também virou lacuna: %v", g.Gaps)
+	}
+	if g.State == appdiag.StateReady {
+		t.Fatal("parcial pronto")
+	}
+}
+
+func TestReasonFallsBackToTheFirstGap(t *testing.T) {
+	in := healthy()
+	in.App.Previous = &appdiag.Controller{Kind: appdiag.KindDeployment, Namespace: "loja"}
+	g := build(t, in)
+	for _, s := range g.Sources {
+		if s.Coverage != appdiag.CoverageComplete {
+			t.Fatalf("fonte degradada no caso de lacuna pura: %+v", s)
+		}
+	}
+	if g.State != appdiag.StateUnknown || len(g.Gaps) == 0 || g.Reason != g.Gaps[0] {
+		t.Fatalf("%v %q %v", g.State, g.Reason, g.Gaps)
+	}
+}
+
+func TestReadyNetworkHiddenByGroupingAddsNoGap(t *testing.T) {
+	for _, limit := range []int{1, 2, 4, 8} {
+		in := healthy()
+		in.MaxNodes = limit
+		g := build(t, in)
+		if slices.ContainsFunc(g.Gaps, func(s string) bool { return strings.HasPrefix(s, "elo de rede") }) {
+			t.Fatalf("limite %d: elo de rede pronto virou lacuna: %v", limit, g.Gaps)
 		}
 	}
 }

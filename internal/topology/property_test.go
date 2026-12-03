@@ -341,6 +341,15 @@ func checkInvariants(t *testing.T, in Input, g Graph) {
 			}
 		}
 	}
+	if worst == appdiag.StateReady && g.Partial {
+		worst = appdiag.StateUnknown
+	}
+	if g.Partial && g.State == appdiag.StateReady {
+		t.Fatalf("grafo parcial pronto: %q", g.Reason)
+	}
+	if (g.Reason != "") != (g.Partial && g.State == appdiag.StateUnknown) {
+		t.Fatalf("motivo incoerente: %v %q parcial=%v", g.State, g.Reason, g.Partial)
+	}
 	if len(g.Nodes) > limitOf(in.MaxNodes) || len(g.Edges) > MaxEdges || g.State != worst || partial && !g.Partial {
 		t.Fatalf("limites ou estado: %d nós, %d arestas, %v/%v parcial=%v", len(g.Nodes), len(g.Edges), g.State, worst, g.Partial)
 	}

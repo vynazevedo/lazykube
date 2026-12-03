@@ -98,6 +98,22 @@ ja com essa marca.
   leitura parcial ou coletando ficam desconhecidos.
 - Descarte nunca vira "nao aplicavel".
 
+## Estado do grafo
+
+`Graph.State` e o pior estado dos nos, com uma excecao: grafo parcial nunca e
+pronto. Parcial e pronto, ou parcial e indeterminado, vira indeterminado com
+`Graph.Reason`, que diz o porque:
+
+- o elo de rede do diagnostico, quando ele nao esta pronto nem e nao aplicavel e
+  nenhum no o carrega (por exemplo, Services negados sem linhas). Esse elo tambem
+  entra nas lacunas, como "elo de rede indeterminado: Service com cobertura
+  negada", para nunca ficar so na flag;
+- senao, a primeira fonte sem cobertura completa;
+- senao, a primeira lacuna.
+
+Estado pior que indeterminado (atencao, drenando, quebrado) vem de fato observado
+e fica, sem motivo de grafo.
+
 ## Orcamento de trabalho
 
 Os limites de saida nao bastam contra entrada densa, entao o trabalho e cobrado
