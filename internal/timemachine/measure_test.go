@@ -32,8 +32,11 @@ const (
 )
 
 type measureResult struct {
+	Base       int64
 	Live       int64
 	Peak       int64
+	Points     []int64
+	LedgerAt   []int64
 	LedgerUsed int64
 	LedgerPeak int64
 	Over       bool
@@ -80,17 +83,36 @@ func (g *generator) pod(id, restarts int, worst bool) *corev1.Pod {
 type sampler struct {
 	samples []metrics.Sample
 	peak    int64
+	points  []int64
+	ledger  []int64
 }
 
 func newSampler() *sampler {
-	return &sampler{samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}}
+	n := maxSteps/readEvery + 2
+	return &sampler{samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}, points: make([]int64, 0, n), ledger: make([]int64, 0, n)}
+}
+
+func (s *sampler) read() int64 {
+	metrics.Read(s.samples)
+	if v := s.samples[0].Value; v.Kind() == metrics.KindUint64 {
+		return int64(min(v.Uint64(), math.MaxInt64))
+	}
+	return 0
+}
+
+func (s *sampler) point(l *Ledger) {
+	s.sample()
+	runtime.GC()
+	s.points = append(s.points, s.read())
+	var used int64
+	if l != nil {
+		used = l.Usage().Used
+	}
+	s.ledger = append(s.ledger, used)
 }
 
 func (s *sampler) sample() {
-	metrics.Read(s.samples)
-	if v := s.samples[0].Value; v.Kind() == metrics.KindUint64 {
-		s.peak = max(s.peak, int64(min(v.Uint64(), math.MaxInt64)))
-	}
+	s.peak = max(s.peak, s.read())
 }
 
 func statusKB(field string) int64 {
@@ -126,6 +148,8 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 		control   projector
 	)
 	control.ready()
+	s := newSampler()
+	base := liveHeap()
 	if history {
 		var err error
 		if ledger, err = NewLedger(limit); err != nil {
@@ -143,9 +167,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 			}
 		}
 	}
-	base := liveHeap()
-	s := newSampler()
-	s.sample()
+	s.point(ledger)
 	var res measureResult
 	cursor := uint64(0)
 	pausedAt := -1
@@ -175,6 +197,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 			_, _ = control.project(obj)
 		}
 		if step%readEvery == 0 {
+			s.point(ledger)
 			if history {
 				for i, l := range leases {
 					_ = l.Read(context.Background(), ReadRequest{A: Page{Limit: MaxPage}, B: Page{Before: cursor, Limit: MaxPage}}, func(v *View) error {
@@ -197,9 +220,11 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 			break
 		}
 	}
-	s.sample()
+	s.point(ledger)
+	res.Base = base
 	res.Live = liveHeap() - base
 	res.Peak = s.peak
+	res.Points, res.LedgerAt = s.points, s.ledger
 	if history {
 		u := j.Usage()
 		lu := ledger.Usage()
@@ -277,6 +302,47 @@ func spread(xs []int64) (mean, lo, hi int64, sd float64) {
 	return int64(m), lo, hi, math.Sqrt(sd / float64(len(xs)))
 }
 
+type pointExcess struct {
+	at, inc, reserved int64
+}
+
+func worstPoint(h measureResult, controls []measureResult) (worst pointExcess, peak int64) {
+	worst.inc = math.MinInt64
+	for k, p := range h.Points {
+		var sum int64
+		for _, c := range controls {
+			sum += c.Points[k] - c.Base
+		}
+		inc := p - h.Base - sum/int64(len(controls))
+		reserved := h.LedgerAt[k] - MeasureAllowance
+		peak = max(peak, inc)
+		if worst.inc == math.MinInt64 || inc-reserved > worst.inc-worst.reserved {
+			worst = pointExcess{at: int64(k), inc: inc, reserved: reserved}
+		}
+	}
+	return worst, peak
+}
+
+func pointNoise(controls []measureResult) int64 {
+	var noise int64
+	for k := range controls[0].Points {
+		lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+		for _, c := range controls {
+			lo, hi = min(lo, c.Points[k]-c.Base), max(hi, c.Points[k]-c.Base)
+		}
+		noise = max(noise, hi-lo)
+	}
+	return noise
+}
+
+func peakNoise(controls []measureResult) (lo, spread int64) {
+	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+	for _, c := range controls {
+		lo, hi = min(lo, c.Peak-c.Base), max(hi, c.Peak-c.Base)
+	}
+	return lo, hi - lo
+}
+
 func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	if raceBuild {
 		t.Skip("the measurement runs in the normal build; -race inflates memory and proves nothing about it")
@@ -286,32 +352,34 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	}
 	for _, limit := range []int64{8 << 20, 64 << 20} {
 		t.Run(strconv.FormatInt(limit>>20, 10)+"MiB", func(t *testing.T) {
-			var controls, controlPeaks []int64
-			var runs []measureResult
+			var controls []int64
+			var runs, controlRuns []measureResult
 			for range measureRepeats {
 				h := child(t, "history", limit, 0)
 				c := child(t, "control", limit, h.Steps)
-				if c.Steps != h.Steps {
-					t.Fatalf("the control ran %d steps, the history %d", c.Steps, h.Steps)
+				if c.Steps != h.Steps || len(c.Points) != len(h.Points) {
+					t.Fatalf("the control ran %d steps and %d points, the history %d and %d", c.Steps, len(c.Points), h.Steps, len(h.Points))
 				}
 				runs = append(runs, h)
+				controlRuns = append(controlRuns, c)
 				controls = append(controls, c.Live)
-				controlPeaks = append(controlPeaks, c.Peak)
 			}
 			cMean, cLo, cHi, cSD := spread(controls)
-			_, _, peakHi, _ := spread(controlPeaks)
-			t.Logf("controle: media %d, min %d, max %d, desvio %.0f", cMean, cLo, cHi, cSD)
-			if cHi-cLo > MeasureAllowance {
-				t.Fatalf("fail closed: the control varies %d bytes, more than the %d allowance, so nothing can be concluded", cHi-cLo, MeasureAllowance)
+			noise := pointNoise(controlRuns)
+			garbageLo, garbageSpread := peakNoise(controlRuns)
+			t.Logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico com lixo %d com incerteza %d", cMean, cLo, cHi, cSD, noise, garbageLo, garbageSpread)
+			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance {
+				t.Fatalf("fail closed: the control varies %d bytes at the end and %d at one point, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, MeasureAllowance)
 			}
 			var measured []int64
 			for i, r := range runs {
 				inc := r.Live - cMean
 				measured = append(measured, inc)
 				reserved := r.LedgerUsed - MeasureAllowance
-				peakInc := r.Peak - peakHi
-				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico amostrado incremental %d, registros %d, objetos %d, passos %d, RSS %d, HWM %d",
-					i, inc, r.LedgerUsed, r.LedgerPeak, peakInc, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
+				worst, livePeak := worstPoint(r, controlRuns)
+				peakInc := r.Peak - r.Base - garbageLo
+				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico com lixo %d, registros %d, objetos %d, passos %d, RSS %d, HWM %d",
+					i, inc, r.LedgerUsed, r.LedgerPeak, livePeak, worst.at, worst.inc, worst.reserved, peakInc, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
 				switch {
 				case r.Over:
 					t.Fatalf("the ledger passed %d", limit)
@@ -321,8 +389,13 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 					t.Fatalf("the live history heap %d passed the %d cap", inc, limit)
 				case inc-reserved > MeasureAllowance:
 					t.Fatalf("the live heap %d exceeds the ledger %d by more than the %d allowance", inc, reserved, MeasureAllowance)
-				case peakInc > r.LedgerPeak:
-					t.Fatalf("the sampled peak %d is above the reserved peak %d", peakInc, r.LedgerPeak)
+				case livePeak > limit:
+					t.Fatalf("the live history heap reached %d at a sampled point, past the %d cap", livePeak, limit)
+				case worst.inc-worst.reserved > MeasureAllowance:
+					t.Fatalf("at point %d the live heap %d exceeds the ledger %d by more than the %d allowance", worst.at, worst.inc, worst.reserved, MeasureAllowance)
+				}
+				if peakInc-garbageSpread > r.LedgerPeak {
+					t.Logf("historico %d: o pico com lixo %d passa do pico reservado %d mesmo descontada a incerteza %d; registrado, sem gate: depende do ritmo do coletor", i, peakInc, r.LedgerPeak, garbageSpread)
 				}
 			}
 			mean, _, hi, sd := spread(measured)

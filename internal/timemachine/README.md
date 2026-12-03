@@ -140,15 +140,26 @@ ainda pode copiar o que le; copia fora dos consumidores e defeito do chamador.
 
 `TestHistoryMemoryStaysWithinTheLedger` roda, no build normal, dois subprocessos do binario de
 teste por repeticao (5 repeticoes, tetos de 8 e 64 MiB, `GOGC=1` so neles): controle com a
-mesma carga e a mesma projecao mas sem historico, e historico com os 2 slots ocupados e dois
-consumidores. A carga e deterministica, com UID, namespace e nome no tamanho maximo, pods com
-64 imagens de 4 KiB e 32 condicoes, atualizacoes, delete e recriacao, ate a pausa e mais
-4096 passos depois dela. Falha se o livro passar do teto, se o heap vivo incremental
-(historico menos controle) passar do teto, se ele passar do livro em mais que a verba de
-medicao, se o pico amostrado em `runtime/metrics` passar do pico reservado, ou, fechado, se o
-controle variar mais que a verba. RSS (`VmRSS`, `VmHWM`) e so registrado no Linux; nao ha gate
-de RSS e nao ha medida de RSS em Darwin e Windows. Sob `-race` a medicao e pulada: o detector
-muda tamanhos e memoria, e os testes de concorrencia rodam la.
+mesma carga e a mesma projecao mas sem nada do historico, e historico com livro, journal, os 2
+slots ocupados e dois consumidores. Os dois tiram a base do heap vivo antes de criar qualquer
+coisa do historico, com o mesmo gerador e o mesmo projetor ja criados, entao livro, journal,
+slots, consumidores e emprestimos entram no incremental e ficam vivos ate o fim. A carga e
+deterministica, com UID, namespace e nome no tamanho maximo, pods com 64 imagens de 4 KiB e 32
+condicoes, atualizacoes, delete e recriacao, ate a pausa e mais 4096 passos depois dela.
+
+A cada 512 passos os dois processos forcam um GC e registram o heap vivo no mesmo passo; o
+historico registra tambem o livro naquele instante. O incremental de cada ponto e o do
+historico menos a media dos controles no mesmo ponto, cada um contra a propria base. Falha se
+o livro passar do teto, se a carga nao chegar a pausa, se o incremental final ou de qualquer
+ponto passar do teto, se em qualquer ponto o heap vivo incremental passar do livro daquele
+ponto em mais que a verba de medicao, ou, fechado, se os controles variarem entre si mais que a
+verba no fim ou em algum ponto. O pico com lixo (amostrado em `runtime/metrics` sem forcar GC)
+depende do ritmo do coletor e varia mais que a verba entre execucoes iguais: e so registrado,
+com a incerteza medida entre controles, sem gate. Os pontos sao amostras: provam o heap vivo
+naqueles instantes, nao entre eles; entre pontos vale a reserva antes de alocar. RSS (`VmRSS`,
+`VmHWM`) e so registrado no Linux; nao ha gate de RSS e nao ha medida de RSS em Darwin e
+Windows. Sob `-race` a medicao e pulada: o detector muda tamanhos e memoria, e os testes de
+concorrencia rodam la.
 
 ## Demo e lista de mudancas
 
