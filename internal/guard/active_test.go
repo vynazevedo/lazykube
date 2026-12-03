@@ -61,6 +61,9 @@ type activeFake struct {
 	inflight  int
 	overlap   bool
 	slowAudit time.Duration
+	onRecord  func(AuditEvent)
+	onCheck   func()
+	afterSave func(AuditEvent)
 }
 
 func (f *activeFake) Allowed(_ context.Context, a Access) (bool, error) {
@@ -96,6 +99,12 @@ func (f *activeFake) Send(_ context.Context, r Request, dry bool) error {
 }
 func (f *activeFake) Check(bool) error {
 	f.mu.Lock()
+	hook := f.onCheck
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	f.mu.Lock()
 	f.inflight++
 	if f.inflight > 1 {
 		f.overlap = true
@@ -109,6 +118,12 @@ func (f *activeFake) Check(bool) error {
 	return f.checkErr
 }
 func (f *activeFake) Record(e AuditEvent) error {
+	f.mu.Lock()
+	hook := f.onRecord
+	f.mu.Unlock()
+	if hook != nil {
+		hook(e)
+	}
 	f.mu.Lock()
 	f.inflight++
 	if f.inflight > 1 {
@@ -124,6 +139,11 @@ func (f *activeFake) Record(e AuditEvent) error {
 		return AuditFailed
 	}
 	f.events = append(f.events, e)
+	if after := f.afterSave; after != nil {
+		f.mu.Unlock()
+		defer f.mu.Lock()
+		after(e)
+	}
 	return nil
 }
 func (f *activeFake) Open(life, start context.Context, r Request) (ActiveStream, error) {
