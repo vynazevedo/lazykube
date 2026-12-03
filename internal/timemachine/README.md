@@ -192,20 +192,26 @@ ponto em mais que a verba de medicao, ou, fechado, se os controles variarem entr
 verba no fim ou em algum ponto.
 
 Pico (secao 9.3 do desenho): os dois processos rodam com o mesmo `GOGC=1`, a mesma carga e os
-mesmos pontos de amostragem, e leem `runtime/metrics` sem forcar GC antes e depois de cada
-passo, dentro de cada leitura e em cada ponto; o historico le tambem antes e depois de cada
-rehash da tabela (`tableProbe`, uma funcao vazia fora da medicao), entao a tabela velha e a
-nova estao vivas na amostra. Sao dois instrumentos, sem chamar um do outro:
-`/memory/classes/heap/objects:bytes` (objetos, incluindo lixo ainda nao varrido) e
-`/gc/heap/live:bytes` (heap vivo marcado no ultimo ciclo). Para cada um, a base e lida antes de
-qualquer coisa do historico, e o pico do historico acima da base, menos o menor pico do
-controle entre as 5 repeticoes, tem de ficar no pico do livro, que inclui a verba de 1 MiB.
-Alem do pico global, cada amostra do historico e comparada ao livro daquele instante, porque um
-temporario num rehash no meio da carga nao aparece no pico final. Falha fechada se os picos dos
-controles variarem entre si mais que a verba. Com 2 MiB, 1,5 MiB e 1,25 MiB de temporario fora
-do livro num Upsert, ou uma copia temporaria da tabela no rehash, a medicao falha. Os pontos e
-as amostras sao amostras: provam a memoria naqueles instantes, nao entre eles; entre amostras
-vale a reserva antes de alocar, e um temporario que nasce e morre entre duas amostras sem um
+mesmos pontos de amostragem, e leem `runtime/metrics` sem forcar GC. Cada leitura cai num ponto
+logico com o mesmo indice nos dois processos: o passo (antes de cada passo), o instante antes
+do GC forcado de cada ponto e o instante depois dele, onde ficam as leituras dos consumidores.
+O historico le tambem antes e depois de cada rehash da tabela (`tableProbe`, uma funcao vazia
+fora da medicao), entao a tabela velha e a nova estao vivas na amostra. Sao dois instrumentos,
+sem chamar um do outro: `/memory/classes/heap/objects:bytes` (objetos, incluindo lixo ainda nao
+varrido) e `/gc/heap/live:bytes` (heap vivo marcado no ultimo ciclo). Para cada um, a base e
+lida antes de qualquer coisa do historico; o historico guarda em cada ponto o maior valor acima
+do livro daquele instante, e o controle guarda o menor valor no mesmo ponto. O gate compara
+cada ponto do historico com o menor valor do controle naquele ponto entre as 5 repeticoes,
+nunca com um pico do controle em outro instante, e falha se o historico passar do livro do
+instante (que inclui a verba de 1 MiB). Amostras do historico sem par no controle (rehash
+dentro de um passo) sao comparadas com o menor entre o controle no inicio daquele passo e o
+controle na proxima amostra depois dele. Falha fechada se os controles variarem entre si, num
+mesmo ponto, mais que a verba. Com um temporario fora do livro de 2 MiB, 1,5 MiB e 1,25 MiB num
+Upsert, uma copia temporaria da tabela no rehash, ou 96 KiB fora do livro vivos de um passo ao
+seguinte a cada 64 passos (que o gate anterior, contra o pico global do controle, deixava
+passar), a medicao falha. Os pontos e as amostras sao amostras: provam a memoria naqueles
+instantes, nao entre eles; entre amostras vale a reserva antes de alocar, e um temporario que
+nasce e morre entre duas amostras sem um
 ciclo do coletor no meio nao e visto. RSS (`VmRSS`,
 `VmHWM`) e so registrado no Linux; nao ha gate de RSS e nao ha medida de RSS em Darwin e
 Windows. Sob `-race` a medicao e pulada: o detector muda tamanhos e memoria, e os testes de

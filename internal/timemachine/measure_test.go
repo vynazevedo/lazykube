@@ -1,7 +1,6 @@
 package timemachine
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -39,8 +38,7 @@ type measureResult struct {
 	LivePeak   int64
 	ObjBase    int64
 	LiveBase   int64
-	ObjAbove   int64
-	LiveAbove  int64
+	Obs        [phases][metricsUsed][]int32
 	LedgerAt   []int64
 	LedgerUsed int64
 	LedgerPeak int64
@@ -85,20 +83,54 @@ func (g *generator) pod(id, restarts int, worst bool) *corev1.Pod {
 	return pod
 }
 
+const (
+	phaseStep = iota
+	phaseBeforeGC
+	phaseAfterGC
+	phases
+)
+
+const (
+	metricObjects = iota
+	metricCollector
+	metricsUsed
+)
+
 type sampler struct {
-	samples   []metrics.Sample
-	book      *Ledger
-	objPeak   int64
-	livePeak  int64
-	objAbove  int64
-	liveAbove int64
-	points    []int64
-	ledger    []int64
+	samples  []metrics.Sample
+	book     *Ledger
+	history  bool
+	on       bool
+	phase    int
+	at       int
+	objPeak  int64
+	livePeak int64
+	obs      [phases][metricsUsed][]int32
+	points   []int64
+	ledger   []int64
 }
 
-func newSampler() *sampler {
+func newSampler(history bool) *sampler {
 	n := maxSteps/readEvery + 2
-	return &sampler{objAbove: math.MinInt64, liveAbove: math.MinInt64, samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/live:bytes"}}, points: make([]int64, 0, n), ledger: make([]int64, 0, n)}
+	s := &sampler{history: history, samples: []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/heap/live:bytes"}},
+		points: make([]int64, 0, n), ledger: make([]int64, 0, n)}
+	unset := int32(math.MaxInt32)
+	if history {
+		unset = math.MinInt32
+	}
+	for p := range s.obs {
+		size := n
+		if p == phaseStep {
+			size = maxSteps
+		}
+		for m := range s.obs[p] {
+			s.obs[p][m] = make([]int32, size)
+			for i := range s.obs[p][m] {
+				s.obs[p][m][i] = unset
+			}
+		}
+	}
+	return s
 }
 
 func (s *sampler) read() int64 {
@@ -114,8 +146,10 @@ func value(m metrics.Sample) int64 {
 }
 
 func (s *sampler) point(l *Ledger) {
+	s.phase, s.at = phaseBeforeGC, len(s.points)
 	s.sample()
 	runtime.GC()
+	s.phase = phaseAfterGC
 	s.points = append(s.points, s.read())
 	var used int64
 	if l != nil {
@@ -128,9 +162,21 @@ func (s *sampler) sample() {
 	obj := s.read()
 	live := value(s.samples[1])
 	s.objPeak, s.livePeak = max(s.objPeak, obj), max(s.livePeak, live)
+	if !s.on {
+		return
+	}
 	if s.book != nil {
 		used := s.book.Usage().Used
-		s.objAbove, s.liveAbove = max(s.objAbove, obj-used), max(s.liveAbove, live-used)
+		obj, live = obj-used, live-used
+	}
+	for m, v := range [metricsUsed]int64{obj, live} {
+		x := int32(max(min(v, math.MaxInt32-1), math.MinInt32+1))
+		cell := &s.obs[s.phase][m][s.at]
+		if s.history {
+			*cell = max(*cell, x)
+		} else {
+			*cell = min(*cell, x)
+		}
 	}
 }
 
@@ -167,7 +213,7 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 		control   projector
 	)
 	control.ready()
-	s := newSampler()
+	s := newSampler(history)
 	base := liveHeap()
 	s.sample()
 	objBase, liveBase := s.objPeak, s.livePeak
@@ -193,12 +239,14 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 		s.book = ledger
 		tableProbe = s.sample
 	}
+	s.on = true
 	s.point(ledger)
 	var res measureResult
 	cursor := uint64(0)
 	pausedAt := -1
 	for step := 0; step < maxSteps; step++ {
 		clock.now = clock.now.Add(1e9)
+		s.phase, s.at = phaseStep, step
 		s.sample()
 		id := step
 		del := false
@@ -252,7 +300,11 @@ func runLoad(limit int64, history bool, steps int) (measureResult, error) {
 	res.Live = liveHeap() - base
 	res.Points, res.LedgerAt = s.points, s.ledger
 	res.ObjPeak, res.LivePeak, res.ObjBase, res.LiveBase = s.objPeak, s.livePeak, objBase, liveBase
-	res.ObjAbove, res.LiveAbove = s.objAbove-objBase, s.liveAbove-liveBase
+	for m := range metricsUsed {
+		res.Obs[phaseStep][m] = s.obs[phaseStep][m][:res.Steps]
+		res.Obs[phaseBeforeGC][m] = s.obs[phaseBeforeGC][m][:len(s.points)]
+		res.Obs[phaseAfterGC][m] = s.obs[phaseAfterGC][m][:len(s.points)]
+	}
 	if history {
 		u := j.Usage()
 		lu := ledger.Usage()
@@ -302,9 +354,8 @@ func child(t *testing.T, mode string, limit int64, steps int) measureResult {
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("%s %d: %v\n%s", mode, limit, err, out.String())
 	}
-	sc := bufio.NewScanner(strings.NewReader(out.String()))
-	for sc.Scan() {
-		if raw, ok := strings.CutPrefix(sc.Text(), measureMarker); ok {
+	for line := range strings.Lines(out.String()) {
+		if raw, ok := strings.CutPrefix(strings.TrimSpace(line), measureMarker); ok {
 			var res measureResult
 			if err := json.Unmarshal([]byte(raw), &res); err != nil {
 				t.Fatal(err)
@@ -375,6 +426,55 @@ func objectsPeak(r measureResult) int64 { return r.ObjPeak - r.ObjBase }
 
 func livePeak(r measureResult) int64 { return r.LivePeak - r.LiveBase }
 
+type stepGap struct {
+	phase, at, excess, noise int64
+}
+
+func (r measureResult) base(m int) int64 {
+	if m == metricObjects {
+		return r.ObjBase
+	}
+	return r.LiveBase
+}
+
+func controlNext(c measureResult, m, i int) int32 {
+	step, before := c.Obs[phaseStep][m], c.Obs[phaseBeforeGC][m]
+	switch {
+	case i%readEvery == 0:
+		return before[i/readEvery+1]
+	case i+1 < len(step):
+		return step[i+1]
+	}
+	return before[len(before)-1]
+}
+
+func controlAt(c measureResult, m, phase, i int) int64 {
+	v := c.Obs[phase][m][i]
+	if phase == phaseStep {
+		v = min(v, controlNext(c, m, i))
+	}
+	return int64(v) - c.base(m)
+}
+
+func pairedExcess(h measureResult, controls []measureResult, m int) stepGap {
+	worst := stepGap{at: -1, excess: math.MinInt64}
+	for phase := range phases {
+		for i, v := range h.Obs[phase][m] {
+			lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
+			for _, c := range controls {
+				x := controlAt(c, m, phase, i)
+				lo, hi = min(lo, x), max(hi, x)
+			}
+			excess := int64(v) - h.base(m) - lo
+			worst.noise = max(worst.noise, hi-lo)
+			if excess > worst.excess {
+				worst.phase, worst.at, worst.excess = int64(phase), int64(i), excess
+			}
+		}
+	}
+	return worst
+}
+
 func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 	if raceBuild {
 		t.Skip("the measurement runs in the normal build; -race inflates memory and proves nothing about it")
@@ -401,8 +501,8 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 			objLo, objSpread := peakNoise(controlRuns, objectsPeak)
 			liveLo, liveSpread := peakNoise(controlRuns, livePeak)
 			t.Logf("controle: media %d, min %d, max %d, desvio %.0f, ruido do heap vivo por ponto %d, pico de objetos %d com incerteza %d, pico do vivo do coletor %d com incerteza %d", cMean, cLo, cHi, cSD, noise, objLo, objSpread, liveLo, liveSpread)
-			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance || objSpread > MeasureAllowance || liveSpread > MeasureAllowance {
-				t.Fatalf("fail closed: the control varies %d bytes at the end, %d at one point, %d in the objects peak and %d in the collector live peak, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, objSpread, liveSpread, MeasureAllowance)
+			if cHi-cLo > MeasureAllowance || noise > MeasureAllowance {
+				t.Fatalf("fail closed: the control varies %d bytes at the end and %d at one point, more than the %d allowance, so nothing can be concluded", cHi-cLo, noise, MeasureAllowance)
 			}
 			var measured []int64
 			for i, r := range runs {
@@ -410,9 +510,9 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 				measured = append(measured, inc)
 				reserved := r.LedgerUsed - MeasureAllowance
 				worst, pointPeak := worstPoint(r, controlRuns)
-				objInc, liveInc := objectsPeak(r)-objLo, livePeak(r)-liveLo
-				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico incremental de objetos %d e do vivo do coletor %d, maior excesso sobre o livro do instante %d em objetos e %d no vivo do coletor, registros %d, objetos %d, passos %d, RSS %d, HWM %d",
-					i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objInc, liveInc, r.ObjAbove-objLo, r.LiveAbove-liveLo, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
+				objGap, liveGap := pairedExcess(r, controlRuns, metricObjects), pairedExcess(r, controlRuns, metricCollector)
+				t.Logf("historico %d: incremental %d, livro %d (pico %d), pico do heap vivo por ponto %d, pior ponto %d com %d vivo e %d no livro, pico de objetos %d e do vivo do coletor %d sobre a base, maior excesso sobre o livro do instante no mesmo ponto do controle %d em objetos (fase %d, indice %d, ruido %d) e %d no vivo do coletor (fase %d, indice %d, ruido %d), registros %d, objetos %d, passos %d, RSS %d, HWM %d",
+					i, inc, r.LedgerUsed, r.LedgerPeak, pointPeak, worst.at, worst.inc, worst.reserved, objectsPeak(r), livePeak(r), objGap.excess, objGap.phase, objGap.at, objGap.noise, liveGap.excess, liveGap.phase, liveGap.at, liveGap.noise, r.Records, r.Objects, r.Steps, r.RSS, r.HWM)
 				switch {
 				case r.Over:
 					t.Fatalf("the ledger passed %d", limit)
@@ -426,14 +526,12 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 					t.Fatalf("the live history heap reached %d at a sampled point, past the %d cap", pointPeak, limit)
 				case worst.inc-worst.reserved > MeasureAllowance:
 					t.Fatalf("at point %d the live heap %d exceeds the ledger %d by more than the %d allowance", worst.at, worst.inc, worst.reserved, MeasureAllowance)
-				case objInc > r.LedgerPeak:
-					t.Fatalf("the sampled objects peak of the history less the smallest control peak is %d, above the ledger peak %d with its allowance", objInc, r.LedgerPeak)
-				case liveInc > r.LedgerPeak:
-					t.Fatalf("the collector live peak of the history less the smallest control peak is %d, above the ledger peak %d with its allowance", liveInc, r.LedgerPeak)
-				case r.ObjAbove-objLo > 0:
-					t.Fatalf("at one sample the objects heap of the history, less the smallest control peak, was %d above the ledger of that instant", r.ObjAbove-objLo)
-				case r.LiveAbove-liveLo > 0:
-					t.Fatalf("at one sample the collector live heap of the history, less the smallest control peak, was %d above the ledger of that instant", r.LiveAbove-liveLo)
+				case objGap.noise > MeasureAllowance || liveGap.noise > MeasureAllowance:
+					t.Fatalf("fail closed: the controls differ %d bytes in objects and %d in the collector live heap at one point, more than the %d allowance", objGap.noise, liveGap.noise, MeasureAllowance)
+				case objGap.excess > 0:
+					t.Fatalf("at phase %d index %d the objects heap of the history, less the lowest control at that point, was %d above the ledger of that instant", objGap.phase, objGap.at, objGap.excess)
+				case liveGap.excess > 0:
+					t.Fatalf("at phase %d index %d the collector live heap of the history, less the lowest control at that point, was %d above the ledger of that instant", liveGap.phase, liveGap.at, liveGap.excess)
 				}
 			}
 			mean, _, hi, sd := spread(measured)
@@ -442,5 +540,58 @@ func TestHistoryMemoryStaysWithinTheLedger(t *testing.T) {
 				t.Log("RSS nao medido nesta plataforma: lacuna declarada, sem gate de RSS")
 			}
 		})
+	}
+}
+
+func syntheticRun(base int64, step []int32, before, after []int32) measureResult {
+	var r measureResult
+	r.ObjBase, r.LiveBase = base, base
+	for m := range metricsUsed {
+		r.Obs[phaseStep][m], r.Obs[phaseBeforeGC][m], r.Obs[phaseAfterGC][m] = step, before, after
+	}
+	return r
+}
+
+func TestPairedGateDoesNotLetAControlPeakElsewhereHideAnExcess(t *testing.T) {
+	const base = 1 << 20
+	steps := make([]int32, readEvery+2)
+	quiet := make([]int32, readEvery+2)
+	for i := range quiet {
+		quiet[i] = base
+	}
+	spiky := append([]int32(nil), quiet...)
+	spiky[readEvery+1] = base + 1<<20
+	history := append([]int32(nil), steps...)
+	for i := range history {
+		history[i] = base - 1<<20
+	}
+	history[3] = base + 512<<10
+	points := []int32{base, base, base}
+	h := syntheticRun(base, history, points, points)
+	controls := []measureResult{syntheticRun(base, spiky, points, points), syntheticRun(base, spiky, points, points)}
+	gap := pairedExcess(h, controls, metricObjects)
+	if gap.excess != 512<<10 || gap.phase != phaseStep || gap.at != 3 {
+		t.Fatalf("an excess where the control is low fails even when the control peaks elsewhere: %+v", gap)
+	}
+	if lo, _ := peakNoise(controls, func(c measureResult) int64 {
+		var top int32
+		for _, v := range c.Obs[phaseStep][metricObjects] {
+			top = max(top, v)
+		}
+		return int64(top) - c.ObjBase
+	}); 512<<10-lo > 0 {
+		t.Fatal("the global control peak would have hidden it, which is why the gate pairs points")
+	}
+	h.Obs[phaseStep][metricObjects][3] = base
+	if gap := pairedExcess(h, controls, metricObjects); gap.excess > 0 {
+		t.Fatalf("no excess, no failure: %+v", gap)
+	}
+	rehash := append([]int32(nil), history...)
+	rehash[readEvery] = base + 256<<10
+	early := append([]int32(nil), quiet...)
+	early[readEvery] = base + 1<<20
+	h = syntheticRun(base, rehash, []int32{base, base - 1<<20, base}, points)
+	if gap := pairedExcess(h, []measureResult{syntheticRun(base, early, points, points)}, metricObjects); gap.excess != 256<<10 || gap.at != readEvery {
+		t.Fatalf("a rehash sample inside a step is paired with the lower control around that step: %+v", gap)
 	}
 }
