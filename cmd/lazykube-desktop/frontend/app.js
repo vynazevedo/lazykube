@@ -1,4 +1,5 @@
 import { Call } from "/wails/runtime.js";
+import { box, fitScale, layout, pathOf } from "/layout.js";
 
 const facade = "github.com/vynazevedo/lazykube/internal/desktop.Facade.";
 const tones = new Set(["ok", "warn", "bad", "idle"]);
@@ -83,8 +84,7 @@ async function load() {
 }
 
 const states = new Map([["na", "não aplicável"], ["ready", "pronto"], ["unknown", "indeterminado"], ["attention", "atenção"], ["draining", "drenando"], ["broken", "quebrado"]]);
-const box = { w: 178, h: 62, gapX: 60, gapY: 16, head: 30, pad: 6 };
-const view = { topo: null, scene: 0, selected: "" };
+const view = { topo: null, scene: 0, selected: "", layout: null };
 
 function state(value) {
   return states.has(value) ? value : "unknown";
@@ -114,39 +114,6 @@ function sceneData() {
   return { scenes, s: scenes[view.scene] || scenes[0] };
 }
 
-function layout(s) {
-  const cols = (Array.isArray(s.columns) ? s.columns.slice(0, 7) : []).map((c) => ({ index: int(c.index, 0, 6), label: text(c.label, 24) }));
-  const slot = new Map(cols.map((c, i) => [c.index, i]));
-  const nodes = (Array.isArray(s.nodes) ? s.nodes.slice(0, 200) : []).filter((n) => slot.has(int(n.column, 0, 6)) && typeof n.id === "string" && n.id.length <= 8);
-  const pos = new Map();
-  let rows = 1;
-  for (const n of nodes) {
-    const row = int(n.row, 0, 200);
-    rows = Math.max(rows, row + 1);
-    pos.set(n.id, { x: box.pad + slot.get(int(n.column, 0, 6)) * (box.w + box.gapX), y: box.head + row * (box.h + box.gapY), n });
-  }
-  const edges = (Array.isArray(s.edges) ? s.edges.slice(0, 400) : []).filter((e) => pos.has(e.from) && pos.has(e.to));
-  const width = Math.max(1, cols.length) * (box.w + box.gapX) - box.gapX + 2 * box.pad;
-  const height = box.head + rows * (box.h + box.gapY) + box.pad;
-  return { cols, nodes, edges, pos, width, height };
-}
-
-function edgePath(a, b) {
-  if (a.x === b.x) {
-    const x = a.x;
-    const y1 = a.y + box.h / 2;
-    const y2 = b.y + box.h / 2;
-    return `M ${x} ${y1} C ${x - 26} ${y1}, ${x - 26} ${y2}, ${x} ${y2}`;
-  }
-  const forward = a.x < b.x;
-  const x1 = forward ? a.x + box.w : a.x;
-  const x2 = forward ? b.x : b.x + box.w;
-  const y1 = a.y + box.h / 2;
-  const y2 = b.y + box.h / 2;
-  const mid = (x1 + x2) / 2;
-  return `M ${x1} ${y1} C ${mid} ${y1}, ${mid} ${y2}, ${x2} ${y2}`;
-}
-
 function label(n) {
   return `${text(n.kind, 24)} ${text(n.name)}`;
 }
@@ -166,7 +133,7 @@ function renderDetail(g) {
   if (n.conflict === true) add("Cópias", "conflitantes; nunca fica pronto");
   if (int(n.hidden, 0, 1 << 20) > 0) add("Agrupa", `${int(n.hidden, 0, 1 << 20)} objetos`);
   const rel = el("ul", "list");
-  for (const e of g.edges) {
+  for (const { e } of g.edges) {
     if (e.from !== n.id && e.to !== n.id) continue;
     const other = g.pos.get(e.from === n.id ? e.to : e.from).n;
     const li = el("li", `item tone-${tone(e.tone)}`);
@@ -174,6 +141,24 @@ function renderDetail(g) {
     rel.append(li);
   }
   holder.replaceChildren(el("div", "detail-kind", n.kind), el("div", "detail-name", n.name), el("p", "", n.text), facts, el("h2", "", "Ligações"), rel);
+}
+
+function fit() {
+  const g = view.layout;
+  const svg = document.getElementById("topo-svg");
+  const scroller = svg.parentElement;
+  if (!g || !scroller) return;
+  const scale = fitScale(g.width, scroller.clientWidth);
+  svg.setAttribute("width", String(Math.floor(g.width * scale)));
+  svg.setAttribute("height", String(Math.ceil(g.height * scale)));
+  const hit = g.pos.get(view.selected);
+  if (hit && scroller.scrollWidth > scroller.clientWidth) {
+    const left = hit.x * scale - 12;
+    const right = (hit.x + box.w) * scale + 12;
+    if (left < scroller.scrollLeft) scroller.scrollLeft = left;
+    else if (right > scroller.scrollLeft + scroller.clientWidth) scroller.scrollLeft = right - scroller.clientWidth;
+  }
+  document.documentElement.dataset.topologyScale = scale.toFixed(2);
 }
 
 function select(id) {
@@ -192,6 +177,7 @@ function renderTopology() {
     b.addEventListener("click", () => {
       view.scene = i;
       view.selected = "";
+      document.getElementById("topo-svg").parentElement.scrollLeft = 0;
       renderTopology();
     });
     return b;
@@ -206,17 +192,17 @@ function renderTopology() {
   set("topo-omitted", omitted > 0 ? `${omitted} itens além do limite não mostrados` : "");
 
   const g = layout(s);
+  view.layout = g;
   const svg = document.getElementById("topo-svg");
   svg.setAttribute("viewBox", `0 0 ${g.width} ${g.height}`);
-  svg.setAttribute("width", String(g.width));
-  svg.setAttribute("height", String(g.height));
   const parts = [];
-  g.cols.forEach((c, i) => parts.push(svgText("col-label", box.pad + i * (box.w + box.gapX), 16, c.label, 24)));
-  for (const e of g.edges) {
+  g.cols.forEach((c, i) => parts.push(svgText("col-label", box.padX + i * (box.w + box.gapX), 20, c.label, 24)));
+  for (const { e, points } of g.edges) {
     const active = view.selected !== "" && (e.from === view.selected || e.to === view.selected);
-    const p = svgNode("path", `edge edge-${state(e.state)}${e.conflict === true ? " edge-conflict" : ""}${active ? " edge-active" : ""}`, { d: edgePath(g.pos.get(e.from), g.pos.get(e.to)) });
+    const p = svgNode("path", `edge edge-${state(e.state)}${e.conflict === true ? " edge-conflict" : ""}${active ? " edge-active" : ""}`, { d: pathOf(points) });
     const t = svgNode("title");
-    t.textContent = `${label(g.pos.get(e.from).n)} ${text(e.kind, 24)} ${label(g.pos.get(e.to).n)}: ${states.get(state(e.state))}`;
+    const to = g.pos.get(e.to).n;
+    t.textContent = `${label(g.pos.get(e.from).n)} ${text(e.kind, 24)} ${label(to)}: ${states.get(state(e.state))}`;
     p.append(t);
     parts.push(p);
   }
@@ -226,8 +212,8 @@ function renderTopology() {
       svgNode("rect", "node-box", { x, y, width: box.w, height: box.h, rx: 10 }),
       svgNode("rect", "node-bar", { x, y: y + 6, width: 4, height: box.h - 12, rx: 2 }),
       svgText("node-kind", x + 14, y + 17, n.kind, 24),
-      svgText("node-name", x + 14, y + 35, n.name, 20),
-      svgText("node-state", x + 14, y + 53, `${states.get(state(n.state))}${n.conflict === true ? " · cópias" : ""}`, 24),
+      svgText("node-name", x + 14, y + 35, n.name, 19),
+      svgText("node-state", x + 14, y + 52, `${states.get(state(n.state))}${n.conflict === true ? " · cópias" : ""}`, 24),
     );
     const t = svgNode("title");
     t.textContent = `${label(n)}: ${text(n.text)}`;
@@ -242,13 +228,15 @@ function renderTopology() {
     parts.push(node);
   }
   svg.replaceChildren(...parts);
-  fill("topo-links", g.edges, (e) => {
+  fill("topo-links", g.edges, ({ e }) => {
+    const to = g.pos.get(e.to).n;
     const tr = el("tr", `tone-${tone(e.tone)}`);
-    tr.append(el("th", "mono", label(g.pos.get(e.from).n)), el("td", "", e.kind), el("td", "mono", label(g.pos.get(e.to).n)), el("td", "", states.get(state(e.state))));
+    tr.append(el("th", "mono", label(g.pos.get(e.from).n)), el("td", "", e.kind), el("td", "mono", label(to)), el("td", "", states.get(state(e.state))));
     tr.firstChild.scope = "row";
     return tr;
   }, 400);
   renderDetail(g);
+  fit();
   if (view.selected !== "") {
     const again = [...svg.querySelectorAll(".node")].find((x) => x.getAttribute("aria-pressed") === "true");
     if (again) again.focus();
@@ -278,10 +266,13 @@ function show(name) {
     else nav.removeAttribute("aria-current");
   }
   if (name === "topology" && view.topo === null) loadTopology();
+  else if (name === "topology") fit();
 }
 
 for (const id of ["overview", "topology"]) {
   document.getElementById(`nav-${id}`).addEventListener("click", () => show(id));
 }
+
+new ResizeObserver(() => fit()).observe(document.getElementById("topo-svg").parentElement);
 
 load();

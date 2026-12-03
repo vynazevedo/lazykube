@@ -28,6 +28,7 @@ var assetPaths = []string{
 	"/index.html",
 	"/app.css",
 	"/app.js",
+	"/layout.js",
 	runtimeJSPath,
 	"/fonts/Inter-Regular.woff2",
 	"/fonts/Inter-Medium.woff2",
