@@ -258,6 +258,7 @@ type admission struct {
 	rejected map[string]int
 	over     map[string]int
 	budget   *budget
+	held     []heldFacts
 }
 
 func newAdmission(ctx context.Context) *admission {
@@ -423,6 +424,7 @@ func (a *admission) input(in Input) Input {
 	for label, s := range map[string]*appdiag.Source{"controlador": &in.App.ControllerSource, "ReplicaSets": &in.App.ReplicaSetSource, "Jobs": &in.App.JobSource, "pods": &in.App.PodSource, "eventos": &in.App.EventSource, "HPAs": &in.App.HPASource, "PDBs": &in.App.PDBSource, "ResourceQuotas": &in.App.QuotaSource, "LimitRanges": &in.App.LimitSource, "rede": &in.App.NetworkSource, "specs de pod": &in.SpecSource, "ConfigMaps": &in.ConfigSource, "Secrets": &in.SecretSource, "PVCs": &in.ClaimSource} {
 		a.normalSource(label, s)
 	}
+	in, a.held = quarantine(in)
 	if c := in.App.Controller; c != nil && !validController(c) {
 		a.rejected["controladores"]++
 		in.App.Controller = nil
@@ -480,6 +482,9 @@ func (a *admission) gaps(add func(string)) (partial, truncated bool) {
 	for _, label := range sortedKeys(a.over) {
 		add(fmt.Sprintf("%s: %d itens acima do orçamento de entrada; fonte tratada como desconhecida", label, a.over[label]))
 		partial, truncated = true, true
+	}
+	for _, h := range a.held {
+		add(h.text())
 	}
 	for _, what := range sortedKeys(a.budget.cut) {
 		add("orçamento de trabalho esgotado em " + what)
