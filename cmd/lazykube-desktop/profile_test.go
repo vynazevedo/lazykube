@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func deadPID(t *testing.T) int {
@@ -134,9 +137,7 @@ func TestRemoveWaitsForChildProcessesThatStillWriteToTheProfile(t *testing.T) {
 	}
 	late := filepath.Join(p.dir, "data", "tardio")
 	writer := exec.Command("sh", "-c", "sleep 0.5; mkdir -p \"$0\" && echo x > \"$0/f\"", late)
-	if err := writer.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startGroup(t, writer)
 	done := make(chan struct{})
 	go func() {
 		_, _ = writer.Process.Wait()
@@ -165,9 +166,7 @@ func TestRemoveStopsChildrenThatOutliveTheWait(t *testing.T) {
 	}
 	late := filepath.Join(p.dir, "data", "tardio")
 	writer := exec.Command("sh", "-c", "trap 'exit 0' TERM; sleep 30 & wait; mkdir -p \"$0\"", late)
-	if err := writer.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startGroup(t, writer)
 	start := time.Now()
 	if err := p.remove(); err != nil {
 		t.Fatal(err)
@@ -179,6 +178,35 @@ func TestRemoveStopsChildrenThatOutliveTheWait(t *testing.T) {
 	if _, err := os.Stat(p.dir); !os.IsNotExist(err) {
 		t.Fatalf("profile left behind: %v", err)
 	}
+}
+
+func startGroup(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	t.Cleanup(func() {
+		_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			for {
+				var ws unix.WaitStatus
+				if pid, err := unix.Wait4(-pgid, &ws, unix.WNOHANG, nil); err != nil || pid <= 0 {
+					break
+				}
+			}
+			if err := syscall.Kill(-pgid, 0); errors.Is(err, syscall.ESRCH) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("process group %d of %v survived SIGKILL", pgid, cmd.Args)
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 }
 
 func privateRuntime(t *testing.T) string {
@@ -218,9 +246,7 @@ func TestRemoveKillsChildrenThatIgnoreSIGTERM(t *testing.T) {
 		t.Fatal(err)
 	}
 	stubborn := exec.Command("sh", "-c", "trap '' TERM; while :; do mkdir -p \"$0/teimoso\"; sleep 0.02; done", p.dir)
-	if err := stubborn.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startGroup(t, stubborn)
 	time.Sleep(100 * time.Millisecond)
 	if err := p.remove(); err != nil {
 		t.Fatal(err)
@@ -244,7 +270,8 @@ func TestRemoveReachesOrphanedGrandchildren(t *testing.T) {
 	}
 	parent := exec.Command("sh", "-c", "(trap '' TERM; while :; do mkdir -p \"$0/neto\"; sleep 0.02; done) & echo $!", p.dir)
 	parent.Stdout = w
-	if err := parent.Run(); err != nil {
+	startGroup(t, parent)
+	if err := parent.Wait(); err != nil {
 		t.Fatal(err)
 	}
 	_ = w.Close()
@@ -362,9 +389,7 @@ func TestCrashedRunIsDeletedOnTheNextLaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := helper.Start(); err != nil {
-		t.Fatal(err)
-	}
+	startGroup(t, helper)
 	var dir string
 	sc := bufio.NewScanner(out)
 	for sc.Scan() {
