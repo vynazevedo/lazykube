@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +16,12 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"github.com/vynazevedo/lazykube/internal/desktop"
+)
+
+const (
+	guardTimeout  = 5 * time.Second
+	guardInterval = 20 * time.Millisecond
+	startTimeout  = 15 * time.Second
 )
 
 var version = "dev"
@@ -39,8 +46,32 @@ func denyAll() map[application.PermissionType]application.Permission {
 	}
 }
 
+func armGuard(win *application.WebviewWindow) error {
+	if err := beforeGuard(); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(guardTimeout)
+	for {
+		err := application.InvokeSyncWithError(func() error { return installNavigationGuard(win.NativeWindow()) })
+		if err == nil {
+			guardInstalled()
+			guardReady.Store(true)
+			win.Show()
+			win.SetURL("/")
+			return nil
+		}
+		if !errors.Is(err, errGuardPending) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(guardInterval)
+	}
+}
+
 func run() error {
 	if err := platformSupported(); err != nil {
+		return err
+	}
+	if err := testBuildArmed(); err != nil {
 		return err
 	}
 	assets, err := fs.Sub(frontend, "frontend")
@@ -71,6 +102,7 @@ func run() error {
 		MinWidth:                   720,
 		MinHeight:                  520,
 		URL:                        "/",
+		Hidden:                     true,
 		BackgroundColour:           application.NewRGB(0x0d, 0x0f, 0x1a),
 		DevToolsEnabled:            false,
 		OpenInspectorOnStartup:     false,
@@ -78,31 +110,39 @@ func run() error {
 		EnableFileDrop:             false,
 		Permissions:                denyAll(),
 	})
-	var guarded atomic.Bool
-	var guardErr error
-	install := func() {
-		if guarded.Load() {
-			return
-		}
-		guardErr = application.InvokeSyncWithError(func() error { return installNavigationGuard(win.NativeWindow()) })
-		if guardErr != nil {
+	var failure atomic.Pointer[error]
+	fail := func(err error) {
+		if failure.CompareAndSwap(nil, &err) {
 			app.Quit()
-			return
 		}
-		guarded.Store(true)
 	}
-	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) { install() })
+	var arm sync.Once
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
+		arm.Do(func() {
+			go func() {
+				if err := armGuard(win); err != nil {
+					fail(err)
+				}
+			}()
+		})
+	})
+	var ready sync.Once
 	win.OnWindowEvent(events.Common.WindowRuntimeReady, func(*application.WindowEvent) {
-		install()
-		if guarded.Load() {
-			afterReady(app, win)
+		if guardReady.Load() {
+			ready.Do(func() { afterReady(app, win) })
 		}
 	})
+	watchdog := time.AfterFunc(startTimeout, func() {
+		if !guardReady.Load() {
+			fail(errors.New("tempo esgotado esperando a janela nativa"))
+		}
+	})
+	defer watchdog.Stop()
 	if err := app.Run(); err != nil {
 		return err
 	}
-	if guardErr != nil {
-		return errors.Join(errors.New("guarda de navegacao nao instalada"), guardErr)
+	if err := failure.Load(); err != nil {
+		return errors.Join(errors.New("guarda de navegacao nao instalada"), *err)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
@@ -82,6 +83,12 @@ func TestRuntimeCallAllowlist(t *testing.T) {
 	}
 }
 
+func armed(t *testing.T) {
+	t.Helper()
+	guardReady.Store(true)
+	t.Cleanup(func() { guardReady.Store(false) })
+}
+
 func serve(t *testing.T, method, target, body string, header map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 	assets, err := fs.Sub(frontend, "frontend")
@@ -110,7 +117,39 @@ func serve(t *testing.T, method, target, body string, header map[string]string) 
 	return rec
 }
 
+func TestNothingIsServedBeforeTheGuardIsConfirmed(t *testing.T) {
+	info := `{"object":0,"method":0,"args":{"call-id":"a","methodName":"github.com/vynazevedo/lazykube/internal/desktop.Facade.Info"}}`
+	for _, c := range []struct{ method, target, body string }{
+		{"GET", "/", ""}, {"GET", "/index.html", ""}, {"GET", "/app.js", ""}, {"GET", "/app.css", ""},
+		{"GET", runtimeJSPath, ""}, {"GET", "/fonts/Inter-Regular.woff2", ""}, {"POST", runtimePath, info},
+	} {
+		rec := serve(t, c.method, c.target, c.body, nil)
+		if rec.Code != http.StatusServiceUnavailable || rec.Body.Len() > len(http.StatusText(http.StatusServiceUnavailable)) {
+			t.Errorf("%s %s before the guard = %d %q", c.method, c.target, rec.Code, rec.Body.String())
+		}
+	}
+	armed(t)
+	if rec := serve(t, "GET", "/app.js", "", nil); rec.Code != http.StatusOK {
+		t.Fatalf("after the guard app.js = %d", rec.Code)
+	}
+}
+
+func TestServedHookSeesEveryRequestWithItsStatus(t *testing.T) {
+	var got []string
+	hook := func(p string, status int) { got = append(got, fmt.Sprintf("%s %d", p, status)) }
+	servedRequest.Store(&hook)
+	t.Cleanup(func() { servedRequest.Store(nil) })
+	serve(t, "GET", "/app.js", "", nil)
+	armed(t)
+	serve(t, "GET", "/app.js", "", nil)
+	serve(t, "GET", "/nada", "", nil)
+	if want := []string{"/app.js 503", "/app.js 200", "/nada 404"}; !slices.Equal(got, want) {
+		t.Fatalf("served %v, want %v", got, want)
+	}
+}
+
 func TestMiddlewareServesOnlyTheAllowlist(t *testing.T) {
+	armed(t)
 	info := `{"object":0,"method":0,"args":{"call-id":"a","methodName":"github.com/vynazevedo/lazykube/internal/desktop.Facade.Info"}}`
 	for _, c := range []struct {
 		method, target, body string

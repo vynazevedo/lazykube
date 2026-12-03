@@ -91,9 +91,11 @@ static int lazykube_guard(void *window) {
 import "C"
 
 import (
-	"errors"
+	"sync/atomic"
 	"unsafe"
 )
+
+var blockedNavigation atomic.Pointer[func(string)]
 
 //export lazykubeAllowedURI
 func lazykubeAllowedURI(uri *C.char) C.int {
@@ -108,11 +110,8 @@ func lazykubeAllowedURI(uri *C.char) C.int {
 }
 
 func installNavigationGuard(window unsafe.Pointer) error {
-	if window == nil {
-		return errors.New("janela nativa indisponivel")
-	}
-	if C.lazykube_guard(window) == 0 {
-		return errors.New("WebView nao encontrada na janela")
+	if window == nil || C.lazykube_guard(window) == 0 {
+		return errGuardPending
 	}
 	return nil
 }

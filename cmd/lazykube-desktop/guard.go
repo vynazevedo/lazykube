@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -39,7 +40,11 @@ var assetPaths = []string{
 
 const facadePrefix = "github.com/vynazevedo/lazykube/internal/desktop.Facade."
 
-var blockedNavigation atomic.Pointer[func(string)]
+var servedRequest atomic.Pointer[func(string, int)]
+
+var guardReady atomic.Bool
+
+var errGuardPending = errors.New("janela nativa ainda nao criada")
 
 var boundMethods = []string{facadePrefix + "Info", facadePrefix + "Overview"}
 
@@ -104,10 +109,46 @@ func allowedRuntimeCall(body []byte) bool {
 	return binding.CallID != "" && len(binding.CallID) <= 64 && binding.MethodID == 0 && len(binding.Args) == 0 && slices.Contains(boundMethods, binding.MethodName)
 }
 
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	if r.status == 0 {
+		r.status = code
+	}
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if r.status == 0 {
+		r.status = http.StatusOK
+	}
+	return r.ResponseWriter.Write(b)
+}
+
 func guardMiddleware(next http.Handler) http.Handler {
+	gated := gateMiddleware(next)
+	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		hook := servedRequest.Load()
+		if hook == nil {
+			gated.ServeHTTP(rw, req)
+			return
+		}
+		rec := &statusRecorder{ResponseWriter: rw}
+		gated.ServeHTTP(rec, req)
+		(*hook)(req.URL.Path, rec.status)
+	})
+}
+
+func gateMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		p := path.Clean("/" + req.URL.Path)
 		switch {
+		case !guardReady.Load():
+			refuse(rw, http.StatusServiceUnavailable)
+			return
 		case p != req.URL.Path || req.URL.RawPath != "":
 			refuse(rw, http.StatusNotFound)
 			return
